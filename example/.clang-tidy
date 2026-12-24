@@ -1,0 +1,3 @@
+CheckOptions:
+  aobus-readability-async-function-naming.TaskTypes: 'net::Job'
+  aobus-readability-async-function-naming.Suffix: Later

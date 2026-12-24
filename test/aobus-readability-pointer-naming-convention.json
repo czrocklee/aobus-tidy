@@ -1,0 +1,5 @@
+{
+  "ManagedPointerTypes": "::std::unique_ptr;::library::Handle",
+  "ManagedPointerSuffix": "Ref",
+  "HungarianPrefixes": "lp;hp"
+}

@@ -1,0 +1,6 @@
+{
+  "ResultTypes": "net::Outcome;net::Status",
+  "ShortName": "out",
+  "Suffix": "Outcome",
+  "MemberPrefix": "m_"
+}

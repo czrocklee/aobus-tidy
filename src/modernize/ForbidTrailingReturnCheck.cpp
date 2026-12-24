@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2024-2026 Aobus Contributors
+
+#include "ForbidTrailingReturnCheck.h"
+
+#include <clang/AST/ASTContext.h>
+#include <clang/AST/Decl.h>
+#include <clang/AST/DeclCXX.h>
+#include <clang/ASTMatchers/ASTMatchFinder.h>
+#include <clang/ASTMatchers/ASTMatchers.h>
+#include <clang/Basic/LLVM.h>
+#include <clang/Basic/SourceLocation.h>
+#include <clang/Basic/SourceManager.h>
+
+using namespace clang::ast_matchers;
+
+namespace clang::tidy::aobus
+{
+  void ForbidTrailingReturnCheck::registerMatchers(MatchFinder* finder)
+  {
+    finder->addMatcher(functionDecl(hasTrailingReturn(), unless(isImplicit())).bind("func"), this);
+  }
+
+  void ForbidTrailingReturnCheck::check(MatchFinder::MatchResult const& result)
+  {
+    auto const& sm = *result.SourceManager;
+    auto const* func = result.Nodes.getNodeAs<FunctionDecl>("func");
+
+    if (func == nullptr)
+    {
+      return;
+    }
+
+    SourceLocation const loc = func->getLocation();
+
+    if (loc.isInvalid() || loc.isMacroID() || sm.isInSystemHeader(loc))
+    {
+      return;
+    }
+
+    // Lambdas and deduction guides have no leading return-type syntax.
+    if (func->isCXXClassMember())
+    {
+      if (auto const* rd = dyn_cast<CXXRecordDecl>(func->getDeclContext()); rd != nullptr && rd->isLambda())
+      {
+        return;
+      }
+    }
+
+    if (isa<CXXDeductionGuideDecl>(func))
+    {
+      return;
+    }
+
+    diag(loc,
+         "non-lambda function '%0' uses trailing return type; "
+         "use traditional return type syntax")
+      << func;
+  }
+} // namespace clang::tidy::aobus

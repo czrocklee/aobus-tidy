@@ -1,0 +1,10 @@
+{
+  "DurationNouns": "wait;ticks",
+  "TimePointNouns": "stamp;cutoff",
+  "GenericSuffixes": "ticks;stamp",
+  "StrongStems": "wait;cutoff",
+  "ConversionPrefixes": "build",
+  "ShortTimePointNames": "ts",
+  "EventSuffix": "On",
+  "SamplePrefix": "sample"
+}

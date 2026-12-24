@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: MIT
+
+#include <string>
+#include <string_view>
+
+struct Index
+{
+  int find(char const*) const;
+  bool starts_with(char const*) const;
+};
+
+struct Key
+{
+  operator std::string_view() const;
+  operator char const*() const;
+};
+
+struct Derived : std::string
+{
+  bool starts_with(char) const = delete;
+};
+
+#if __cplusplus >= 202002L
+template <typename T>
+concept HasPrefixTest = requires(std::string s, T t) { s.starts_with(t); };
+static_assert(!HasPrefixTest<Key>);
+#endif
+
+struct ShortTraits : std::char_traits<char>
+{
+  static constexpr std::size_t length(char const* p) { return *p == '\0' ? 0 : 1; }
+};
+
+#define IS_PREFIX(s) (s.find("abc") == 0)
+
+void test(std::string const& s, std::u16string_view wide, Index index, std::size_t n, char const* key)
+{
+  constexpr std::size_t start = 0;
+  // warn: use starts_with() member instead of find == 0
+  (void)(s.find('a') == 0);
+  // warn: use !starts_with() member instead of find != 0
+  (void)(0 != s.find("abc", start));
+  // warn: use starts_with() member instead of find == 0
+  (void)(s.find("abc", 2 - 2, 3) == 0);
+  // warn: use !starts_with() member instead of find != 0
+  (void)(wide.find(u"abc", std::size_t{0}, 3) != 0);
+
+  // warn: use starts_with() member instead of find == 0
+  (void)(s.find(std::string_view{"abc"}) == 0);
+  // warn: use starts_with() member instead of find == 0
+  (void)(s.find(s) == 0);
+  (void)(s.find(Key{}) == 0);
+  (void)(s.find("abc", 0, 2) == 0);
+  (void)(s.find("abc", 0, 4) == 0);
+  (void)(s.find("abc", 0, n) == 0);
+  (void)(s.find(key, 0, 3) == 0);
+  (void)(s.find("abc", 1) == 0);
+  (void)(s.find("abc", n) == 0);
+  (void)(s.find("a\0b", 0, 3) == 0);
+  (void)(wide.find(u"a\0b", 0, 3) != 0);
+  (void)(index.find("abc") == 0);
+  (void)IS_PREFIX(s);
+  (void)(s.find("abc") == 0); // NOLINT(aobus-modernize-use-starts-with)
+}
+
+void receivers(Derived const& derived, std::string const* base, int& offset)
+{
+  (void)(derived.find('a') == 0);
+  // warn: use starts_with() member instead of find == 0
+  (void)(base->find('a') == 0);
+  (void)(base->find("a", (++offset, 0)) == 0);
+  (void)(base->find("abc", 0, (++offset, 3)) == 0);
+}
+
+constexpr auto text = std::string_view{"a"};
+static_assert(text.find("a\0b", 0, 3) != 0);
+
+template <std::size_t Count> constexpr bool prefix(std::string_view s)
+{
+  return s.find("abc", 0, Count) == 0;
+}
+static_assert(prefix<1>(text));
+static_assert(!prefix<3>(text));
+
+template <class Text, class Needle> bool begins(Text const& input, Needle const& key)
+{
+  // warn: use starts_with() member instead of find == 0
+  return input.find(key) == 0;
+}
+template bool begins(std::string const&, char const&);
+template bool begins(std::string_view const&, std::string_view const&);
+
+auto matches = [](auto const& input)
+{
+  // warn: use !starts_with() member instead of find != 0
+  return 0 != input.find("needle");
+};
+auto matched = matches(text);
+
+template <class Needle> bool custom(std::string const& input, Needle const& key)
+{
+  return input.find(key) == 0;
+}
+template bool custom(std::string const&, Key const&);
+
+template <std::size_t Offset> bool at(std::string_view input)
+{
+  return input.find('x', Offset) == 0;
+}
+template bool at<0>(std::string_view);
+template bool at<1>(std::string_view);
+
+constexpr auto shortText = std::basic_string_view<char, ShortTraits>{"a", 1};
+static_assert(shortText.find("abc", 0, 3) != 0);
+#if __cplusplus >= 202002L
+static_assert(text.starts_with("a\0b"));
+static_assert(shortText.starts_with("abc"));
+#endif

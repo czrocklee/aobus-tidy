@@ -1,0 +1,5 @@
+{
+  "MaxDeclarationLength": "38",
+  "RaiiTypes": "pool::Slot;net::Connection",
+  "RaiiSuffixes": "Lease;Permit"
+}

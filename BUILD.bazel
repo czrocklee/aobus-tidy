@@ -1,0 +1,22 @@
+load("@rules_cc//cc:defs.bzl", "cc_library")
+
+package(default_visibility = ["//visibility:public"])
+
+filegroup(
+    name = "module",
+    srcs = ["src/Module.cpp"],
+)
+
+filegroup(
+    name = "sources",
+    srcs = glob(
+        ["src/**/*.cpp"],
+        exclude = ["src/Module.cpp"],
+    ),
+)
+
+cc_library(
+    name = "headers",
+    hdrs = glob(["src/**/*.h"]),
+    strip_include_prefix = "src",
+)
