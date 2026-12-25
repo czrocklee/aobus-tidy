@@ -1,0 +1,50 @@
+# SPDX-License-Identifier: MIT
+
+=== compiler_intrinsics
+# Intrinsics come from the compiler, not from an external C library.
+flags: --target=x86_64-unknown-linux-gnu -ffreestanding
+--- api.h
+extern "C" void send_message();
+--- main.cpp
+#include "api.h"
+#include <emmintrin.h>
+void run()
+{
+  _mm_pause();
+  _mm_sfence();
+  // warn: must use global qualification '::send_message'
+  send_message();
+}
+
+=== template_calls
+# Argument-dependent lookup during instantiation can prefer a function that takes the exact pointer type.
+--- api.h
+#pragma once
+extern "C" int send_bytes(void const*);
+extern "C" int send_text(void const*);
+extern "C" int send_block(void const*);
+extern "C" int send_other(void const*);
+--- main.cpp
+#include "api.h"
+namespace model
+{
+  struct Packet
+  {
+    friend constexpr long send_text(Packet const*) { return 2; }
+  };
+  constexpr long send_bytes(Packet const*) { return 1; }
+  namespace unrelated
+  {
+    using ::send_other;
+  }
+} // namespace model
+template <class T> constexpr auto transmit(T const& data) { return send_bytes(&data); }
+template <class T> constexpr auto friendly(T const& data) { return send_text(&data); }
+template <class T> constexpr auto later(T const& data) { return send_block(&data); }
+// warn: external C library function 'send_other' must use global qualification '::send_other'
+template <class T> constexpr auto alone(T const& data) { return send_other(&data); }
+namespace model
+{
+  constexpr long send_block(Packet const*) { return 3; }
+} // namespace model
+static_assert(transmit(model::Packet{}) == 1 && friendly(model::Packet{}) == 2 && later(model::Packet{}) == 3);

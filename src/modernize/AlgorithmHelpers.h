@@ -6,11 +6,29 @@
 #include <clang/AST/Expr.h>
 #include <clang/ASTMatchers/ASTMatchFinder.h>
 #include <clang/ASTMatchers/ASTMatchers.h>
+#include <clang/ASTMatchers/ASTMatchersInternal.h>
+#include <clang/ASTMatchers/ASTMatchersMacros.h>
+#include <clang/Basic/LLVM.h>
+#include <clang/Basic/SourceManager.h>
 
 namespace clang::tidy::aobus::algorithm
 {
-  bool isFileSpelled(Expr const& expr);
+  // Whether the whole expression can be edited: in the file, or inside one macro argument.
+  bool isEditable(Expr const& expr, SourceManager const& sm);
   bool isStableRange(Expr const& range, Expr const* sameAs = nullptr);
+
+  // The range in `range.begin()`, `std::begin(range)` or `std::ranges::begin(range)`, and their const variants.
+  // Only for ranges whose cbegin() and cend() are known to match begin() and end().
+  Expr const* beginRange(Expr const& expr);
+  Expr const* endRange(Expr const& expr);
+
+  // Strip what the compiler added, such as the conversion of an iterator to a const_iterator.
+  // NOLINTNEXTLINE(readability-identifier-naming) -- AST_MATCHER_P uses one name for a parameter and a private field.
+  AST_MATCHER_P(Expr, asWritten, ast_matchers::internal::Matcher<Expr>, inner)
+  {
+    return inner.matches(*Node.IgnoreUnlessSpelledInSource(), Finder, Builder);
+  }
+
   bool isEndOfSearchRange(ast_matchers::BoundNodes const& nodes);
 
   // List erasure unlinks nodes, unlike remove followed by erasure of the tail.
@@ -40,7 +58,7 @@ namespace clang::tidy::aobus::algorithm
                                                                   "::std::unordered_multimap"));
     return anyOf(erasableSequence(),
                  hasType(hasUnqualifiedDesugaredType(recordType(hasDeclaration(other)))),
-                 hasType(arrayType()));
+                 hasType(hasUnqualifiedDesugaredType(arrayType())));
   }
 
   // Visit resolved calls in template instantiations, but not the synthesized
@@ -75,22 +93,5 @@ namespace clang::tidy::aobus::algorithm
                                           argumentCountIs(2),
                                           hasArgument(0, declRefExpr(to(rangesEnd))),
                                           hasArgument(1, object))));
-  }
-
-  inline auto containerEnd()
-  {
-    using namespace ast_matchers;
-    return cxxMemberCallExpr(callee(cxxMethodDecl(hasName("end"))),
-                             argumentCountIs(0),
-                             on(declRefExpr(to(varDecl(equalsBoundNode("container"))))));
-  }
-
-  inline auto wholeContainer()
-  {
-    using namespace ast_matchers;
-    auto const begin = cxxMemberCallExpr(callee(cxxMethodDecl(hasName("begin"))),
-                                         argumentCountIs(0),
-                                         on(declRefExpr(multipassRange(), to(varDecl().bind("container")))));
-    return allOf(hasArgument(0, begin), hasArgument(1, containerEnd()));
   }
 } // namespace clang::tidy::aobus::algorithm

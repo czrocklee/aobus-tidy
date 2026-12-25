@@ -9,6 +9,7 @@
 #include <clang-tidy/ClangTidyDiagnosticConsumer.h>
 #include <clang-tidy/ClangTidyOptions.h>
 #include <clang-tidy/utils/OptionsUtils.h>
+#include <clang/AST/ASTTypeTraits.h>
 #include <clang/AST/Attr.h>
 #include <clang/AST/Decl.h>
 #include <clang/AST/DeclCXX.h>
@@ -18,11 +19,40 @@
 #include <clang/Basic/AttrKinds.h>
 #include <clang/Basic/LLVM.h>
 #include <clang/Basic/SourceManager.h>
+#include <clang/Basic/Specifiers.h>
+
+#include <string>
 
 using namespace clang::ast_matchers;
 
 namespace clang::tidy::aobus
 {
+  namespace
+  {
+    // An explicit instantiation has a location, but the template spells the attribute.
+    bool isExplicitInstantiation(NamedDecl const& declaration)
+    {
+      auto kind = TSK_Undeclared;
+
+      if (auto const* record = dyn_cast<CXXRecordDecl>(&declaration); record != nullptr)
+      {
+        kind = record->getTemplateSpecializationKind();
+      }
+      else if (auto const* function = dyn_cast<FunctionDecl>(&declaration); function != nullptr)
+      {
+        kind = function->getTemplateSpecializationKind();
+      }
+
+      return kind == TSK_ExplicitInstantiationDeclaration || kind == TSK_ExplicitInstantiationDefinition;
+    }
+
+    std::string written(WarnUnusedResultAttr const& attribute)
+    {
+      auto const name = attribute.getNormalizedFullName();
+      return attribute.isGNUAttribute() ? "__attribute__((" + name + "))" : "[[" + name + "]]";
+    }
+  } // namespace
+
   NodiscardUsageCheck::NodiscardUsageCheck(StringRef name, ClangTidyContext* context)
     : ClangTidyCheck{name, context}
     , _raii{Options}
@@ -38,15 +68,13 @@ namespace clang::tidy::aobus
 
   void NodiscardUsageCheck::registerMatchers(MatchFinder* finder)
   {
-    finder->addMatcher(functionDecl(hasAttr(attr::WarnUnusedResult)).bind("decl"), this);
+    auto const annotated = mapAnyOf(functionDecl, cxxRecordDecl).with(hasAttr(attr::WarnUnusedResult));
+    finder->addMatcher(traverse(TK_IgnoreUnlessSpelledInSource, annotated.bind("decl")), this);
 
     if (_raii.hasConfiguredNames())
     {
-      finder->addMatcher(cxxRecordDecl(isDefinition()).bind("decl"), this);
-    }
-    else
-    {
-      finder->addMatcher(cxxRecordDecl(isDefinition(), hasAttr(attr::WarnUnusedResult)).bind("decl"), this);
+      auto const unannotated = cxxRecordDecl(isDefinition(), unless(hasAttr(attr::WarnUnusedResult)));
+      finder->addMatcher(traverse(TK_IgnoreUnlessSpelledInSource, unannotated.bind("decl")), this);
     }
   }
 
@@ -60,23 +88,37 @@ namespace clang::tidy::aobus
       return;
     }
 
-    if (isa<FunctionDecl>(decl))
+    auto const* attribute = decl->getAttr<WarnUnusedResultAttr>();
+
+    if ((attribute != nullptr && (attribute->isInherited() || attribute->isImplicit())) ||
+        isExplicitInstantiation(*decl))
     {
-      diag(loc, "remove [[nodiscard]] from function %0") << decl;
       return;
     }
 
-    // The configured names require the attribute only on owners. Other owners may still opt in.
-    auto const* record = cast<CXXRecordDecl>(decl);
+    if (isa<FunctionDecl>(decl))
+    {
+      diag(loc, "remove %0 from function %1") << written(*attribute) << decl;
+      return;
+    }
+
+    // Diagnose the written declaration, but use the complete class to assess ownership.
+    auto const* record = cast<CXXRecordDecl>(decl)->getDefinition();
+
+    if (record == nullptr)
+    {
+      return;
+    }
+
     auto const* specialization = dyn_cast<ClassTemplateSpecializationDecl>(record);
     auto const name = specialization != nullptr ? specialization->getSpecializedTemplate()->getQualifiedNameAsString()
                                                 : record->getQualifiedNameAsString();
 
-    if (record->hasAttr<WarnUnusedResultAttr>())
+    if (attribute != nullptr)
     {
       if (!containsQualifiedName(_allowedNodiscardTypes, name) && !_raii.isRaiiOwner(*record))
       {
-        diag(loc, "remove [[nodiscard]] from non-RAII class %0") << record;
+        diag(loc, "remove %0 from non-RAII class %1") << written(*attribute) << record;
       }
     }
     else if (_raii.matchesConfiguredName(name) && _raii.isRaiiOwner(*record))

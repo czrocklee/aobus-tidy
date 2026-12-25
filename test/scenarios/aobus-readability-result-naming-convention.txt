@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: MIT
+
+=== underscore_in_the_configured_names
+option: ResultTypes=Result
+option: ShortName=res_
+option: Suffix=Res_
+--- main.cpp
+struct Result
+{
+};
+Result res_;
+Result fileRes_;
+// warn: must be named 'res_' or end with 'Res_'
+Result file_;

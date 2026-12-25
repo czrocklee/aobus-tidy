@@ -2,6 +2,7 @@
 // Copyright (c) 2024-2026 Aobus Contributors
 
 #include <algorithm>
+#include <iterator>
 #include <list>
 #include <vector>
 
@@ -64,6 +65,23 @@ void unbraced(Values& v, bool on, std::vector<Values>& rows)
     return;
 }
 
+Values::iterator dispatch(Values& v, int key)
+{
+  switch (key)
+  {
+  case 0:
+    // warn: use std::erase instead of erase-remove idiom
+    v.erase(std::remove(v.begin(), v.end(), 1), v.end());
+    break;
+  case 1:
+    return v.erase(std::remove(v.begin(), v.end(), 2), v.end());
+  default:
+    // warn: use std::erase_if instead of erase-remove_if idiom
+    v.erase(std::remove_if(v.begin(), v.end(), negative), v.end());
+  }
+  return v.end();
+}
+
 struct Store
 {
   Values items;
@@ -93,3 +111,40 @@ Values::iterator paths(Store& a, Store& b, Proxy proxy)
   purge(items);
   return items.erase(std::remove(items.begin(), items.end(), 1), items.end());
 }
+
+#define RUN(statement) do { statement; } while (false)
+#define ERASE(v, first) v.erase(first, v.end())
+
+void spellings(Values& v, Values& w, Store& a, Store& b)
+{
+  // warn: use std::erase instead of erase-remove idiom
+  (void)v.erase(std::remove(v.begin(), v.end(), 1), v.end());
+  // warn: use std::erase instead of erase-remove idiom
+  static_cast<void>(v.erase(std::remove(v.begin(), v.end(), 1), v.end()));
+  // warn: use std::erase instead of erase-remove idiom
+  v.erase(std::remove(v.begin(), v.end(), 1), v.cend());
+  // warn: use std::erase instead of erase-remove idiom
+  a.items.erase(std::remove(std::begin(a.items), std::end(a.items), 1), std::end(a.items));
+#if __cplusplus >= 202002L
+  // warn: use std::erase_if instead of erase-remove_if idiom
+  v.erase(std::remove_if(std::ranges::begin(v), std::ranges::end(v), negative), std::cend(v));
+#endif
+  // warn: use std::erase_if instead of erase-remove_if idiom
+  RUN(v.erase(std::remove_if(v.begin(), v.end(), negative), v.end()));
+
+  ERASE(v, std::remove(v.begin(), v.end(), 1));
+  v.erase(std::remove(v.begin(), v.end(), 1), w.cend());
+  a.items.erase(std::remove(std::begin(a.items), std::end(a.items), 1), std::end(b.items));
+  (void)(v.erase(std::remove(v.begin(), v.end(), 1), v.end()) == v.end());
+}
+
+#if __cplusplus >= 202002L
+// Explicit template arguments convert the value.
+constexpr bool converted()
+{
+  Values v{1, 2};
+  v.erase(std::remove<Values::iterator, int>(v.begin(), v.end(), 1.5), v.end());
+  return v.size() == 1;
+}
+static_assert(converted());
+#endif

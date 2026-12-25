@@ -16,6 +16,16 @@ Build from source against **the same LLVM/Clang SDK as the clang-tidy host**. Us
 | macOS arm64  | Experimental [CI job](https://github.com/czrocklee/aobus-tidy/actions/workflows/ci.yml). Requires a clang-tidy host that exports the plugin symbols. |
 | Windows      | The CMake module does not support Windows. A statically linked host would need a separate build and test path.                                       |
 
+## Versioning and compatibility
+
+Releases are source-only and follow [Semantic Versioning](https://semver.org/), starting with `v0.1.0`. The plugin version is independent of LLVM's version. Rebuild against your [host SDK](#platforms) after an upgrade.
+
+The public contract covers [check aliases and behavior](CHECKS.md), option names, types and defaults, the documented CMake and Bazel targets, and minimum toolchain requirements. Internal C++ names and exact diagnostic wording are not stable interfaces.
+
+- Patch releases fix bugs such as false positives and crashes without intentionally adding diagnostics.
+- Minor releases can add checks, options or new diagnostics. If you treat warnings as errors, run lint before updating your pin, especially if you enable `aobus-*`.
+- Breaking changes, such as removing an alias or raising the minimum LLVM version, require a minor version bump during `0.x` and a major version bump from `1.0.0` onward.
+
 ## Build and run
 
 **C++26 is private to the plugin.** The code you lint keeps its own language mode. For instance, the check that recommends `std::ranges::contains` stays silent in C++20.
@@ -23,7 +33,7 @@ Build from source against **the same LLVM/Clang SDK as the clang-tidy host**. Us
 Run the commands below from the source directory. `nix-shell --pure` provides the [pinned CI tools](shell.nix). Without Nix, install:
 
 - CMake 3.30+ with C++26 support for your compiler, Ninja and a C++26 `clang++`.
-- Matching LLVM and Clang development packages, clang-tidy headers and the clang-tidy executable. CMake requires LLVM 22 or newer; only 23.1.3 has been tested.
+- Matching LLVM and Clang development packages, clang-tidy headers and the clang-tidy executable. CMake requires LLVM 23 or newer; only 23.1.3 has been tested.
 - For tests, Python 3.9+ (standard library only) and a C++ standard library with `std::expected` and `std::ranges::contains`.
 
 If you have multiple SDKs, pass `-DLLVM_DIR=...`, `-DClang_DIR=...` and `-DAOBUS_TIDY_EXECUTABLE=...` to the configure command. Use that same clang-tidy executable in the examples. Neither Bazel nor an Aobus checkout is required.
@@ -36,7 +46,7 @@ clang-tidy --load="$PWD/build/dev/libAobusTidy.so" --config='{}' \
   --checks='-*,aobus-modernize-lambda-params' test/aobus-modernize-lambda-params.cpp -- -std=c++23
 ```
 
-The last command should report `omit empty parameter list '()' in lambda` on `[]() mutable` and the `()` after the template constraint, but not on `[](...)` or before a trailing `requires` clause. Change `-std=c++23` to `-std=c++20` and the same input should have no warnings. To list all registered aliases, use `--checks='-*,aobus-*' --list-checks` instead of the check name, file and compiler flags.
+The last command should report `omit empty parameter list '()' in lambda` on `[]() mutable`, the `()` after the template constraint and some others, but not on `[](...)` or before a trailing `requires` clause. Change `-std=c++23` to `-std=c++20` and the same input should have no warnings. To list all registered aliases, use `--checks='-*,aobus-*' --list-checks` instead of the check name, file and compiler flags.
 
 CMake precompiles SDK headers only for the plugin. To disable this, configure with `-DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON`.
 
@@ -112,7 +122,7 @@ The [catalog](CHECKS.md) covers all 37 aliases, including 18 configurable checks
 
 ### `aobus-modernize-use-starts-with` (C++20)
 
-Prefer `s.starts_with(key)` to `s.find(key) == 0`, and `!s.starts_with(key)` for `!= 0`. Either operand order works. The check targets standard strings and string views with standard character traits. It skips derived receivers, which can inherit `find` but hide `starts_with`. The search must start at a provable zero. With an explicit count, the needle must be a literal of exactly that length with no embedded NUL. The check skips custom class needles and does not infer a count from a single template instantiation.
+Prefer `s.starts_with(key)` to `s.find(key) == 0`, and `!s.starts_with(key)` for `!= 0`. Either operand order works. The check targets standard strings and string views with standard character traits. It skips derived receivers, which can inherit `find` but hide `starts_with`. The search must start at a provable zero. With an explicit count, the needle must be a literal of exactly that length with no embedded NUL. The check skips custom class needles and braced lists, which `starts_with` can interpret differently, and does not infer a count from a single template instantiation.
 
 For example, `std::string_view{"a"}.find("a\0b", 0, 3) == 0` is false, but `starts_with("a\0b")` is true. LLVM 23.1.3's `modernize-use-starts-ends-with` suggests that change. If you prefer this narrower rule, disable the upstream check for the same code; loading this plugin does not suppress another check's fixes.
 
@@ -129,7 +139,7 @@ When only existence matters, express it without an iterator. For a named range `
 
 Keep any projection argument. The end accessor must refer to the same range, via a member, `std::end` or `std::ranges::end`. A range can be a variable, a structured binding or a stable field path such as `store.items`. `other.items.end()` is not the end of `store.items`, even though both paths use the same field declaration. For `cend` variants the check also requires a record type in `std`. Repeated calls such as `next()`, overloaded `operator->`, unrelated free `end` functions and iterator-pair overloads stay quiet.
 
-For these algorithm checks, a resolved template instantiation can trigger a diagnostic. Before changing generic code, check whether the recommendation also works for the other types it accepts.
+For these algorithm checks, a resolved template instantiation can trigger a diagnostic. Before changing generic code, check whether the recommendation also works for the other types it accepts. A comparison written in a macro argument, such as `CHECK(s.find(key) == 0)`, is examined; one that the macro body completes is not.
 
 These three checks take no custom options. Use normal clang-tidy suppressions such as `// NOLINTNEXTLINE(aobus-modernize-use-ranges-any-of)`.
 
@@ -149,7 +159,7 @@ The example builds the application in C++20. Expect Ninja to report that `lint-b
 
 ## Embed the checks in a Bazel host
 
-Import the archive with `strip_prefix = "aobus-tidy"` and make `@rules_cc` available to its [BUILD file](BUILD.bazel). Compile the sources as C++26 with the host's LLVM flags. For an external repository named `aobus_tidy`, put `@aobus_tidy//:sources` and `@aobus_tidy//:module` in a `cc_library`'s `srcs`, add `@aobus_tidy//:headers` and the host SDK to its `deps` and set `alwayslink = True`. Otherwise the linker can silently discard the [registration unit](src/Module.cpp) and leave the host with no Aobus checks. Alternatively, compile `@aobus_tidy//:module` directly into the final binary or plugin instead of putting it in the static library.
+Set `strip_prefix` to the archive's top-level directory: `aobus-tidy` for `script/package.sh` or, for example, `aobus-tidy-0.1.0` for GitHub's `v0.1.0` source archive. Make `@rules_cc` available to its [BUILD file](BUILD.bazel). Compile the sources as C++26 with the host's LLVM flags. For an external repository named `aobus_tidy`, put `@aobus_tidy//:sources` and `@aobus_tidy//:module` in a `cc_library`'s `srcs`, add `@aobus_tidy//:headers` and the host SDK to its `deps` and set `alwayslink = True`. Otherwise the linker can silently discard the [registration unit](src/Module.cpp) and leave the host with no Aobus checks. Alternatively, compile `@aobus_tidy//:module` directly into the final binary or plugin instead of putting it in the static library.
 
 Your own module can register additional checks without including any of this project's headers. If you register the shared aliases yourself, omit `@aobus_tidy//:module`. Do not load a second implementation of the same aliases.
 

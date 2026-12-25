@@ -10,16 +10,23 @@ namespace net
   };
 } // namespace net
 using Pending = net::Promise<int>;
-// warn: Task-returning function 'launchAsync' must end with 'Later'
+// warn at launchAsync: Task-returning function 'launchAsync' must end with 'Later'
 Pending launchAsync();
 Pending launchLater();
 Pending& current();
-// warn: 'run' must end with 'Later'
+// warn at run: 'run' must end with 'Later'
 net::Job run();
 
 template <class T>
 // warn: 'prepare' must end with 'Later'
 net::Promise<T> prepare();
+
+template <class T> struct Worker
+{
+  T start();
+};
+template <> Pending Worker<Pending>::start();
+Worker<net::Job> generic;
 
 template <class T> T identity(T value)
 {
@@ -122,3 +129,36 @@ template <class T> auto convert(T value)
   return convertLater(value);
 }
 auto converted = convert(other::run());
+
+// The compiler calls these functions by name.
+struct promise_type
+{
+  Pending get_return_object();
+  static Pending get_return_object_on_allocation_failure();
+  net::Job initial_suspend();
+  net::Job final_suspend() noexcept;
+  net::Job yield_value(int);
+  template <class T> net::Promise<T> await_transform(T);
+  // warn: 'get_return_object' must end with 'Later'
+  Pending get_return_object(int);
+  // warn: 'unhandled' must end with 'Later'
+  Pending unhandled();
+};
+
+// The base class, or the primary template, chose the name.
+template <class T> struct Stage : T
+{
+  Pending run() override;
+  // warn: 'close' must end with 'Later'
+  Pending close();
+};
+template <class T> struct Loader
+{
+  static T load();
+};
+template <> struct Loader<Pending>
+{
+  static Pending load();
+  // warn: 'reset' must end with 'Later'
+  static Pending reset();
+};

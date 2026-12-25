@@ -1,0 +1,66 @@
+# SPDX-License-Identifier: MIT
+
+=== malformed_source_roots
+option: SourceRoots=["src"
+invalid: warning: invalid SourceRoots JSON
+--- main.cpp
+int value;
+
+=== source_roots_of_another_type
+option: SourceRoots={"src": 1}
+invalid: warning: invalid SourceRoots: expected a JSON array of path strings
+--- main.cpp
+int value;
+
+=== malformed_included_path
+option: IncludedPathPattern=src/(
+invalid: warning: invalid IncludedPathPattern
+--- main.cpp
+int value;
+
+=== malformed_excluded_path
+option: ExcludedPathPattern=[
+invalid: warning: invalid ExcludedPathPattern
+--- main.cpp
+int value;
+
+=== relative_source_root
+option: SourceRoots=["src"]
+invalid: warning: invalid SourceRoots entry: expected an absolute path string
+--- main.cpp
+int value;
+
+=== source_root_behind_a_link
+# link/.. is vendor, not app, because link leaves the directory.
+option: SourceRoots=["@DIR@/app"]
+option: ExcludedPathPattern=.*
+link: app/link -> ../vendor/dir
+main: app/main.cpp
+--- vendor/dir/keep.h
+struct Keep { };
+--- vendor/outside.h
+// warn: construction from narrow text has an ambient encoding; make the source encoding explicit
+inline void outside(char const* text) { (void)std::filesystem::path{text}; }
+--- app/inside.h
+inline void inside(char const* text) { (void)std::filesystem::path{text}; }
+--- app/sub/keep.h
+struct Other { };
+--- app/main.cpp
+#include <filesystem>
+#include "link/../outside.h"
+#include "sub/../inside.h"
+
+=== backslash_in_a_file_name
+flags: -Wno-invalid-filename
+option: SourceRoots=["@DIR@"]
+option: ExcludedPathPattern=^skip/
+main: main.cpp
+--- skip\x.h
+// warn: construction from narrow text has an ambient encoding; make the source encoding explicit
+inline void similar(char const* text) { (void)std::filesystem::path{text}; }
+--- skip/x.h
+inline void skipped(char const* text) { (void)std::filesystem::path{text}; }
+--- main.cpp
+#include <filesystem>
+#include "skip\x.h"
+#include "skip/x.h"

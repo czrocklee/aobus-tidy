@@ -7,6 +7,12 @@
 #include <clang/AST/Type.h>
 #include <clang/Basic/LLVM.h>
 #include <clang/Basic/SourceManager.h>
+#include <llvm/ADT/SmallVector.h>
+
+namespace clang
+{
+  class CallExpr;
+} // namespace clang
 
 namespace clang::tidy::aobus::function_naming
 {
@@ -20,6 +26,15 @@ namespace clang::tidy::aobus::function_naming
   /// Check project ownership separately; the pattern may be in a system header.
   FunctionDecl const& sourceFunctionDeclaration(FunctionDecl const& function);
 
-  /// Returns whether a function name is fixed by an external framework contract.
-  bool isFrameworkRequiredFunction(FunctionDecl const& function, SourceManager const& sourceManager);
+  /// Returns the functions that a call names. The list does not include functions that only
+  /// argument-dependent lookup finds; hasOpenCandidates says whether it can add some.
+  struct CallCandidates final
+  {
+    llvm::SmallVector<FunctionDecl const*> functions;
+    bool hasOpenCandidates = false;
+  };
+  CallCandidates callCandidates(CallExpr const& call);
+
+  /// Returns whether something else fixes the name: an external framework, the language or a primary template.
+  bool hasRequiredName(FunctionDecl const& function, SourceManager const& sourceManager);
 } // namespace clang::tidy::aobus::function_naming

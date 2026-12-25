@@ -18,18 +18,9 @@ namespace clang::tidy::aobus
 {
   namespace
   {
-    bool isEndpoint(Expr const* argument, Expr const& receiver, StringRef name)
+    bool isSameRange(Expr const& receiver, Expr const* range)
     {
-      auto const* call = dyn_cast<CXXMemberCallExpr>(argument->IgnoreImplicitAsWritten()->IgnoreParens());
-
-      if (call == nullptr || call->getNumArgs() != 0)
-      {
-        return false;
-      }
-
-      auto const* method = call->getMethodDecl();
-      return method != nullptr && method->getIdentifier() != nullptr && method->getName() == name &&
-             algorithm::isStableRange(receiver, call->getImplicitObjectArgument());
+      return range != nullptr && algorithm::isStableRange(receiver, range);
     }
   } // namespace
 
@@ -44,6 +35,8 @@ namespace clang::tidy::aobus
     auto const body = expr(ignoringImplicit(expr(equalsBoundNode("erase"))));
     auto const discarded =
       hasParent(stmt(anyOf(compoundStmt(unless(hasParent(stmtExpr()))),
+                           explicitCastExpr(hasDestinationType(voidType())),
+                           switchCase(has(body)),
                            ifStmt(anyOf(hasThen(body), hasElse(body))),
                            mapAnyOf(forStmt, cxxForRangeStmt, whileStmt, doStmt).with(hasBody(body)))));
     auto const statement = anyOf(discarded, hasParent(exprWithCleanups(discarded)));
@@ -56,17 +49,21 @@ namespace clang::tidy::aobus
     auto const* receiver = result.Nodes.getNodeAs<Expr>("receiver");
     auto const* remove = dyn_cast<CallExpr>(erase->getArg(0)->IgnoreImplicitAsWritten()->IgnoreParens());
 
-    if (!algorithm::isFileSpelled(*erase) || remove == nullptr || remove->getNumArgs() != 3)
+    if (!algorithm::isEditable(*erase, *result.SourceManager) || remove == nullptr || remove->getNumArgs() != 3)
     {
       return;
     }
 
     auto const* callee = remove->getDirectCallee();
+    auto const* reference = dyn_cast<DeclRefExpr>(remove->getCallee()->IgnoreParenImpCasts());
 
-    if (callee == nullptr || callee->getIdentifier() == nullptr || !callee->isInStdNamespace() ||
+    // Explicit template arguments can convert the value or the predicate.
+    if (callee == nullptr || reference == nullptr || reference->hasExplicitTemplateArgs() ||
+        callee->getIdentifier() == nullptr || !callee->isInStdNamespace() ||
         (callee->getName() != "remove_if" && callee->getName() != "remove") ||
-        !isEndpoint(remove->getArg(0), *receiver, "begin") || !isEndpoint(remove->getArg(1), *receiver, "end") ||
-        !isEndpoint(erase->getArg(1), *receiver, "end"))
+        !isSameRange(*receiver, algorithm::beginRange(*remove->getArg(0))) ||
+        !isSameRange(*receiver, algorithm::endRange(*remove->getArg(1))) ||
+        !isSameRange(*receiver, algorithm::endRange(*erase->getArg(1))))
     {
       return;
     }

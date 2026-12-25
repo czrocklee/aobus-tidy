@@ -1,9 +1,31 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024-2026 Aobus Contributors
 
+#include <coroutine>
 #include <cstdint>
+#include <string>
 #include <system_error>
 #include <type_traits>
+
+struct Awaiter
+{
+  bool await_ready();
+  template <class Promise> bool await_suspend(std::coroutine_handle<Promise>);
+  void await_resume();
+  // warn at await_ready: bool function 'await_ready'
+  bool await_ready(int);
+  // warn at await_suspend: bool function 'await_suspend'
+  bool await_suspend(int);
+  // warn: bool function 'await_resume'
+  bool await_resume(int);
+};
+
+struct GenericAwaiter
+{
+  bool await_ready();
+  bool await_suspend(auto handle);
+  void await_resume();
+};
 
 bool ready();
 bool willRead();
@@ -155,7 +177,6 @@ template <class T> auto Payload<T>::evaluate() const
   return static_cast<bool>(value);
 }
 
-// warn: bool function 'load'
 template <> bool Payload<bool>::load() const
 {
   return true;
@@ -247,6 +268,18 @@ template <class T> struct Visitor : clang::RecursiveASTVisitor<Visitor<T>>
 Visitor<int> first;
 Visitor<double> second;
 
+template <class T> struct Outer
+{
+  struct Base;
+  struct Derived : Base
+  {
+    // warn: bool function 'VisitDecl'
+    bool VisitDecl(clang::Decl*);
+    // warn: bool function 'MoveNext'
+    bool MoveNext();
+  };
+};
+
 struct Unrelated
 {
   // warn: bool function 'VisitDecl'
@@ -259,6 +292,8 @@ namespace winrt
   {
     template <class T> struct IIterator;
     template <class T> struct IVectorView;
+    template <class T> struct IVector;
+    template <class K, class V> struct IMap;
   } // namespace Windows::Foundation::Collections
   template <class Derived, class... Interfaces> struct implements
   {
@@ -286,4 +321,97 @@ struct Lookalike : winrt::implements<Lookalike, View>
 {
   // warn: bool function 'MoveNext'
   bool MoveNext();
+};
+
+// The library calls these functions by name.
+struct CaseInsensitive : std::char_traits<char>
+{
+  static bool eq(char, char);
+  static constexpr bool lt(char, char) noexcept { return false; }
+  // warn: bool function 'eq'
+  static bool eq(char);
+  // warn: bool function 'gt'
+  static bool gt(char, char);
+};
+template <class Char> struct GenericTraits : std::char_traits<Char>
+{
+  static bool eq(Char, Char);
+};
+template <class Char> struct OwnTraits
+{
+  using char_type = Char;
+  using int_type = int;
+  static bool lt(char_type const&, char_type const&);
+  static bool eq_int_type(int_type, int_type);
+};
+struct Arithmetic
+{
+  // warn: bool function 'lt'
+  static bool lt(int, int);
+  // warn: bool function 'eq'
+  bool eq(int, int) const;
+};
+
+// The base class, or the primary template, chose the name.
+template <class T> struct Stage : T
+{
+  bool run() override;
+  bool stop() final;
+  // warn: bool function 'reset'
+  virtual bool reset();
+};
+struct Source
+{
+  // warn: bool function 'run'
+  virtual bool run();
+  // warn: bool function 'stop'
+  virtual bool stop();
+};
+template struct Stage<Source>;
+struct Final
+{
+  // warn: bool function 'close'
+  virtual bool close() final;
+};
+
+template <class T> struct Codec
+{
+  static T decode();
+};
+template <> struct Codec<bool>
+{
+  static bool decode();
+  // warn: bool function 'flush'
+  static bool flush();
+};
+template <class T> struct Codec<T*>
+{
+  static bool decode();
+};
+template <class T> T parse(int);
+template <> bool parse(int);
+// warn: bool function 'scan'
+template <class T> bool scan(T);
+template <> bool scan(int);
+
+using Map = winrt::Windows::Foundation::Collections::IMap<Element, int>;
+using List = winrt::Windows::Foundation::Collections::IVector<Element>;
+struct Dictionary : winrt::implements<Dictionary, Map, List>
+{
+  bool Insert(Element const&, int);
+  bool HasKey(Element const&) const;
+  bool IndexOf(Element, std::uint32_t&) const;
+  // warn: bool function 'Insert'
+  bool Insert(Element const&);
+  // warn: bool function 'HasKey'
+  bool HasKey(int) const;
+};
+template <class T> struct Vector
+  : winrt::implements<Vector<T>, winrt::Windows::Foundation::Collections::IVectorView<T>,
+                      winrt::Windows::Foundation::Collections::IIterator<T>>
+{
+  bool IndexOf(T const&, std::uint32_t&) const;
+  bool MoveNext();
+  // warn: bool function 'IndexOf'
+  bool IndexOf(int, std::uint32_t&) const;
 };

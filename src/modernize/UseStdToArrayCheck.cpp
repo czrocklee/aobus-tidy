@@ -3,6 +3,9 @@
 
 #include "UseStdToArrayCheck.h"
 
+#include "InitializationHelpers.h"
+#include "support/ValueTypes.h"
+
 #include <clang/AST/Decl.h>
 #include <clang/AST/DeclCXX.h>
 #include <clang/AST/DeclTemplate.h>
@@ -15,8 +18,9 @@
 #include <clang/Basic/LLVM.h>
 #include <clang/Basic/SourceLocation.h>
 #include <clang/Basic/SourceManager.h>
-#include <clang/Basic/Specifiers.h>
 #include <llvm/ADT/STLExtras.h>
+
+#include <cstdint>
 
 using clang::ast_matchers::MatchFinder;
 
@@ -34,62 +38,13 @@ namespace clang::tidy::aobus
       }
 
       auto const* record = type->getAsCXXRecordDecl();
-
-      if (record == nullptr)
-      {
-        return true;
-      }
-
-      auto const* definition = record->getDefinition();
-
-      if (definition == nullptr)
-      {
-        return false;
-      }
-
-      bool const move = definition->hasMoveConstructor();
-
-      if (move ? definition->hasSimpleMoveConstructor() : definition->hasSimpleCopyConstructor())
-      {
-        return true;
-      }
-
-      return llvm::any_of(definition->ctors(),
-                          [move](CXXConstructorDecl const* ctor)
-                          {
-                            if (ctor->isDeleted() || ctor->getAccess() != AS_public)
-                            {
-                              return false;
-                            }
-
-                            return move ? ctor->isMoveConstructor()
-                                        : ctor->isCopyConstructor() &&
-                                            ctor->getParamDecl(0)->getType().getNonReferenceType().isConstQualified();
-                          });
+      return record == nullptr || (isFlatValueAggregate(*record) && record->hasSimpleMoveConstructor());
     }
 
-    InitListExpr const* writtenInitializer(Expr const& expr)
+    bool hasWrittenCount(InitListExpr const& list, std::uint32_t count)
     {
-      auto const* clean = expr.IgnoreImplicit();
-
-      if (auto const* list = dyn_cast<InitListExpr>(clean); list != nullptr)
-      {
-        auto const* syntax = list->getSyntacticForm();
-        return syntax != nullptr ? syntax : list;
-      }
-
-      if (auto const* construct = dyn_cast<CXXConstructExpr>(clean); construct != nullptr)
-      {
-        for (auto const* argument : construct->arguments())
-        {
-          if (auto const* list = writtenInitializer(*argument); list != nullptr)
-          {
-            return list;
-          }
-        }
-      }
-
-      return nullptr;
+      auto const* syntax = list.getSyntacticForm();
+      return list.isExplicit() && (syntax != nullptr ? syntax : &list)->getNumInits() == count;
     }
 
     bool hasExplicitTemplateArgs(TypeLoc const cleanTypeLoc)
@@ -126,12 +81,14 @@ namespace clang::tidy::aobus
   {
     using namespace clang::ast_matchers;
 
+    // A dependent extent can match the initializer count in just one specialization.
     finder->addMatcher(varDecl(unless(isExpansionInSystemHeader()),
                                unless(isImplicit()),
                                unless(parmVarDecl()),
                                hasType(hasUnqualifiedDesugaredType(recordType(hasDeclaration(
                                  classTemplateSpecializationDecl(hasName("::std::array")).bind("specDecl"))))),
-                               hasInitializer(expr().bind("initExpr")))
+                               hasInitializer(expr().bind("initExpr")),
+                               unless(isInstantiated()))
                          .bind("varDecl"),
                        this);
   }
@@ -142,32 +99,43 @@ namespace clang::tidy::aobus
     auto const loc = variable->getBeginLoc();
     auto const* typeInfo = variable->getTypeSourceInfo();
 
-    if (loc.isInvalid() || loc.isMacroID() || result.SourceManager->isInSystemHeader(loc) || typeInfo == nullptr)
+    // Each redeclaration shares the initializer, but only one of them wrote it.
+    if (loc.isInvalid() || loc.isMacroID() || result.SourceManager->isInSystemHeader(loc) || typeInfo == nullptr ||
+        !variable->hasInit())
     {
       return;
     }
 
-    auto const* elements = writtenInitializer(*result.Nodes.getNodeAs<Expr>("initExpr"));
+    auto const* init = result.Nodes.getNodeAs<Expr>("initExpr")->IgnoreImplicit();
 
-    if (elements == nullptr)
+    if (auto const* cast = dyn_cast<CXXFunctionalCastExpr>(init); cast != nullptr)
+    {
+      typeInfo = cast->getTypeInfoAsWritten();
+      init = cast->getSubExpr()->IgnoreImplicit();
+    }
+
+    // Count the backing array's elements, not the fields of a brace-elided aggregate.
+    auto const* list = dyn_cast<InitListExpr>(init);
+
+    if (list == nullptr || list->getNumInits() != 1)
     {
       return;
     }
 
-    if (elements->getNumInits() == 1)
-    {
-      if (auto const* inner = dyn_cast<InitListExpr>(elements->getInit(0)->IgnoreImplicit()); inner != nullptr)
-      {
-        elements = inner;
-      }
-    }
-
+    auto const* elements = dyn_cast<InitListExpr>(list->getInit(0));
     auto const& args = result.Nodes.getNodeAs<ClassTemplateSpecializationDecl>("specDecl")->getTemplateArgs();
 
     // to_array deduces a nonzero extent from the written elements, losing any implicit tail.
-    if (elements->getNumInits() == 0 || args.size() != 2 || args[0].getKind() != TemplateArgument::Type ||
+    if (elements == nullptr || !elements->getType()->isArrayType() || elements->hasArrayFiller() ||
+        elements->getNumInits() == 0 || args.size() != 2 || args[0].getKind() != TemplateArgument::Type ||
         args[1].getKind() != TemplateArgument::Integral ||
         args[1].getAsIntegral().getLimitedValue() != elements->getNumInits())
+    {
+      return;
+    }
+
+    // A flattened sequence of fields cannot deduce the bound of T[N] in to_array<T>.
+    if (!hasWrittenCount(*list, elements->getNumInits()) && !hasWrittenCount(*elements, elements->getNumInits()))
     {
       return;
     }
@@ -178,11 +146,12 @@ namespace clang::tidy::aobus
       return;
     }
 
-    if (!canTransferElement(args[0].getAsType()))
+    // to_array creates the elements before the variable.
+    if (!canTransferElement(args[0].getAsType()) || containsReferenceTo(*variable, *init))
     {
       return;
     }
 
-    diag(loc, "use std::to_array instead of std::array for array creation");
+    diag(loc, "use std::to_array<T>({...}) instead of std::array for array creation");
   }
 } // namespace clang::tidy::aobus

@@ -36,9 +36,9 @@ struct ShortTraits : std::char_traits<char>
 void test(std::string const& s, std::u16string_view wide, Index index, std::size_t n, char const* key)
 {
   constexpr std::size_t start = 0;
-  // warn: use starts_with() member instead of find == 0
+  // warn at s: use starts_with() member instead of find == 0
   (void)(s.find('a') == 0);
-  // warn: use !starts_with() member instead of find != 0
+  // warn at 0: use !starts_with() member instead of find != 0
   (void)(0 != s.find("abc", start));
   // warn: use starts_with() member instead of find == 0
   (void)(s.find("abc", 2 - 2, 3) == 0);
@@ -82,6 +82,12 @@ template <std::size_t Count> constexpr bool prefix(std::string_view s)
 static_assert(prefix<1>(text));
 static_assert(!prefix<3>(text));
 
+template <std::size_t N> void dependent(std::string const& s)
+{
+  (void)(s.find("ab", true ? 0 : N) == 0);
+  (void)(s.find("ab", 0, true ? 2 : N) == 0);
+}
+
 template <class Text, class Needle> bool begins(Text const& input, Needle const& key)
 {
   // warn: use starts_with() member instead of find == 0
@@ -115,4 +121,41 @@ static_assert(shortText.find("abc", 0, 3) != 0);
 #if __cplusplus >= 202002L
 static_assert(text.starts_with("a\0b"));
 static_assert(shortText.starts_with("abc"));
+#endif
+
+#if __cplusplus >= 202002L
+template <typename T>
+concept HasCountedPrefixTest = requires(std::string s, char const* p, T n) { s.starts_with({p, n, n}); };
+static_assert(!HasCountedPrefixTest<std::size_t>);
+#endif
+
+#define CHECK(condition) static_cast<void>((condition) ? 0 : 1)
+#define AT_START(position) CHECK(position == 0)
+#define EQUAL(a, b) CHECK((a) == (b))
+
+void written(std::string const& s, std::string_view view, char const* key, std::size_t n)
+{
+  // A string is constructed here, but starts_with() takes a string_view, a character or a pointer.
+  (void)(s.find({key, n, n}) == 0);
+  (void)(s.find({3, 'x'}) == 0);
+  (void)(s.find({'a', 'b'}) == 0);
+  // warn: use starts_with() member instead of find == 0
+  (void)(s.find(std::string{key, n}) == 0);
+  // warn: use starts_with() member instead of find == 0
+  (void)(s.find(std::string(3, 'x')) == 0);
+
+  // warn: use starts_with() member instead of find == 0
+  CHECK(s.find("abc") == 0);
+  // warn: use !starts_with() member instead of find != 0
+  CHECK(0 != view.find('a'));
+  AT_START(s.find("abc"));
+  EQUAL(s.find("abc"), 0);
+}
+
+#if __cplusplus >= 202002L
+constexpr bool evaluated(std::string_view view)
+{
+  return view.find('x', std::is_constant_evaluated() ? 1 : 0) == 0;
+}
+static_assert(!evaluated("x"));
 #endif

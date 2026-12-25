@@ -6,8 +6,10 @@
 #include <clang-tidy/ClangTidyCheck.h>
 #include <clang-tidy/ClangTidyDiagnosticConsumer.h>
 #include <clang-tidy/ClangTidyOptions.h>
+#include <clang/AST/Decl.h>
 #include <clang/ASTMatchers/ASTMatchFinder.h>
 #include <clang/Basic/LLVM.h>
+#include <llvm/ADT/SmallPtrSet.h>
 
 #include <vector>
 
@@ -36,5 +38,6 @@ namespace clang::tidy::aobus
     std::vector<StringRef> _shortTimePointNames;
     StringRef _eventSuffix;
     StringRef _samplePrefix;
+    llvm::SmallPtrSet<FunctionDecl const*, 16> _checkedFunctions;
   };
 } // namespace clang::tidy::aobus

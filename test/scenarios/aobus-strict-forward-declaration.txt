@@ -1,0 +1,1973 @@
+# SPDX-License-Identifier: MIT
+#
+# Each case replaces the include of x.h with a forward declaration and compiles
+# the result, so the compiler, not the check, decides whether advice is valid.
+
+=== default_arg_aggregate
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int a = 1; int b = 2; };
+--- main.h
+#include "x.h"
+void configure(X const& options = {});
+
+=== default_arg_aggregate2
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int a = 1; int b = 2; };
+--- main.h
+#include "x.h"
+struct Engine { void configure(X const& options = X{}); };
+
+=== new_aggregate
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int a; int b; };
+--- main.h
+#include "x.h"
+struct Owner { X* ptr = new X{1, 2}; };
+
+=== rewritten_ne
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int a; bool operator==(X const&) const = default; };
+--- main.h
+#include "x.h"
+inline bool differs(X const& a, X const& b) { return a != b; }
+
+=== spaceship_lt
+forward: struct X;
+after: breaks
+--- x.h
+#include <compare>
+struct X { int a; auto operator<=>(X const&) const = default; };
+--- main.h
+#include "x.h"
+inline bool before(X const& a, X const& b) { return a < b; }
+
+=== range_for
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int data[3]; int* begin() { return data; } int* end() { return data + 3; } };
+--- main.h
+#include "x.h"
+inline int sum(X& x) { int s = 0; for (int v : x) { s += v; } return s; }
+
+=== structured_binding
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int a; int b; };
+--- main.h
+#include "x.h"
+inline int sum(X const& x) { auto const& [a, b] = x; return a + b; }
+
+=== type_trait
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int a; };
+--- main.h
+#include "x.h"
+#include <type_traits>
+static_assert(std::is_trivially_copyable_v<X>);
+void send(X const& x);
+
+=== type_trait_builtin
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int a; };
+--- main.h
+#include "x.h"
+static_assert(__is_trivially_copyable(X));
+void send(X const& x);
+
+=== is_base_of
+forward: struct X;
+after: breaks
+--- x.h
+struct B {}; struct X : B { int a; };
+--- main.h
+#include "x.h"
+#include <type_traits>
+struct Q; 
+static_assert(std::is_empty_v<X> == false);
+void send(X const& x);
+
+=== concept_check
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int run(); };
+--- main.h
+#include "x.h"
+#include <concepts>
+template <class T> concept Runnable = requires(T t) { { t.run() } -> std::same_as<int>; };
+static_assert(Runnable<X>);
+void start(X& x);
+
+=== local_vector
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int a; };
+--- main.h
+#include "x.h"
+#include <vector>
+inline auto count(X const& x) { std::vector<X> copies; copies.push_back(x); return copies.size(); }
+
+=== local_array_agg
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int a; };
+--- main.h
+#include "x.h"
+inline int first(X* out) { X tmp{3}; (void)tmp; return out != nullptr; }
+
+=== static_inline_member
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int a; };
+--- main.h
+#include "x.h"
+#include <vector>
+struct Cache { static inline std::vector<X> items; void add(X const& x); };
+
+=== constexpr_default
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int a; int b; };
+--- main.h
+#include "x.h"
+inline constexpr X kDefault{1, 2};
+void apply(X const& x);
+
+=== base_template_arg
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int a; };
+--- main.h
+#include "x.h"
+#include <utility>
+struct Entry : std::pair<int, X> { void assign(X const& x); };
+
+=== box_field
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int a; };
+--- main.h
+#include "x.h"
+template <class T> struct Box { T value; };
+struct Client { Box<X> box; X* current; };
+
+=== box_field_only
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int a; };
+--- main.h
+#include "x.h"
+template <class T> struct Box { T value; };
+struct Client { Box<X> box; void set(X const& x); };
+
+=== overloaded_dependent
+forward: struct X;
+after: breaks
+--- x.h
+struct X { void put(int); void put(double); };
+--- main.h
+#include "x.h"
+template <class T> void store(X& x, T const& t) { x.put(t); }
+
+=== member_template
+forward: struct X;
+after: breaks
+--- x.h
+struct X { template <class T> void put(T); };
+--- main.h
+#include "x.h"
+template <class T> void store(X& x, T const& t) { x.put(t); }
+
+=== free_dependent
+# A dependent call finds its overloads in the provider at instantiation.
+forward: struct X;
+after: compiles
+--- x.h
+struct X { }; void put(X&, int); void put(X&, double);
+--- main.h
+#include "x.h"
+template <class T> void store(X& x, T const& t) { put(x, t); }
+
+=== catch_clause
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int code; };
+--- main.h
+#include "x.h"
+void work();
+inline bool tryWork(X* out) { try { work(); } catch (X const&) { return false; } return out != nullptr; }
+
+=== unique_upcast
+forward: struct X;
+after: breaks
+--- b.h
+#pragma once
+struct B { virtual ~B(); };
+--- x.h
+#include "b.h"
+struct X : B { };
+--- main.h
+#include "b.h"
+#include "x.h"
+#include <memory>
+inline std::shared_ptr<B> up(std::shared_ptr<X> const& p) { return p; }
+
+=== covariant
+forward: struct X;
+after: breaks
+--- b.h
+#pragma once
+struct B { virtual ~B(); };
+--- x.h
+#include "b.h"
+struct X : B { };
+--- main.h
+#include "b.h"
+#include "x.h"
+struct Factory { virtual B* make() = 0; };
+struct XFactory : Factory { X* make() override; void recycle(X* p); };
+
+=== dyn_ptr_cast
+forward: struct X;
+after: breaks
+--- b.h
+#pragma once
+struct B { virtual ~B(); };
+--- x.h
+#include "b.h"
+struct X : B { };
+--- main.h
+#include "b.h"
+#include "x.h"
+#include <memory>
+struct Holder { std::shared_ptr<X> x; void set(std::shared_ptr<B> const& b) { x = std::dynamic_pointer_cast<X>(b); } };
+
+=== unique_null_assign
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int a; };
+--- main.h
+#include "x.h"
+#include <memory>
+struct Holder { Holder(); ~Holder(); void clear() { x = nullptr; } std::unique_ptr<X> x; };
+
+=== unique_inline_ctor
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int a; };
+--- main.h
+#include "x.h"
+#include <memory>
+#include <utility>
+class Holder { public: explicit Holder(std::unique_ptr<X> p) : _x{std::move(p)} {} private: std::unique_ptr<X> _x; };
+
+=== unique_implicit_dtor
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int a; };
+--- main.h
+#include "x.h"
+#include <memory>
+struct Holder { std::unique_ptr<X> x; };
+inline Holder makeHolder() { return {}; }
+
+=== destroy_at
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int a; };
+--- main.h
+#include "x.h"
+#include <memory>
+inline void kill(X* p) { std::destroy_at(p); }
+
+=== swap_call
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int a; };
+--- main.h
+#include "x.h"
+#include <utility>
+inline void exchange(X& a, X& b) { std::swap(a, b); }
+
+=== cpp_macro
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int a; };
+#define X_ARG X* arg
+--- main.cpp
+#include "x.h"
+void handle(X_ARG) {}
+
+=== macro_provider
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int a; };
+#define X_CAPACITY 16
+--- main.h
+#include "x.h"
+struct Pool { int slots[X_CAPACITY]; X* head; };
+
+=== enum_provider
+forward: struct X;
+after: breaks
+--- x.h
+enum Mode { kFast, kSlow };
+struct X { Mode mode; };
+--- main.h
+#include "x.h"
+void run(X const& x, Mode& mode);
+
+=== concept_provider
+forward: struct X;
+after: breaks
+--- x.h
+struct X { };
+template <class T> concept XLike = sizeof(T) > 0;
+--- main.h
+#include "x.h"
+template <XLike T> void use(T t);
+void run(X const& x);
+
+=== dependent_template_provider
+forward: struct X;
+after: breaks
+--- x.h
+struct X { };
+template <class T> struct Ref { T* p; };
+--- main.h
+#include "x.h"
+template <class T> struct Holder { Ref<T> ref; X* x; };
+
+=== dependent_base_provider
+forward: struct X;
+after: breaks
+--- x.h
+struct X { };
+template <class T> struct Ref { T* p; };
+--- main.h
+#include "x.h"
+template <class T> struct Holder : Ref<T> { X* x; };
+
+=== using_decl
+# The name X comes from a using-declaration that the header supplies.
+forward: namespace lib { struct X; }
+after: breaks
+--- x.h
+namespace lib { struct X { }; }
+using lib::X;
+--- main.h
+#include "x.h"
+void run(X const& x);
+
+=== using_decl_fn
+forward: namespace lib { struct X; }
+after: breaks
+--- x.h
+namespace lib { struct X { }; int helper(int); }
+--- main.h
+#include "x.h"
+using lib::helper;
+void run(lib::X const& x);
+
+=== template_default_arg
+# A second declaration cannot repeat the default template argument.
+forward: template <class T, class A> struct X;
+after: breaks
+--- x.h
+#include <memory>
+template <class T, class A = std::allocator<T>> struct X { T* p; };
+--- main.h
+#include "x.h"
+void run(X<int> const& x);
+
+=== template_local_fwd
+# The check does not suggest forward declarations of templates.
+forward: template <class T> struct X;
+after: compiles
+--- x.h
+template <class T> struct X { T* p; };
+--- main.h
+#include "x.h"
+template <class T> struct X;
+void run(X<int> const& x);
+
+=== coawait
+forward: struct X;
+after: breaks
+--- x.h
+#include <coroutine>
+struct X { bool await_ready(); void await_suspend(std::coroutine_handle<>); void await_resume(); };
+--- main.h
+#include "x.h"
+#include <coroutine>
+struct Task { struct promise_type { Task get_return_object(); std::suspend_never initial_suspend(); std::suspend_never final_suspend() noexcept; void return_void(); void unhandled_exception(); }; };
+inline Task go(X& x) { co_await x; }
+
+=== shared_param_ref
+forward: struct X;
+after: compiles
+--- x.h
+struct X { };
+--- main.h
+#include "x.h"
+#include <memory>
+// warn: use forward declaration instead of including the header for struct 'X'
+void byref(std::shared_ptr<X> const& x);
+
+=== friend_only
+forward: struct X;
+after: compiles
+--- x.h
+struct X { };
+--- main.h
+#include "x.h"
+// warn: use forward declaration instead of including the header for struct 'X'
+struct Y { friend struct X; X* p; };
+
+=== sink_unique
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int a; };
+--- main.h
+#include "x.h"
+#include <memory>
+struct H { ~H(); H(); H& operator=(H&& o) noexcept { x = std::move(o.x); return *this; } std::unique_ptr<X> x; };
+
+=== static_ptr_cast
+forward: struct X;
+after: breaks
+--- b.h
+#pragma once
+struct B { virtual ~B(); };
+--- x.h
+#include "b.h"
+struct X : B { };
+--- main.h
+#include "b.h"
+#include "x.h"
+#include <memory>
+inline std::shared_ptr<X> down(std::shared_ptr<B> const& b, X* fallback) { (void)fallback; return std::static_pointer_cast<X>(b); }
+
+=== nested_ns_name
+forward: namespace a::inline v1 { class X; }
+after: compiles
+--- x.h
+namespace a::inline v1 { class X { }; }
+--- main.h
+#include "x.h"
+// warn: use forward declaration instead of including the header for class 'a::v1::X'
+void run(a::X const& x);
+
+=== span_field
+# std::span requires a complete element type even when this compiles.
+forward: struct X;
+after: compiles
+--- x.h
+struct X { int a; };
+--- main.h
+#include "x.h"
+#include <span>
+struct S { std::span<X> all; X* cur; };
+
+=== vec_method
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int a; };
+--- main.h
+#include "x.h"
+#include <vector>
+inline void grow(std::vector<X>& v, X const& x) { v.push_back(x); }
+
+=== vec_ref_size
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int a; };
+--- main.h
+#include "x.h"
+#include <vector>
+struct R { std::vector<X>& items; X* cur; auto size() const { return items.size(); } };
+
+=== map_index
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int a; };
+--- main.h
+#include "x.h"
+#include <map>
+#include <string>
+struct R { std::map<std::string, X>& items; X& at(std::string const& k, X* d) { return items[k]; } };
+
+=== optional_ref
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int a; };
+--- main.h
+#include "x.h"
+#include <optional>
+inline bool has(std::optional<X> const& o, X const& d) { return o.has_value(); }
+
+=== get_if
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int a; };
+--- main.h
+#include "x.h"
+#include <variant>
+inline bool isX(std::variant<int, X> const& v, X const* d) { return std::holds_alternative<X>(v); }
+
+=== alignas_type
+forward: struct X;
+after: breaks
+--- x.h
+struct X { double a; };
+--- main.h
+#include "x.h"
+struct S { alignas(X) char buf[64]; X* cur; };
+
+=== pointer_cmp
+forward: struct X;
+after: compiles
+--- x.h
+struct X { double a; };
+--- main.h
+#include "x.h"
+inline bool same(
+  // warn: use forward declaration instead of including the header for struct 'X'
+  X const& a,
+  // warn: use forward declaration instead of including the header for struct 'X'
+  X const& b) { return &a == &b; }
+
+=== addressof_only
+forward: struct X;
+after: compiles
+--- x.h
+struct X { double a; };
+--- main.h
+#include "x.h"
+struct S {
+  // warn: use forward declaration instead of including the header for struct 'X'
+  explicit S(X& x) : _x{x} {}
+  X& get() { return _x; }
+  // warn: use forward declaration instead of including the header for struct 'X'
+  X& _x;
+};
+
+=== deref_discard
+forward: struct X;
+after: compiles
+--- x.h
+struct X { double a; };
+--- main.h
+#include "x.h"
+// warn: use forward declaration instead of including the header for struct 'X'
+inline X& deref(X* p) { return *p; }
+
+=== cond_member_ptr
+# The class of a member pointer determines its representation in the MSVC ABI.
+forward: struct X;
+after: compiles
+--- x.h
+struct X { int a; };
+--- main.h
+#include "x.h"
+inline int get(X const& x, int X::* m) { return x.*m; }
+
+=== bit_cast
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int a; };
+--- main.h
+#include "x.h"
+#include <bit>
+inline int get(X const& x) { return std::bit_cast<int>(x); }
+
+=== forward_as
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int a; };
+--- main.h
+#include "x.h"
+#include <memory>
+#include <utility>
+template <class... A> std::unique_ptr<X> make(A&&... a) { return std::unique_ptr<X>(new X{std::forward<A>(a)...}); }
+struct S { X* x; };
+
+=== make_unique_dependent
+# make_unique needs the definition wherever the template is instantiated.
+forward: struct X;
+after: compiles
+--- x.h
+struct X { int a; };
+--- main.h
+#include "x.h"
+#include <memory>
+#include <utility>
+struct S { template <class... A> void emplace(A&&... a) { x = std::make_unique<X>(std::forward<A>(a)...); } S(); ~S(); std::unique_ptr<X> x; };
+
+=== emplace_vec
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int a; };
+--- main.h
+#include "x.h"
+#include <memory>
+#include <vector>
+struct S { void add(int n) { v.emplace_back(new X{n}); } S(); ~S(); std::vector<std::unique_ptr<X>> v; };
+
+=== vec_unique_clear
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int a; };
+--- main.h
+#include "x.h"
+#include <memory>
+#include <vector>
+struct S { void clear() { v.clear(); } S(); ~S(); std::vector<std::unique_ptr<X>> v; };
+
+=== friend_def_op
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int a; friend bool operator==(X const&, X const&) = default; };
+--- main.h
+#include "x.h"
+inline bool eq(X const& a, X const& b) { return a == b; }
+inline bool ne(X const& a, X const& b) { return a != b; }
+
+=== cpp_macro2
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int a; };
+#define DECLARE_LOGGER(name) X* name
+--- main.cpp
+#include "x.h"
+struct Widget { DECLARE_LOGGER(_logger); };
+
+=== forced_order
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int a; };
+--- main.h
+#include "x.h"
+struct S { X* p; };
+struct T : S { X value; };
+
+=== bitfield_enum
+forward: struct X;
+after: breaks
+--- x.h
+enum Mode { kFast }; struct X { };
+--- main.h
+#include "x.h"
+struct S { X* p; static Mode mode; Mode* m; };
+
+=== return_ptr_enum
+forward: struct X;
+after: breaks
+--- x.h
+enum class Mode { kFast }; struct X { };
+--- main.h
+#include "x.h"
+#include <vector>
+struct S { X* p; std::vector<Mode> const& modes; };
+
+=== namespace_alias
+forward: namespace lib { struct X; }
+after: breaks
+--- x.h
+namespace lib { struct X { }; } namespace l = lib;
+--- main.h
+#include "x.h"
+void f(l::X* p);
+
+=== extern_var
+forward: struct X;
+after: breaks
+--- x.h
+struct X { }; template <class T> inline constexpr bool kIsX = false; 
+--- main.h
+#include "x.h"
+template <class T> bool q(X* p) { return kIsX<T>; }
+
+=== static_fn
+forward: struct X;
+after: breaks
+--- x.h
+struct X { static X& instance(); };
+--- main.h
+#include "x.h"
+inline void f(X* p) { auto& x = X::instance(); }
+
+=== trailing_dtor
+forward: struct X;
+after: breaks
+--- x.h
+struct X { ~X(); };
+--- main.h
+#include "x.h"
+#include <memory>
+#include <utility>
+inline void consume(X* tag, std::unique_ptr<X> p) { auto q = std::move(p); }
+
+=== custom_del
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int a; }; struct Del { void operator()(X* p) const; };
+--- main.h
+#include "x.h"
+#include <memory>
+struct S { std::unique_ptr<X, Del> p; };
+
+=== array_param
+forward: struct X;
+after: compiles
+--- x.h
+struct X { int a; };
+--- main.h
+#include "x.h"
+// warn: use forward declaration instead of including the header for struct 'X'
+void draw(X items[], int count);
+
+=== array_param_n
+forward: struct X;
+after: compiles
+--- x.h
+struct X { int a; };
+--- main.h
+#include "x.h"
+// warn: use forward declaration instead of including the header for struct 'X'
+void draw(X const items[4]);
+
+=== inherited_typedef
+forward: struct X;
+after: breaks
+--- b.h
+#pragma once
+struct B { using value_type = int; enum class Kind { kA }; struct Node { int n; }; };
+--- x.h
+#include "b.h"
+struct X : B { };
+--- main.h
+#include "b.h"
+#include "x.h"
+X::value_type read(X const& x);
+
+=== inherited_kind
+forward: struct X;
+after: breaks
+--- b.h
+#pragma once
+struct B { using value_type = int; enum class Kind { kA }; struct Node { int n; }; };
+--- x.h
+#include "b.h"
+struct X : B { };
+--- main.h
+#include "b.h"
+#include "x.h"
+void read(X const& x, X::Kind kind);
+
+=== own_typedef
+forward: struct X;
+after: breaks
+--- x.h
+struct X { using value_type = int; };
+--- main.h
+#include "x.h"
+X::value_type read(X const& x);
+
+=== atomic_field
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int a; };
+--- main.h
+#include "x.h"
+#include <atomic>
+struct S { std::atomic<X> state; void set(X const& x); };
+
+=== queue_field
+# The container requires a complete element type. Library versions differ in when they notice.
+--- x.h
+struct X { int a; };
+--- main.h
+#include "x.h"
+#include <queue>
+struct S { std::queue<X> q; void push(X const& x); };
+
+=== stack_field
+# The container requires a complete element type. Library versions differ in when they notice.
+--- x.h
+struct X { int a; };
+--- main.h
+#include "x.h"
+#include <stack>
+struct S { std::stack<X> q; void push(X const& x); };
+
+=== queue_field_inline
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int a; };
+--- main.h
+#include "x.h"
+#include <queue>
+struct S { std::queue<X> q; void push(X const& x) { q.push(x); } };
+
+=== pq_field
+# The container requires a complete element type even when this compiles.
+forward: struct X;
+after: compiles
+--- x.h
+struct X { int a; bool operator<(X const&) const; };
+--- main.h
+#include "x.h"
+#include <queue>
+struct S { std::priority_queue<X> q; void push(X const& x); };
+
+=== std_array_field
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int a; };
+--- main.h
+#include "x.h"
+#include <array>
+struct S { std::array<X, 4> q; void push(X const& x); };
+
+=== flat_set_field
+# The container requires a complete element type even when this compiles.
+forward: struct X;
+after: compiles
+--- x.h
+struct X { int a; bool operator<(X const&) const; };
+--- main.h
+#include "x.h"
+#include <flat_set>
+struct S { std::flat_set<X> q; void push(X const& x); };
+
+=== future_field
+# Library versions differ in when they notice the incomplete type.
+--- x.h
+struct X { int a; };
+--- main.h
+#include "x.h"
+#include <future>
+struct S { std::promise<X> q; void push(X const& x); };
+
+=== extern_template
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int a; };
+--- main.h
+#include "x.h"
+template <class T> struct Box { T value; };
+extern template struct Box<X>;
+void f(X const& x);
+
+=== nttp
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int a; };
+--- main.h
+#include "x.h"
+template <X Config> struct Engine { static constexpr X const* kConfig = &Config; X const* cur; };
+
+=== decltype_member
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int a; };
+--- main.h
+#include "x.h"
+auto get(X const& x) -> decltype(x.a);
+
+=== noexcept_member
+forward: struct X;
+after: breaks
+--- x.h
+struct X { void run() noexcept; };
+--- main.h
+#include "x.h"
+void go(X& x) noexcept(noexcept(x.run()));
+
+=== requires_clause
+forward: struct X;
+after: breaks
+--- x.h
+struct X { void run(int); };
+--- main.h
+#include "x.h"
+template <class T> requires requires(X& x, T t) { x.run(t); } void go(X& x, T t);
+
+=== va_arg
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int a; };
+--- main.h
+#include "x.h"
+#include <cstdarg>
+inline int go(X* d, ...) { va_list ap; va_start(ap, d); int r = va_arg(ap, X).a; va_end(ap); return r; }
+
+=== memptr_field
+# The class of a member pointer determines its representation in the MSVC ABI.
+forward: struct X;
+after: compiles
+--- x.h
+struct X { int a; };
+--- main.h
+#include "x.h"
+struct S { int X::* member; X* cur; };
+
+=== decl_in_block_static
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int a; };
+--- main.h
+#include "x.h"
+inline X& shared() { static X instance{1}; return instance; }
+void use(X& x);
+
+=== lambda_ret
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int a; };
+--- main.h
+#include "x.h"
+inline auto kMake = [](X* p) -> X { return {1}; };
+
+=== sizeof_expr_member
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int a[4]; };
+--- main.h
+#include "x.h"
+inline constexpr auto kN = sizeof(X::a);
+void f(X* p);
+
+=== enum_underlying
+forward: struct X;
+after: breaks
+--- x.h
+struct X { enum { kSize = 4 }; };
+--- main.h
+#include "x.h"
+struct S { int buf[X::kSize]; X* p; };
+
+=== bases_of_nested
+forward: struct X;
+after: breaks
+--- x.h
+struct X { struct Iface { virtual void on() = 0; }; };
+--- main.h
+#include "x.h"
+struct S : X::Iface { X* p; };
+
+=== unique_deref
+forward: struct X;
+after: compiles
+--- x.h
+struct X { int a; };
+--- main.h
+#include "x.h"
+#include <memory>
+// warn: use forward declaration instead of including the header for struct 'X'
+struct S { S(); ~S(); X& get() { return *p; } explicit operator bool() const { return p != nullptr; } std::unique_ptr<X> p; };
+
+=== unique_default_ctor
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int a; };
+--- main.h
+#include "x.h"
+#include <memory>
+struct S { S() = default; ~S(); std::unique_ptr<X> p = nullptr; };
+
+=== make_shared_from_this
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int a; };
+--- main.h
+#include "x.h"
+#include <memory>
+struct S { S(); ~S(); std::unique_ptr<X> p; auto release() { return std::shared_ptr<X>{std::move(p)}; } };
+
+=== unique_to_shared
+forward: struct X;
+after: compiles
+--- x.h
+struct X { int a; };
+--- main.h
+#include "x.h"
+#include <memory>
+// warn: use forward declaration instead of including the header for struct 'X'
+struct S { std::shared_ptr<X> p; void set(std::unique_ptr<X> x); };
+
+=== range_views
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int a; };
+--- main.h
+#include "x.h"
+#include <span>
+inline int total(std::span<X const> xs, X const* extra) { int n = 0; for (auto const& x : xs) { ++n; } return n; }
+
+=== auto_deduced_member
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int a; };
+--- main.h
+#include "x.h"
+#include <vector>
+inline int total(std::vector<X> const& xs, X const& extra) { int n = 0; for (auto const& x : xs) { n += x.a; } return n; }
+
+=== ctad
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int a; };
+--- main.h
+#include "x.h"
+#include <optional>
+inline auto wrap(X const& x) { return std::optional{x}; }
+
+=== return_vector_brace
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int a; };
+--- main.h
+#include "x.h"
+#include <vector>
+#include <optional>
+inline std::optional<X> none(X const* p) { return std::nullopt; }
+
+=== elaborated
+forward: struct X;
+after: compiles
+--- x.h
+struct X { int a; };
+--- main.h
+#include "x.h"
+// warn: use forward declaration instead of including the header for struct 'X'
+void f(struct X* p);
+
+=== class_nested_fwd_in_ns
+forward: namespace a { struct X; }
+after: compiles
+--- x.h
+namespace a { struct X { int v; }; }
+--- main.h
+#include "x.h"
+// warn: use forward declaration instead of including the header for struct 'a::X'
+namespace b { struct X; void f(a::X* p); }
+
+=== factory_call
+forward: struct X;
+after: breaks
+--- factory.h
+#pragma once
+struct X; X makeX(); void use(X const&);
+--- x.h
+struct X { int a; };
+--- main.h
+#include "factory.h"
+#include "x.h"
+inline void go(X const* seed) { auto x = makeX(); use(x); }
+
+=== factory_temp
+forward: struct X;
+after: breaks
+--- factory.h
+#pragma once
+struct X; X makeX(); void use(X const&);
+--- x.h
+struct X { int a; };
+--- main.h
+#include "factory.h"
+#include "x.h"
+inline void go(X const* seed) { use(makeX()); }
+
+=== factory_vector
+forward: struct X;
+after: breaks
+--- factory.h
+#pragma once
+#include <vector>
+struct X; std::vector<X> all(); void useAll(std::vector<X> const&);
+--- x.h
+struct X { int a; };
+--- main.h
+#include "factory.h"
+#include "x.h"
+inline void go(X const* seed) { auto xs = all(); useAll(xs); }
+
+=== tmpl_local_ctor
+forward: struct X;
+after: breaks
+--- x.h
+struct X { X(int); int v; };
+--- main.h
+#include "x.h"
+template <class T> void go(X* out, T t) { X local(t); }
+
+=== tmpl_cast
+forward: struct X;
+after: breaks
+--- x.h
+struct X { X(int); int v; };
+--- main.h
+#include "x.h"
+template <class T> void go(X* out, T t) { auto local = X(t); }
+
+=== tmpl_new
+forward: struct X;
+after: breaks
+--- x.h
+struct X { X(int); int v; };
+--- main.h
+#include "x.h"
+template <class T> void go(X*& out, T t) { out = new X(t); }
+
+=== generic_lambda
+forward: struct X;
+after: breaks
+--- x.h
+struct X { void put(int); void put(double); };
+--- main.h
+#include "x.h"
+inline auto sink(X& x) { return [&x](auto v) { x.put(v); }; }
+
+=== alias_member_tpl
+forward: struct X;
+after: breaks
+--- b.h
+#pragma once
+struct B { template <class T> struct Rebind { T* p; }; };
+--- x.h
+#include "b.h"
+struct X : B { };
+--- main.h
+#include "b.h"
+#include "x.h"
+void go(X::Rebind<int>* r, X* x);
+
+=== using_enum
+forward: struct X;
+after: breaks
+--- x.h
+struct X { enum class K { a, b }; };
+--- main.h
+#include "x.h"
+struct S { using enum X::K; X* p; };
+
+=== inherited_static_unqual
+forward: struct X;
+after: breaks
+--- x.h
+struct X { static constexpr int kMax = 3; };
+--- main.h
+#include "x.h"
+template <int N> struct Buf { char b[N]; };
+struct S { Buf<X::kMax> b; X* p; };
+
+=== std_function_target
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int a; };
+--- main.h
+#include "x.h"
+#include <functional>
+struct S { std::function<X(int)> make; X const* last; void set(X (*f)(int)) { make = f; } };
+
+=== async_call
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int a; };
+--- main.h
+#include "x.h"
+#include <any>
+inline bool holds(std::any const& a, X const* hint) { return std::any_cast<X>(&a) == hint; }
+
+=== out_of_line_member
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int a; };
+--- main.h
+#include "x.h"
+struct S { void go(X const& x); int n; };
+inline void S::go(X const& x) { auto [a] = x; n = a; }
+
+=== ptr_to_ptr_conv
+# Without the base class, overload resolution silently selects take(void const*).
+forward: struct X;
+after: compiles
+--- b.h
+#pragma once
+struct B { }; void take(B const*); void take(void const*);
+--- x.h
+#include "b.h"
+struct X : B { };
+--- main.h
+#include "b.h"
+#include "x.h"
+inline void go(X const* x) { take(x); }
+
+=== dispatch_on_members
+# The template takes another branch, without a diagnostic, when X is incomplete.
+forward: struct X;
+after: compiles
+--- x.h
+struct X { void clear() { value = 0; } int value = 7; };
+--- main.h
+#include "x.h"
+template <class T> void reset(T& value) { if constexpr (requires { value.clear(); }) { value.clear(); } }
+inline void recycle(X& x) { reset(x); }
+
+=== deleting_template
+# Deleting an incomplete type skips its destructor.
+std: 23
+forward: struct X;
+after: compiles
+--- x.h
+struct X { ~X(); };
+--- main.h
+#include "x.h"
+template <class T> void destroy(T*& p) { delete p; p = nullptr; }
+inline void drop(X* x) { destroy(x); }
+
+=== pointer_to_pointer
+forward: struct X;
+after: compiles
+--- x.h
+struct X { };
+--- main.h
+#include "x.h"
+// warn: use forward declaration instead of including the header for struct 'X'
+void create(X** out);
+
+=== container_of_pointers
+forward: struct X;
+after: compiles
+--- x.h
+struct X { };
+--- main.h
+#include "x.h"
+#include <vector>
+// warn: use forward declaration instead of including the header for struct 'X'
+struct S { std::vector<X*> all; };
+
+=== array_of_pointers
+forward: struct X;
+after: compiles
+--- x.h
+struct X { };
+--- main.h
+#include "x.h"
+// warn: use forward declaration instead of including the header for struct 'X'
+struct S { X* all[4]; };
+
+=== member_pointer_layout
+# X's inheritance model fixes the size of a member pointer, so S changes layout.
+flags: --target=x86_64-pc-windows-msvc
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int a; void on(); };
+--- main.h
+#include "x.h"
+struct S { void (X::*callback)(); X* target; };
+static_assert(sizeof(S) == 16);
+
+=== forced_include
+# The main file has no include to replace.
+flags: -include @DIR@/x.h
+--- x.h
+#pragma once
+struct X { };
+--- main.h
+void run(X const& x);
+
+=== inline_namespace_option
+option: CustomSmartPointerNames=lib::v1::Ptr
+forward: struct X;
+after: compiles
+--- p.h
+namespace lib::inline v1 { template <class T> struct Ptr { T* p; }; }
+--- x.h
+struct X { int a; };
+--- main.h
+#include "x.h"
+#include "p.h"
+// warn: use forward declaration instead of including the header for struct 'X'
+struct S { lib::Ptr<X> p; };
+
+=== opaque_template
+# Without a visible body, the template cannot depend on the definition here.
+forward: struct X;
+after: compiles
+--- x.h
+struct X { ~X(); };
+--- main.h
+#include "x.h"
+template <class T> void destroy(T*& p);
+// warn: use forward declaration instead of including the header for struct 'X'
+inline void drop(X* x) { destroy(x); }
+
+=== constrained_opaque_template
+# The constraint looks into X.
+forward: struct X;
+after: breaks
+--- x.h
+struct X { void clear(); };
+--- main.h
+#include "x.h"
+template <class T> requires requires(T& t) { t.clear(); } int recycle(T& value);
+long recycle(...);
+inline auto drop(X& x) { return recycle(x); }
+
+=== template_with_default_argument
+forward: struct X;
+after: breaks
+--- x.h
+struct X { void clear(); };
+--- main.h
+#include "x.h"
+template <class T, int = sizeof(T)> int recycle(T* value);
+inline auto drop(X* x) { return recycle(x); }
+
+=== explicit_template_argument
+forward: struct X;
+after: compiles
+--- x.h
+struct X { void clear(); };
+--- main.h
+#include "x.h"
+template <class T> void reset() { if constexpr (requires(T& t) { t.clear(); }) { T* p = nullptr; (void)p; } }
+inline void drop(X* x) { reset<X>(); (void)x; }
+
+=== storage_layout
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+template <class T> struct Storage { alignas(T) unsigned char bytes[sizeof(T)]; };
+struct Pool { Storage<X> slots[8]; X* freeList[8]; };
+
+=== nested_type_in_a_field
+forward: struct X;
+after: breaks
+--- x.h
+struct X { using value_type = int; };
+--- main.h
+#include "x.h"
+template <class T> struct Reader { typename T::value_type data; };
+struct Cache { Reader<X> reader; X* streams[2]; };
+
+=== nested_type_behind_a_pointer
+forward: struct X;
+after: breaks
+--- x.h
+struct X { using value_type = int; };
+--- main.h
+#include "x.h"
+template <class T> struct Reader { typename T::value_type* data; };
+struct Cache { Reader<X> reader; X* streams[2]; };
+
+=== layout_of_an_inner_template
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+template <class T> struct Bytes { unsigned char data[sizeof(T)]; };
+template <class T> struct Slot { T* owner; Bytes<T> bytes; };
+struct Cache { Slot<X> slot; X* current; };
+
+=== layout_of_a_nested_class
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+template <class T> struct List { struct Node { Node* next; T value; }; Node first; };
+struct Cache { List<X> list; X* current; };
+
+=== layout_of_a_base
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+template <class T> struct Sized { static_assert(sizeof(T) < 16); };
+template <class T> struct Handle : Sized<T> { T* object; };
+struct Cache { Handle<X> handle; X* current; };
+
+=== constant_in_a_template
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+template <class T> struct Slot { enum { Size = sizeof(T) }; T* object; };
+struct Cache { Slot<X> slot; X* current; };
+
+=== default_argument_of_a_template
+forward: struct X;
+after: breaks
+--- x.h
+struct X { using value_type = int; };
+--- main.h
+#include "x.h"
+template <class T, class Value = typename T::value_type> struct Handle;
+void open(Handle<X>* handle, X* current);
+
+=== constrained_class_template
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+template <class T> requires (sizeof(T) < 16) struct Handle;
+void open(Handle<X>* handle, X* current);
+
+=== partial_specialization
+forward: struct X;
+after: breaks
+--- x.h
+struct X { static constexpr int value = 1; };
+--- main.h
+#include "x.h"
+template <class T, class = void> struct Handle { T* object; };
+template <class T> struct Handle<T, decltype(void(T::value))> { int index; };
+struct Cache { Handle<X> handle; X* current; };
+static_assert(sizeof(Cache) == sizeof(void*) + sizeof(void*) && sizeof(Handle<X>) == sizeof(int));
+
+=== alias_with_an_expression
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+template <unsigned long N> struct Bytes { unsigned char data[N]; };
+template <class T> using Storage = Bytes<sizeof(T)>;
+struct Pool { Storage<X> storage; X* current; };
+
+=== alias_of_a_nested_type
+forward: struct X;
+after: breaks
+--- x.h
+struct X { using value_type = int; };
+--- main.h
+#include "x.h"
+template <class T> using Value = typename T::value_type;
+struct Pool { Value<X> value; X* current; };
+
+=== trait_alias
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+#include <type_traits>
+struct Pool { std::conditional_t<std::is_empty_v<X>, int, X*> value; X* current; };
+
+=== owner_with_a_destructor
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+template <class T> struct Owner { T* object = nullptr; ~Owner() { static_assert(sizeof(T) != 0); delete object; } };
+struct Pool { Owner<X> owner; X* current; Pool() {} };
+
+=== template_of_pointers
+forward: struct X;
+after: compiles
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+template <class T> struct Api { using pointer = T*; T* object; T& get() const; void set(T const& value); };
+// warn: use forward declaration instead of including the header for struct 'X'
+struct User { Api<X> active; X* current; };
+
+=== storage_of_pointers
+# The size of a pointer is known.
+forward: struct X;
+after: compiles
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+template <class T, int N> struct Inline { alignas(T) unsigned char bytes[N * sizeof(T)]; };
+// warn: use forward declaration instead of including the header for struct 'X'
+struct Pool { Inline<X*, 4> slots; };
+
+=== alias_of_a_template_of_pointers
+forward: struct X;
+after: compiles
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+template <class T, int N> struct Ring { T* objects[N]; };
+template <class T> using Pair = Ring<T, 2>;
+// warn: use forward declaration instead of including the header for struct 'X'
+struct User { Pair<X> active; X* current; };
+
+=== dependent_return_type
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+template <class T> auto read(T* object) -> decltype(object->value);
+long read(...);
+inline auto readValue(X* object) { return read(object); }
+static_assert(__is_same(decltype(readValue(nullptr)), int));
+
+=== dependent_return_type_of_an_element
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+template <class T> auto read(T* object) -> decltype(object->value);
+long read(...);
+struct Pair { X* slots[2]; auto first() const { return read(slots[0]); } };
+static_assert(__is_same(decltype(Pair{}.first()), int));
+
+=== dependent_exception_specification
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+template <class T> void fill(T* object) noexcept(sizeof(T) < 16);
+inline void zero(X* object) { fill(object); }
+static_assert(noexcept(fill(static_cast<X*>(nullptr))));
+
+=== dependent_default_argument
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+template <class T> void fill(T* object, unsigned size = sizeof(T));
+inline void zero(X* object) { fill(object); }
+
+=== rejected_overload
+# The compiler examines the template before it selects the other function.
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+#include <type_traits>
+struct Base { };
+void track(void* object);
+template <class T> std::enable_if_t<std::is_base_of_v<Base, T>> track(T* object);
+inline void add(X* object) { track(object); }
+
+=== rejected_constructor
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+#include <type_traits>
+struct Base { };
+struct Tracker { Tracker(void*); template <class T> requires std::is_base_of_v<Base, T> Tracker(T* object); };
+inline void add(X* object) { Tracker tracker{object}; }
+
+=== launder
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+inline X* renew(X* object) { return __builtin_launder(object); }
+
+=== found_through_a_base_class
+# Only the base class associates X with the namespace of the function.
+forward: struct X;
+after: breaks
+--- base.h
+#pragma once
+namespace lib { struct Base { }; void track(void const* object); }
+--- x.h
+#include "base.h"
+struct X : lib::Base { };
+--- main.h
+#include "base.h"
+#include "x.h"
+inline void add(X* object) { track(object); }
+
+=== throw_pointer
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+inline void fail(X* error) { throw error; }
+
+=== throw_element
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+struct Queue { X* errors[4]; void fail(int i) { throw errors[i]; } };
+
+=== throw_member_result
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+#include <vector>
+struct Queue { std::vector<X*> errors; void fail() { throw errors.back(); } };
+
+=== identity_dynamic_cast
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+inline X* cast(X* object) { return dynamic_cast<X*>(object); }
+
+=== compare_related_pointers
+forward: struct Base; struct X;
+after: breaks
+--- x.h
+struct Base { }; struct X : Base { };
+--- main.h
+#include "x.h"
+#include <memory>
+inline bool same(std::shared_ptr<X> const& first, std::shared_ptr<Base> const& second) { return first == second; }
+
+=== delete_an_owner
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+#include <memory>
+struct Handle { std::unique_ptr<X> object; };
+inline void destroy(Handle* handle) { delete handle; }
+
+=== delete_an_owner_of_an_array
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+#include <memory>
+struct Pair { std::unique_ptr<X> slots[2]; };
+inline void destroy(Pair* pair) { delete pair; }
+
+=== destroy_an_owner
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+#include <memory>
+struct Handle { std::unique_ptr<X> object; };
+inline void destroy(Handle* handle) { std::destroy_at(handle); }
+
+=== dependent_conversion
+forward: struct Base; struct X;
+after: breaks
+--- x.h
+struct Base { }; struct X : Base { };
+--- main.h
+#include "x.h"
+template <class T> T convert(X* object) { return static_cast<T>(object); }
+inline Base* base(X* object) { return convert<Base*>(object); }
+
+=== dependent_construction
+# Another instantiation can need the definition.
+forward: struct X;
+after: compiles
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+template <class T> T convert(X* object) { return T(object); }
+struct Holder { Holder(X* object); };
+inline Holder hold(X* object) { return convert<Holder>(object); }
+
+=== atomic_arithmetic
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+#include <atomic>
+struct Cursor { std::atomic<X*> position; void next() { position.fetch_add(1); } };
+
+=== atomic_increment
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+#include <atomic>
+struct Cursor { std::atomic<X*> position; void next() { ++position; } };
+
+=== atomic_pointer
+forward: struct X;
+after: compiles
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+#include <atomic>
+// warn: use forward declaration instead of including the header for struct 'X'
+struct Slot { std::atomic<X*> current; X* get() const { return current.load(); } };
+
+=== reversed_pointers
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+#include <iterator>
+struct Range { X* last; X* back() { return &*std::make_reverse_iterator(last); } };
+
+=== pointer_statements
+forward: struct X;
+after: compiles
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+struct List {
+  // warn: struct 'X'
+  X* items[4];
+  // warn: struct 'X'
+  X* find(X const* item) { for (auto*& next : items) { if (next == item && item) { return next ? next : nullptr; } } return nullptr; }
+};
+
+=== incomplete_neighbour
+# The advice for X would lose Token, which has no definition to include instead.
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int value; }; struct Token;
+--- main.h
+#include "x.h"
+struct Interface { X* active; Token* token; };
+
+=== unused_incomplete_neighbour
+forward: struct X;
+after: compiles
+--- x.h
+struct X { int value; }; struct Token;
+--- main.h
+#include "x.h"
+// warn: use forward declaration instead of including the header for struct 'X'
+struct Interface { X* active; };
+
+=== neighbour_declared_here
+forward: struct X;
+after: compiles
+--- x.h
+struct X { int value; }; struct Token;
+--- main.h
+#include "x.h"
+struct Token;
+// warn: use forward declaration instead of including the header for struct 'X'
+struct Interface { X* active; Token* token; };
+
+=== neighbour_declared_later
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int value; }; struct Token;
+--- main.h
+#include "x.h"
+struct Interface { X* active; Token* token; };
+struct Token;
+
+=== neighbour_in_a_return_type
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int value; }; struct Token { };
+--- main.h
+#include "x.h"
+struct Interface { X* active; Token* get(); };
+
+=== neighbour_in_a_body
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int value; }; struct Token { };
+--- main.h
+#include "x.h"
+struct Interface { X* active; void* get() { Token* token = nullptr; return token; } };
+
+=== both_neighbours
+forward: struct X; struct Token;
+after: compiles
+--- x.h
+struct X { int value; }; struct Token { };
+--- main.h
+#include "x.h"
+struct Interface {
+  // warn: struct 'X'
+  X* active;
+  // warn: struct 'Token'
+  Token* token;
+};
+
+=== elaborated_neighbour
+forward: struct X;
+after: compiles
+--- x.h
+struct X { int value; }; struct Token;
+--- main.h
+#include "x.h"
+// warn: use forward declaration instead of including the header for struct 'X'
+struct Interface { X* active; struct Token* token; };
+
+=== template_template_argument
+forward: struct X;
+after: breaks
+--- x.h
+struct X { }; template <class T> struct Policy { T value; };
+--- main.h
+#include "x.h"
+template <template <class> class P> struct Table { P<int> entries; };
+struct Cache { Table<Policy> values; X* streams[2]; };
+
+=== explicit_specialization_provider
+forward: struct X;
+after: breaks
+--- traits.h
+#pragma once
+template <class T> struct Traits;
+--- x.h
+#include "traits.h"
+struct X { int value; }; template <> struct Traits<int> { long wide; };
+--- main.h
+#include "traits.h"
+#include "x.h"
+struct Cache { Traits<X*>* traits; Traits<int> number; X* current; };
+
+=== namespace_provider
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int value; }; namespace lib { int count(); }
+--- main.h
+#include "x.h"
+using namespace lib;
+struct Interface { X* active; };
+
+=== operator_new_provider
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int value; }; struct Arena { }; void* operator new(decltype(sizeof(0)) size, Arena& arena);
+--- main.h
+#include "x.h"
+struct Arena;
+struct Interface { X* active; int* make(Arena& arena) { return new (arena) int; } };
+
+=== pointer_that_selects_a_specialization
+# The specialization looks into the class behind the pointer.
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+template <class T> struct Traits { static constexpr int size = 0; };
+template <class T> struct Traits<T*> { static constexpr int size = sizeof(T); };
+template <class T> struct Slot { T value; unsigned char padding[Traits<T>::size]; };
+struct Pool { Slot<X*> slot; };

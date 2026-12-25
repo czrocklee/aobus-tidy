@@ -1,0 +1,85 @@
+# SPDX-License-Identifier: MIT
+#
+# A template can use an operator that any namespace of the program declares. A
+# separate file for each case keeps those operators apart.
+
+=== operators_of_the_operand_types
+--- main.cpp
+#include <optional>
+namespace query
+{
+  struct Term
+  {
+    bool active;
+  };
+  constexpr bool operator!(std::optional<Term> const& term) { return !(term && term->active); }
+} // namespace query
+namespace filter
+{
+  struct Flag
+  {
+    constexpr explicit operator bool() const { return true; }
+  };
+  template <class T> constexpr bool operator&&(std::optional<T> optLevel, Flag) { return optLevel.value_or(0) > 0; }
+} // namespace filter
+struct Plain
+{
+  constexpr explicit operator bool() const { return true; }
+};
+constexpr bool missing(std::optional<query::Term> const& optTerm)
+{
+  // warn: use .has_value(), because a user-defined operator could accept the optional
+  if (!bool(optTerm))
+  {
+    return true;
+  }
+  return !optTerm.has_value();
+}
+static_assert(!missing(query::Term{false}) && !std::optional{query::Term{true}} == false);
+constexpr bool enabled(std::optional<int> optLevel, filter::Flag flag, Plain plain)
+{
+  // warn: prefer concise boolean conversion for named optional variables and fields
+  bool const other = optLevel.has_value() && plain;
+  return (optLevel.has_value() && flag) || (flag && optLevel.has_value() && other);
+}
+static_assert(enabled(0, {}, {}));
+
+=== operators_of_an_enclosing_namespace
+--- main.cpp
+#include <optional>
+namespace level
+{
+  constexpr bool operator!(std::optional<int> const& level) { return level.value_or(0) == 0; }
+  constexpr bool missing(std::optional<int> const& optLevel) { return !optLevel.has_value(); }
+  static_assert(!missing(0));
+} // namespace level
+// warn: prefer concise boolean conversion for named optional variables and fields
+constexpr bool missing(std::optional<int> const& optLevel) { return !optLevel.has_value(); }
+
+=== operators_for_a_template_argument
+--- main.cpp
+#include <optional>
+namespace query
+{
+  struct Term
+  {
+    bool active;
+  };
+  constexpr bool operator!(std::optional<Term> const& term) { return !(term && term->active); }
+} // namespace query
+template <class T> constexpr bool missing(std::optional<T> const& optValue) { return !optValue.has_value(); }
+template <class T> constexpr bool selected(std::optional<T> const& optValue) { return !!optValue; }
+static_assert(!missing(std::optional{query::Term{false}}) && !selected(std::optional{query::Term{false}}));
+template <class T> constexpr bool both(std::optional<T> const& optValue, bool flag)
+{
+  // warn: prefer concise boolean conversion for named optional variables and fields
+  return optValue.has_value() && flag;
+}
+
+=== no_operators
+--- main.cpp
+#include <optional>
+// warn: prefer concise boolean conversion for named optional variables and fields
+template <class T> constexpr bool missing(std::optional<T> const& optValue) { return !optValue.has_value(); }
+// warn: .has_value() when materializing bool
+template <class T> constexpr bool selected(std::optional<T> const& optValue) { return !!optValue; }

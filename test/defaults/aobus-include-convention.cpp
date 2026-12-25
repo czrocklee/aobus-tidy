@@ -5,5 +5,5 @@
 struct State
 {
 };
-// warn: #include directive appears after a C++ declaration
+// warn: #include directive appears after a declaration
 #include "../headers/block.h"

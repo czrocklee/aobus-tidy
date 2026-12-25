@@ -3,11 +3,15 @@
 
 #include "IncludeSpellingMap.h"
 
+#include "support/FilePaths.h"
+
+#include <clang/Basic/FileEntry.h>
 #include <clang/Basic/FileManager.h>
-#include <llvm/ADT/SmallString.h>
+#include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/StringRef.h>
 #include <llvm/Support/Error.h>
 #include <llvm/Support/FileSystem.h>
+#include <llvm/Support/FormatVariadic.h>
 #ifdef _MSC_VER
 // LLVM's JSON numeric accessors instantiate narrowing conversions under MSVC /W4.
 #pragma warning(push)
@@ -19,9 +23,10 @@
 #endif
 #include <llvm/Support/MemoryBuffer.h>
 #include <llvm/Support/Path.h>
+#include <llvm/Support/VirtualFileSystem.h>
 
-#include <algorithm>
-#include <cstddef>
+#include <cctype>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -30,11 +35,9 @@ namespace clang::tidy::aobus
 {
   namespace
   {
-    constexpr std::size_t kInlineCapacity = 256;
-
     std::string pathKey(llvm::StringRef name)
     {
-      auto path = llvm::SmallString<kInlineCapacity>{name};
+      auto path = PathBuffer{name};
 #ifdef _WIN32
       std::ranges::replace(path, '\\', '/');
 #endif
@@ -45,23 +48,88 @@ namespace clang::tidy::aobus
       return path.str().str();
 #endif
     }
+
+    std::string directoryKey(llvm::StringRef name)
+    {
+      auto key = pathKey(name);
+
+      if (!key.ends_with('/'))
+      {
+        key.push_back('/');
+      }
+
+      return key;
+    }
+
+    std::string realDirectoryKey(llvm::StringRef name)
+    {
+      auto path = PathBuffer{};
+      return directoryKey(llvm::sys::fs::real_path(name, path) ? name : path.str());
+    }
+
+    bool containsControlCharacter(llvm::StringRef text)
+    {
+      return llvm::any_of(
+        text, [](char character) { return std::iscntrl(static_cast<unsigned char>(character)) != 0; });
+    }
+
+    // One map can serve several platforms, whose absolute paths look different.
+    bool isForeignPath(llvm::StringRef path)
+    {
+      using llvm::sys::path::Style;
+      return !llvm::sys::path::is_absolute(path) &&
+             (llvm::sys::path::is_absolute(path, Style::posix) || llvm::sys::path::is_absolute(path, Style::windows));
+    }
+
+    template<class... Args>
+    llvm::Error invalid(char const* format, Args&&... args)
+    {
+      return llvm::createStringError(llvm::formatv(format, std::forward<Args>(args)...).str());
+    }
+
+    /// The spelling of a path, if both are valid.
+    llvm::Expected<llvm::StringRef> spellingOf(std::string const& source,
+                                               llvm::StringRef key,
+                                               llvm::json::Value const& value)
+    {
+      if (key.empty() || llvm::StringRef{source}.contains('\0') || llvm::sys::path::has_root_path(key) || key == ".." ||
+          key.starts_with("../"))
+      {
+        return invalid("path '{0}' is not relative to a root", source);
+      }
+
+      auto const spelling = value.getAsString().value_or("");
+
+      if (containsControlCharacter(spelling))
+      {
+        return invalid("spelling of '{0}' contains a control character", source);
+      }
+
+      // Delimiters and backslashes are not part of a portable header name.
+      if (spelling.empty() || spelling.trim() != spelling || spelling.find_first_of("<>\"\\") != llvm::StringRef::npos)
+      {
+        return invalid(
+          "spelling '{0}' of '{1}' must be a header name without delimiters or backslashes", spelling, source);
+      }
+
+      return spelling;
+    }
   } // namespace
 
-  bool IncludeSpellingMap::tryLoad(llvm::StringRef filename)
+  llvm::Error IncludeSpellingMap::load(llvm::StringRef filename)
   {
     auto input = llvm::MemoryBuffer::getFile(filename);
 
     if (!input)
     {
-      return false;
+      return llvm::errorCodeToError(input.getError());
     }
 
     auto parsed = llvm::json::parse((*input)->getBuffer());
 
     if (!parsed)
     {
-      llvm::consumeError(parsed.takeError());
-      return false;
+      return parsed.takeError();
     }
 
     auto const* doc = parsed->getAsObject();
@@ -70,87 +138,112 @@ namespace clang::tidy::aobus
 
     if (roots == nullptr || roots->empty() || paths == nullptr)
     {
-      return false;
+      return invalid("expected a nonempty 'roots' array and a 'paths' object");
     }
 
     auto map = IncludeSpellingMap{};
-    auto mapPath = llvm::SmallString<kInlineCapacity>{filename};
+    auto mapPath = PathBuffer{filename};
 
-    if (llvm::sys::fs::make_absolute(mapPath))
+    if (auto const error = llvm::sys::fs::make_absolute(mapPath); error)
     {
-      return false;
+      return llvm::errorCodeToError(error);
     }
 
     for (auto const& root : *roots)
     {
       auto const optRoot = root.getAsString();
 
-      if (!optRoot || optRoot->contains('\0'))
+      if (!optRoot || optRoot->empty() || optRoot->contains('\0'))
       {
-        return false;
+        return invalid("each root must be a path string");
       }
 
-      auto const directory = *optRoot == "." ? llvm::sys::path::parent_path(mapPath) : *optRoot;
-
-      if (!llvm::sys::path::is_absolute(directory))
+      if (isForeignPath(*optRoot))
       {
-        return false;
+        continue;
       }
 
-      if (auto& prefix = map._roots.emplace_back(pathKey(directory)); !prefix.ends_with('/'))
+      auto const isMapDirectory =
+        !containsParentDirectory(*optRoot) && (pathKey(*optRoot).empty() || pathKey(*optRoot) == ".");
+
+      if (!isMapDirectory && !llvm::sys::path::is_absolute(*optRoot))
       {
-        prefix.push_back('/');
+        return invalid("root '{0}' is neither '.' nor absolute", *optRoot);
       }
+
+      auto const directory = isMapDirectory ? llvm::sys::path::parent_path(mapPath) : *optRoot;
+      auto const realPath = realDirectoryKey(directory);
+      map._roots.push_back({
+        .path = containsParentDirectory(directory) ? realPath : directoryKey(directory),
+        .realPath = realPath,
+      });
     }
 
-    // The most specific root wins even if its relative path has no mapping.
-    std::ranges::sort(map._roots, [](auto const& lhs, auto const& rhs) { return lhs.size() > rhs.size(); });
-
-    for (auto const& [source, spelling] : *paths)
+    for (auto const& [source, value] : *paths)
     {
-      auto const optExpected = spelling.getAsString();
       auto const key = pathKey(source.str());
+      auto spelling = spellingOf(source.str(), key, value);
 
-      if (!optExpected || optExpected->trim().empty() || optExpected->contains('\0') || key.empty() ||
-          llvm::StringRef{source}.contains('\0') || llvm::sys::path::has_root_path(key) || key == ".." ||
-          key.starts_with("../"))
+      if (!spelling)
       {
-        return false;
+        return spelling.takeError();
       }
 
-      auto const [it, inserted] = map._paths.try_emplace(key, optExpected->str());
-
-      if (!inserted && it->second != *optExpected)
+      if (auto const [it, inserted] = map._paths.try_emplace(key, spelling->str());
+          !inserted && it->second != *spelling)
       {
-        return false;
+        return invalid("path '{0}' has several spellings", source.str());
       }
     }
 
     *this = std::move(map);
-    return true;
+    return llvm::Error::success();
   }
 
-  llvm::StringRef IncludeSpellingMap::lookup(llvm::StringRef resolvedPath, FileManager const& files) const
+  llvm::StringRef IncludeSpellingMap::lookup(FileEntryRef file, FileManager& files) const
   {
-    if (_paths.empty() || resolvedPath.empty())
+    if (_paths.empty())
     {
       return {};
     }
 
-    auto absolute = llvm::SmallString<kInlineCapacity>{resolvedPath};
-    std::ignore = files.makeAbsolutePath(absolute);
-    auto const path = pathKey(absolute);
-    auto relative = llvm::StringRef{path};
-
-    for (auto const& root : _roots)
+    auto const find = [this](llvm::StringRef path, auto member) -> std::optional<llvm::StringRef>
     {
-      if (relative.consume_front(root))
+      // The most specific root wins even if its relative path has no mapping.
+      auto optRelative = std::optional<llvm::StringRef>{};
+
+      for (auto const& root : _roots)
       {
-        auto const entry = _paths.find(relative);
-        return entry == _paths.end() ? llvm::StringRef{} : llvm::StringRef{entry->second};
+        if (auto relative = path;
+            relative.consume_front(root.*member) && (!optRelative || relative.size() < optRelative->size()))
+        {
+          optRelative = relative;
+        }
       }
+
+      if (!optRelative)
+      {
+        return std::nullopt;
+      }
+
+      auto const entry = _paths.find(*optRelative);
+      return entry == _paths.end() ? llvm::StringRef{} : llvm::StringRef{entry->second};
+    };
+
+    auto const path = absolutePath(file, files);
+
+    if (auto const optSpelling = find(pathKey(path), &Root::path); optSpelling)
+    {
+      return *optSpelling;
     }
 
-    return {};
+    auto real = PathBuffer{};
+
+    if (files.getVirtualFileSystem().getRealPath(path, real))
+    {
+      return {};
+    }
+
+    return find(pathKey(real), &Root::realPath).value_or(llvm::StringRef{});
   }
 } // namespace clang::tidy::aobus

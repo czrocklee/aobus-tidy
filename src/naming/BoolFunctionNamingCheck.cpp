@@ -18,7 +18,6 @@
 #include <clang/ASTMatchers/ASTMatchers.h>
 #include <clang/Basic/CharInfo.h>
 #include <clang/Basic/LLVM.h>
-#include <clang/Basic/Specifiers.h>
 
 #include <algorithm>
 
@@ -28,17 +27,6 @@ namespace clang::tidy::aobus
 {
   namespace
   {
-    FunctionDecl const& boolSourceDeclaration(FunctionDecl const& function)
-    {
-      // An explicitly written specialization owns its contract independently.
-      if (function.getTemplateSpecializationKind() == TSK_ExplicitSpecialization)
-      {
-        return *function.getCanonicalDecl();
-      }
-
-      return function_naming::sourceFunctionDeclaration(function);
-    }
-
     bool hasSourceBoolExpression(Expr const* expression)
     {
       if (expression == nullptr)
@@ -58,13 +46,14 @@ namespace clang::tidy::aobus
       // Only source lookup with no ADL can fix the complete candidate set.
       // Dependent operators and arbitrary callable parameters are not proof.
       return lookup != nullptr && !lookup->requiresADL() && lookup->decls_begin() != lookup->decls_end() &&
-             std::ranges::all_of(lookup->decls(),
-                                 [](NamedDecl const* declaration)
-                                 {
-                                   auto const* function = declaration->getUnderlyingDecl()->getAsFunction();
-                                   return function != nullptr &&
-                                          boolSourceDeclaration(*function).getReturnType()->isBooleanType();
-                                 });
+             std::ranges::all_of(
+               lookup->decls(),
+               [](NamedDecl const* declaration)
+               {
+                 auto const* function = declaration->getUnderlyingDecl()->getAsFunction();
+                 return function != nullptr &&
+                        function_naming::sourceFunctionDeclaration(*function).getReturnType()->isBooleanType();
+               });
     }
 
     bool hasOnlyBoolReturns(Stmt const* statement, bool& hasReturn)
@@ -157,7 +146,7 @@ namespace clang::tidy::aobus
       return;
     }
 
-    FunctionDecl const& sourceFunction = boolSourceDeclaration(*function);
+    FunctionDecl const& sourceFunction = function_naming::sourceFunctionDeclaration(*function);
 
     if (!function_naming::isProjectOwnedNamedFunction(sourceFunction, *result.SourceManager) ||
         _diagnosedFunctions.contains(&sourceFunction) ||
@@ -166,8 +155,8 @@ namespace clang::tidy::aobus
                             [&](StringRef prefix)
                             { return !prefix.empty() && hasWordPrefix(sourceFunction.getName(), prefix); }) ||
         !hasSourceBoolContract(sourceFunction) ||
-        function_naming::isFrameworkRequiredFunction(sourceFunction, *result.SourceManager) ||
-        (&sourceFunction != function && function_naming::isFrameworkRequiredFunction(*function, *result.SourceManager)))
+        function_naming::hasRequiredName(sourceFunction, *result.SourceManager) ||
+        (&sourceFunction != function && function_naming::hasRequiredName(*function, *result.SourceManager)))
     {
       return;
     }

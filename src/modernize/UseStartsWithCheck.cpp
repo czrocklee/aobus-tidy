@@ -12,24 +12,16 @@
 #include <clang/ASTMatchers/ASTMatchFinder.h>
 #include <clang/ASTMatchers/ASTMatchers.h>
 #include <clang/ASTMatchers/ASTMatchersInternal.h>
-#include <clang/ASTMatchers/ASTMatchersMacros.h>
 #include <clang/Basic/LLVM.h>
+#include <llvm/ADT/STLExtras.h>
 
+#include <array>
 #include <cstdint>
 
 using namespace clang::ast_matchers;
 
 namespace clang::tidy::aobus
 {
-  namespace
-  {
-    // NOLINTNEXTLINE(readability-identifier-naming) -- AST_MATCHER_P uses one name for a parameter and a private field.
-    AST_MATCHER_P(CXXMemberCallExpr, hasWrittenNeedle, ast_matchers::internal::Matcher<Expr>, needle)
-    {
-      return Node.getNumArgs() != 0 && needle.matches(*Node.getArg(0)->IgnoreUnlessSpelledInSource(), Finder, Builder);
-    }
-  } // namespace
-
   void UseStartsWithCheck::registerMatchers(MatchFinder* finder)
   {
     // A custom traits::length need not stop at the first zero code unit.
@@ -41,12 +33,16 @@ namespace clang::tidy::aobus
     // A derived class can inherit find() but hide starts_with().
     auto const receiver = on(anyOf(hasType(text), hasType(pointsTo(text))));
     // A user-defined conversion accepted by find() can be ambiguous for starts_with().
-    auto const needle = expr(anyOf(unless(hasType(hasUnqualifiedDesugaredType(recordType()))), hasType(text)));
+    // So can a braced list, or it can have no meaning without the string parameter of find().
+    auto const braced =
+      anyOf(initListExpr(), cxxConstructExpr(isListInitialization(), unless(cxxTemporaryObjectExpr())));
+    auto const needle =
+      expr(unless(braced), anyOf(unless(hasType(hasUnqualifiedDesugaredType(recordType()))), hasType(text)));
     // Resolve dependent receivers, but never prove an explicit offset or count
     // from the value of a single template instantiation.
     auto const find = cxxMemberCallExpr(callee(cxxMethodDecl(hasName("find"), ofClass(stringType))),
                                         receiver,
-                                        hasWrittenNeedle(needle),
+                                        hasArgument(0, algorithm::asWritten(needle)),
                                         anyOf(hasArgument(1, cxxDefaultArgExpr()), unless(isInTemplateInstantiation())))
                         .bind("find_call");
     finder->addMatcher(
@@ -58,10 +54,17 @@ namespace clang::tidy::aobus
 
   namespace
   {
+    // The value can depend on std::is_constant_evaluated().
     bool isConstantEqualTo(Expr const& expr, std::int64_t expected, ASTContext const& context)
     {
-      auto value = Expr::EvalResult{};
-      return expr.EvaluateAsInt(value, context) && value.Val.getInt() == expected;
+      return !expr.isValueDependent() &&
+             llvm::all_of(std::to_array({false, true}),
+                          [&](bool isConstantEvaluated)
+                          {
+                            auto value = Expr::EvalResult{};
+                            return expr.EvaluateAsInt(value, context, Expr::SE_NoSideEffects, isConstantEvaluated) &&
+                                   value.Val.getInt() == expected;
+                          });
     }
 
     // Counted find() reads through embedded NULs, but starts_with(const CharT*)
@@ -92,7 +95,7 @@ namespace clang::tidy::aobus
     auto const* root = result.Nodes.getNodeAs<BinaryOperator>("root");
     auto const* findCall = result.Nodes.getNodeAs<CXXMemberCallExpr>("find_call");
 
-    if (!algorithm::isFileSpelled(*root) || findCall->getNumArgs() < 2 ||
+    if (!algorithm::isEditable(*root, *result.SourceManager) || findCall->getNumArgs() < 2 ||
         !isConstantEqualTo(*findCall->getArg(1), 0, *result.Context))
     {
       return;

@@ -4,11 +4,18 @@
 #include "UnusedSuppressionStyleCheck.h"
 
 #include <clang/AST/ASTContext.h>
+#include <clang/AST/ASTTypeTraits.h>
 #include <clang/AST/Attrs.inc>
 #include <clang/AST/Decl.h>
+#include <clang/AST/DeclBase.h>
+#include <clang/AST/DeclCXX.h>
 #include <clang/AST/Expr.h>
+#include <clang/AST/ExprCXX.h>
+#include <clang/AST/Stmt.h>
+#include <clang/AST/StmtCXX.h>
 #include <clang/ASTMatchers/ASTMatchFinder.h>
 #include <clang/ASTMatchers/ASTMatchers.h>
+#include <clang/ASTMatchers/ASTMatchersMacros.h>
 #include <clang/Basic/LLVM.h>
 #include <clang/Basic/SourceLocation.h>
 
@@ -16,59 +23,84 @@ using namespace clang::ast_matchers;
 
 namespace clang::tidy::aobus
 {
-  void UnusedSuppressionStyleCheck::registerMatchers(MatchFinder* finder)
-  {
-    finder->addMatcher(cStyleCastExpr().bind("cast"), this);
-
-    finder->addMatcher(cxxStaticCastExpr().bind("cast"), this);
-
-    // Match the variable reference directly so discarding a call result such
-    // as std::ignore = read(value) remains valid.
-    finder->addMatcher(
-      cxxOperatorCallExpr(hasOverloadedOperatorName("="),
-                          hasArgument(0, declRefExpr(to(varDecl(hasName("ignore"), isInStdNamespace())))),
-                          hasArgument(1, ignoringParenImpCasts(declRefExpr(to(varDecl().bind("readVar"))))))
-        .bind("ignoreAssign"),
-      this);
-  }
-
   namespace
   {
-    VarDecl const* getSuppressedVar(Expr const* operand)
+    AST_MATCHER(Stmt, isStatementParent)
     {
-      if (operand == nullptr)
-      {
-        return nullptr;
-      }
+      return isa<IfStmt,
+                 ForStmt,
+                 CXXForRangeStmt,
+                 WhileStmt,
+                 DoStmt,
+                 SwitchStmt,
+                 SwitchCase,
+                 LabelStmt,
+                 AttributedStmt>(Node);
+    }
 
-      if (auto const* declRef = dyn_cast<DeclRefExpr>(operand->IgnoreParenImpCasts()); declRef != nullptr)
-      {
-        return dyn_cast<VarDecl>(declRef->getDecl());
-      }
+    bool isMarkedUnused(ValueDecl const& decl)
+    {
+      auto const* binding = dyn_cast<BindingDecl>(&decl);
+      return decl.hasAttr<UnusedAttr>() || (binding != nullptr && binding->getDecomposedDecl()->hasAttr<UnusedAttr>());
+    }
 
-      return nullptr;
+    ValueDecl const* getSuppressedVar(Expr const& operand)
+    {
+      auto const* ref = dyn_cast<DeclRefExpr>(operand.IgnoreParenImpCasts());
+      return ref != nullptr && isa<VarDecl, BindingDecl>(ref->getDecl()) ? ref->getDecl() : nullptr;
+    }
+
+    // Naming a variable from elsewhere can have an effect that an attribute on its declaration lacks:
+    // a lambda captures it, and a thread_local variable is initialized.
+    bool isDeclaredIn(FunctionDecl const* function, ValueDecl const& decl)
+    {
+      auto const* var = dyn_cast<VarDecl>(&decl);
+      return function != nullptr && (var == nullptr || !var->isInitCapture()) &&
+             declaresSameEntity(dyn_cast_or_null<FunctionDecl>(decl.getParentFunctionOrMethod()), function);
     }
   } // namespace
+
+  void UnusedSuppressionStyleCheck::registerMatchers(MatchFinder* finder)
+  {
+    auto const voidCast =
+      mapAnyOf(cStyleCastExpr, cxxStaticCastExpr, cxxFunctionalCastExpr).with(hasType(voidType())).bind("cast");
+    // Match the reference directly so that std::ignore = read(value) remains valid.
+    auto const readVar = declRefExpr(to(valueDecl(anyOf(varDecl(), bindingDecl())).bind("readVar")));
+    auto const assignment =
+      cxxOperatorCallExpr(hasOverloadedOperatorName("="),
+                          hasArgument(0, declRefExpr(to(varDecl(hasName("ignore"), isInStdNamespace())))),
+                          hasArgument(1, ignoringParenImpCasts(readVar)))
+        .bind("ignoreAssign");
+    // In a larger expression the void type itself can affect overload resolution or validity.
+    auto const statement = hasParent(stmt(anyOf(compoundStmt(unless(hasParent(stmtExpr()))), isStatementParent())));
+    auto const suppression = expr(anyOf(voidCast, assignment));
+    finder->addMatcher(
+      traverse(TK_IgnoreUnlessSpelledInSource,
+               expr(ignoringParens(suppression), statement, forCallable(functionDecl().bind("function")))),
+      this);
+  }
 
   void UnusedSuppressionStyleCheck::check(MatchFinder::MatchResult const& result)
   {
     auto const& sm = *result.SourceManager;
+    auto const* function = result.Nodes.getNodeAs<FunctionDecl>("function");
 
     if (auto const* ignoreAssign = result.Nodes.getNodeAs<CXXOperatorCallExpr>("ignoreAssign"); ignoreAssign != nullptr)
     {
       SourceLocation const loc = ignoreAssign->getBeginLoc();
+      auto const* readVar = result.Nodes.getNodeAs<ValueDecl>("readVar");
 
-      if (loc.isInvalid() || loc.isMacroID() || sm.isInSystemHeader(loc))
+      if (loc.isInvalid() || loc.isMacroID() || sm.isInSystemHeader(loc) || isMarkedUnused(*readVar) ||
+          !isDeclaredIn(function, *readVar))
       {
         return;
       }
 
-      auto const* readVar = result.Nodes.getNodeAs<VarDecl>("readVar");
       diag(loc,
            "'std::ignore = %0' suppresses unused warnings; use [[maybe_unused]] "
            "on the declaration instead and reserve std::ignore for discarding "
            "return values")
-        << (readVar != nullptr ? readVar->getName() : StringRef{"expr"});
+        << readVar->getName();
       return;
     }
 
@@ -86,26 +118,34 @@ namespace clang::tidy::aobus
       return;
     }
 
-    if (!cast->getType()->isVoidType())
-    {
-      return;
-    }
-
     auto const* subExpr = cast->getSubExpr();
 
-    if (subExpr == nullptr || subExpr->getType()->isVoidType())
+    if (subExpr == nullptr || subExpr->isTypeDependent() || subExpr->getType()->isVoidType() ||
+        subExpr->containsUnexpandedParameterPack() || subExpr->IgnoreParenImpCasts()->getType().isVolatileQualified())
     {
       return;
     }
 
-    bool const isCStyle = isa<CStyleCastExpr>(cast);
-    auto const castSpelling = StringRef{isCStyle ? "'(void)expr'" : "'static_cast<void>(expr)'"};
-
-    if (auto const* vd = getSuppressedVar(subExpr); vd != nullptr)
+    if (auto const* literal = dyn_cast<IntegerLiteral>(subExpr->IgnoreParenImpCasts());
+        literal != nullptr && literal->getValue().isZero())
     {
-      // Skip if the variable is already [[maybe_unused]] — the cast is
-      // redundant alongside the attribute, but the attribute is the correct fix.
-      if (vd->hasAttr<UnusedAttr>())
+      return;
+    }
+
+    auto castSpelling = StringRef{"'void(expr)'"};
+
+    if (isa<CStyleCastExpr>(cast))
+    {
+      castSpelling = "'(void)expr'";
+    }
+    else if (isa<CXXStaticCastExpr>(cast))
+    {
+      castSpelling = "'static_cast<void>(expr)'";
+    }
+
+    if (auto const* vd = getSuppressedVar(*subExpr); vd != nullptr)
+    {
+      if (isMarkedUnused(*vd) || !isDeclaredIn(function, *vd))
       {
         return;
       }

@@ -10,6 +10,8 @@
 #include <clang/AST/Expr.h>
 #include <clang/ASTMatchers/ASTMatchFinder.h>
 #include <clang/ASTMatchers/ASTMatchers.h>
+#include <clang/Basic/LLVM.h>
+#include <llvm/ADT/ArrayRef.h>
 
 using namespace clang::ast_matchers;
 
@@ -17,16 +19,22 @@ namespace clang::tidy::aobus
 {
   void UseRangesMinMaxCheck::registerMatchers(MatchFinder* finder)
   {
+    auto const function =
+      callee(functionDecl(hasAnyName("::std::min_element", "::std::max_element")).bind("algorithm"));
+    auto const object = hasArgument(
+      0,
+      declRefExpr(
+        to(varDecl(hasAnyName("::std::ranges::min_element", "::std::ranges::max_element")).bind("algorithm"))));
     auto const element =
-      callExpr(callee(functionDecl(hasAnyName("::std::min_element", "::std::max_element")).bind("algorithm")),
-               anyOf(argumentCountIs(2), argumentCountIs(3)),
-               algorithm::wholeContainer());
+      callExpr(anyOf(function, cxxOperatorCallExpr(hasOverloadedOperatorName("()"), object))).bind("element");
     auto const operand = hasUnaryOperand(ignoringParenImpCasts(element));
     // ranges::min/max copy the value. Don't change the identity of a reference,
     // require copying a noncopyable element, or assume a proxy is the value type.
     auto const number = qualType(anyOf(isInteger(), realFloatingPointType()));
-    auto const byValue =
-      anyOf(hasParent(varDecl(hasType(number))), hasParent(returnStmt(forCallable(functionDecl(returns(number))))));
+    auto const variable = varDecl(hasType(number));
+    auto const byValue = anyOf(hasParent(variable),
+                               hasParent(initListExpr(hasParent(variable))),
+                               hasParent(returnStmt(forCallable(functionDecl(returns(number))))));
     auto const value = allOf(operand, hasType(number), byValue);
     finder->addMatcher(
       traverse(TK_IgnoreUnlessSpelledInSource, unaryOperator(hasOperatorName("*"), value).bind("dereference")), this);
@@ -36,16 +44,47 @@ namespace clang::tidy::aobus
       this);
   }
 
+  namespace
+  {
+    bool isKnownRange(Expr const& range, ASTContext& context)
+    {
+      return !match(expr(algorithm::multipassRange()), range, context).empty();
+    }
+
+    bool isWholeRangeSearch(CallExpr const& call, ASTContext& context)
+    {
+      auto const isObject = isa<CXXOperatorCallExpr>(call);
+      auto const arguments = llvm::ArrayRef{call.getArgs(), call.getNumArgs()}.drop_front(isObject ? 1 : 0);
+
+      // The range is evaluated once in both forms, so it can be any expression.
+      if (isObject && isKnownRange(*arguments[0], context))
+      {
+        return true;
+      }
+
+      if (arguments.size() < 2)
+      {
+        return false;
+      }
+
+      auto const* first = algorithm::beginRange(*arguments[0]);
+      auto const* last = algorithm::endRange(*arguments[1]);
+      return first != nullptr && last != nullptr && isKnownRange(*first->IgnoreParenImpCasts(), context) &&
+             algorithm::isStableRange(*first, last);
+    }
+  } // namespace
+
   void UseRangesMinMaxCheck::check(MatchFinder::MatchResult const& result)
   {
     auto const* root = result.Nodes.getNodeAs<Expr>("dereference");
 
-    if (!algorithm::isFileSpelled(*root))
+    if (!algorithm::isEditable(*root, *result.SourceManager) ||
+        !isWholeRangeSearch(*result.Nodes.getNodeAs<CallExpr>("element"), *result.Context))
     {
       return;
     }
 
-    bool const isMin = result.Nodes.getNodeAs<FunctionDecl>("algorithm")->getName() == "min_element";
+    bool const isMin = result.Nodes.getNodeAs<NamedDecl>("algorithm")->getName() == "min_element";
     diag(root->getBeginLoc(), "use std::ranges::%select{min|max}0 instead of dereferencing %select{min|max}0_element")
       << (isMin ? 0 : 1);
   }

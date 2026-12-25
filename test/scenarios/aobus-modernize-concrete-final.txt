@@ -1,0 +1,101 @@
+# SPDX-License-Identifier: MIT
+#
+# Several source files can include the header that declares a private class.
+
+=== derived_in_the_main_file
+--- tree.h
+class Tree
+{
+  struct Node
+  {
+    int value;
+  };
+  // warn at Edge: concrete struct 'Edge' should be marked 'final'
+  struct Edge
+  {
+    int weight;
+  };
+  struct Leaf;
+};
+--- main.cpp
+#include "tree.h"
+// warn at Leaf: concrete struct 'Leaf' should be marked 'final'$
+struct Tree::Leaf
+{
+  struct Extended : Node
+  {
+  };
+  int value;
+};
+
+=== derived_in_a_system_header
+flags: -isystem@DIR@/system
+--- system/adapt.h
+template <class T> struct Storage : T
+{
+  int size;
+};
+template <class T> struct Pool
+{
+  struct Node : T
+  {
+  };
+  Node* first;
+  int count() { return sizeof(Node); }
+};
+template <class T> int measure(T value)
+{
+  struct Adapter : T
+  {
+  };
+  return sizeof(Adapter);
+}
+template <class T> int defer(T value)
+{
+  return [](auto item)
+  {
+    struct Wrapper : decltype(item)
+    {
+    };
+    return static_cast<int>(sizeof(Wrapper));
+  }(value);
+}
+template <class T> struct Holder
+{
+  T value;
+};
+--- main.cpp
+#include <adapt.h>
+namespace
+{
+  struct Arena
+  {
+    int* buffer;
+  };
+  template <class T> struct Allocator
+  {
+    T* buffer;
+  };
+  struct Item
+  {
+    int value;
+  };
+  struct Payload
+  {
+    int value;
+  };
+  struct Deferred
+  {
+    int value;
+  };
+  // warn: concrete struct 'Kept' should be marked 'final'
+  struct Kept
+  {
+    int value;
+  };
+} // namespace
+Storage<Arena> storage;
+Storage<Allocator<int>> allocated;
+int counted = Pool<Item>{}.count();
+int measured = measure(Payload{}) + defer(Deferred{});
+Holder<Kept> kept;

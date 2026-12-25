@@ -5,6 +5,7 @@
 #include <functional>
 #include <istream>
 #include <iterator>
+#include <list>
 #include <ranges>
 #include <vector>
 
@@ -22,9 +23,9 @@ namespace other
 
 void test(Values const& v, Values const& w, std::istream& input)
 {
-  // warn: use std::ranges::contains instead of std::ranges::find != end
+  // warn at std::ranges::find: use std::ranges::contains instead of std::ranges::find != end
   (void)(std::ranges::find(v, 5) != v.end());
-  // warn: use !std::ranges::contains instead of std::ranges::find == end
+  // warn at std::ranges::find: use !std::ranges::contains instead of std::ranges::find == end
   (void)(std::ranges::find(v, 6) == std::ranges::end(v));
   // warn: use std::ranges::contains instead of std::ranges::find != end
   (void)(std::ranges::find(v, 7) != std::end(v));
@@ -125,3 +126,60 @@ void paths(Holder const& h, Holder const& other, Store const* p, Proxy proxy)
   (void)empty(items);
   (void)exists(items, 1);
 }
+
+using Table = int[3];
+#define CHECK(condition) static_cast<void>((condition) ? 0 : 1)
+#define POSITIVE(count) CHECK(count > 0)
+
+void arrays(Table const& table, int const (&row)[3], int (*grid)[3], std::list<int>& list, Values& v)
+{
+  // warn: use std::ranges::contains instead of std::ranges::count > 0
+  (void)(std::ranges::count(table, 1) > 0);
+  // warn: use !std::ranges::contains instead of std::ranges::count == 0
+  (void)(std::ranges::count(row, 1) == 0);
+  // Only named ranges are known to be the same object.
+  (void)(std::ranges::count(*grid, 1) == 0);
+  // warn: use std::ranges::contains instead of std::ranges::find != end
+  (void)(std::ranges::find(row, 1) != std::end(row));
+
+  // warn: use std::ranges::contains instead of std::ranges::find != end
+  (void)(std::ranges::find(list, 1) != list.cend());
+  // warn: use std::ranges::contains instead of std::ranges::count > 0
+  CHECK(std::ranges::count(v, 1) > 0);
+  // warn: use !std::ranges::contains instead of std::ranges::find == end
+  CHECK(std::ranges::find(v, 1) == v.end());
+  POSITIVE(std::ranges::count(v, 1));
+}
+
+// A search calls the free end() if the member does not return a sentinel.
+struct Prefix
+{
+  int data[3]{1, 2, 3};
+  constexpr int const* begin() const { return data; }
+  struct Point
+  {
+    int const* position;
+    Point() = delete;
+    constexpr Point(int const* pointer)
+      : position{pointer}
+    {
+    }
+    constexpr operator int const*() const { return position; }
+  };
+  constexpr Point end() const { return data + 1; }
+  friend constexpr int const* end(Prefix const& prefix) { return prefix.data + 3; }
+};
+struct Whole
+{
+  int data[3]{1, 2, 3};
+  constexpr int const* begin() const { return data; }
+  constexpr int const* end() const { return data + 3; }
+};
+constexpr Prefix prefix;
+constexpr Whole whole;
+static_assert(std::ranges::find(prefix, 2) == prefix.end());
+static_assert(std::ranges::find(prefix, 2) != end(prefix));
+// warn: use !std::ranges::contains instead of std::ranges::find == end
+static_assert(std::ranges::find(whole, 4) == whole.end());
+// warn: use std::ranges::contains instead of std::ranges::find != end
+static_assert(std::ranges::find(prefix, 2) != std::ranges::end(prefix));

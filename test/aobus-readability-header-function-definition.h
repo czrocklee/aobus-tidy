@@ -2,7 +2,30 @@
 
 #include "headers/block.h"
 
-// warn: move non-trivial function definition
+#include <coroutine>
+
+struct Task
+{
+  struct promise_type
+  {
+    Task get_return_object();
+    std::suspend_never initial_suspend() noexcept;
+    std::suspend_never final_suspend() noexcept;
+    void return_void();
+    void unhandled_exception();
+  };
+};
+
+inline Task ready() { co_return; }
+
+// warn at wait: move non-trivial function definition 'wait'
+inline Task wait()
+{
+  co_await std::suspend_always{};
+  co_return;
+}
+
+// warn at sum: move non-trivial function definition
 inline int sum(int a, int b)
 {
   int value = a + b;
@@ -63,12 +86,20 @@ inline int compute<int>(int x)
 
 template <class T> struct Box
 {
+  friend bool operator==(Box const& a, Box const& b)
+  {
+    int size = a.size();
+    return size == b.size();
+  }
+
   int size() const
   {
     int n = sizeof(T);
     return n;
   }
 };
+
+inline bool compare(Box<int> a, Box<int> b) { return a == b; }
 
 inline int instantiate()
 {
@@ -129,15 +160,103 @@ inline void localDeclaration()
 // warn: move non-trivial function definition
 inline void localDefinition()
 {
+  // A local class cannot define its methods elsewhere. The enclosing function counts as one definition.
   struct Local
   {
-    // warn: move non-trivial function definition
     int read()
     {
       int n = 1;
       return n;
     }
   };
+}
+
+inline auto localResult()
+{
+  struct Local
+  {
+    int read()
+    {
+      int n = 1;
+      return n;
+    }
+  };
+  return Local{};
+}
+
+// Outside the class, only the specialization of a plain class can be named.
+template <class T> struct Sized
+{
+  template <class U> int size();
+  template <> int size<int>()
+  {
+    int n = sizeof(T);
+    return n;
+  }
+  struct Nested
+  {
+    template <class U> int size();
+    template <> int size<int>()
+    {
+      int n = sizeof(T);
+      return n;
+    }
+  };
+};
+inline int instantiated()
+{
+  return Sized<char>{}.size<int>() + Sized<char>::Nested{}.size<int>();
+}
+template <> struct Sized<int>
+{
+  template <class U> int size();
+  template <>
+  // warn: move non-trivial function definition
+  int size<int>()
+  {
+    int n = 1;
+    return n;
+  }
+};
+struct Plain
+{
+  template <class U> int size();
+  template <>
+  // warn: move non-trivial function definition
+  int size<int>()
+  {
+    int n = 1;
+    return n;
+  }
+};
+
+// The attribute needs the body in every caller.
+[[gnu::always_inline]] inline int inlined(int x)
+{
+  ++x;
+  return x;
+}
+
+struct Fast
+{
+  int read();
+  __attribute__((always_inline)) int peek()
+  {
+    int n = 1;
+    return n;
+  }
+};
+[[gnu::always_inline]] inline int Fast::read()
+{
+  int n = 1;
+  return n;
+}
+
+// warn: move non-trivial function definition
+[[gnu::noinline]] inline int outlined(int x)
+{
+  ++x;
+  return x;
 }
 
 SECTION(empty) {}

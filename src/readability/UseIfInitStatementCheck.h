@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "support/ConditionalCode.h"
 #include "support/RaiiHeuristics.h"
 
 #include <clang-tidy/ClangTidyCheck.h>
@@ -12,6 +13,8 @@
 #include <clang/Basic/LLVM.h>
 #include <clang/Basic/LangOptions.h>
 
+#include <cstdint>
+
 namespace clang::tidy::aobus
 {
   class UseIfInitStatementCheck : public ClangTidyCheck
@@ -20,6 +23,7 @@ namespace clang::tidy::aobus
     UseIfInitStatementCheck(StringRef name, ClangTidyContext* context);
     bool isLanguageVersionSupported(LangOptions const& langOpts) const override { return langOpts.CPlusPlus17; }
     void storeOptions(ClangTidyOptions::OptionMap& options) override;
+    void registerPPCallbacks(SourceManager const& sm, Preprocessor* pp, Preprocessor* moduleExpanderPP) override;
     void registerMatchers(ast_matchers::MatchFinder* finder) override;
     void check(ast_matchers::MatchFinder::MatchResult const& result) override;
 
@@ -28,6 +32,7 @@ namespace clang::tidy::aobus
     void handleExplicitBlock(ast_matchers::MatchFinder::MatchResult const& result);
 
     RaiiHeuristics _raii;
-    unsigned const _maxDeclarationLength;
+    ConditionalCode _conditionalCode;
+    std::uint32_t const _maxDeclarationLength;
   };
 } // namespace clang::tidy::aobus

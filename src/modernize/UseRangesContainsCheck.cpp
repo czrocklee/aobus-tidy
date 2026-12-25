@@ -23,8 +23,7 @@ namespace clang::tidy::aobus
                                           hasArgument(0, declRefExpr(to(varDecl(hasName("::std::ranges::find"))))),
                                           hasArgument(1, expr().bind("range")))
                         .bind("find");
-    auto const search = hasOperands(
-      ignoringImplicit(ignoringParenImpCasts(find)), ignoringImplicit(ignoringParenImpCasts(algorithm::rangeEnd())));
+    auto const search = hasOperands(algorithm::asWritten(find), algorithm::asWritten(algorithm::rangeEnd()));
 
     // count exhausts an input stream even when the first element matches.
     auto const count = ignoringParenImpCasts(
@@ -49,7 +48,7 @@ namespace clang::tidy::aobus
       comparison = result.Nodes.getNodeAs<Expr>("greater");
     }
 
-    if (!algorithm::isFileSpelled(*comparison))
+    if (!algorithm::isEditable(*comparison, *result.SourceManager))
     {
       return;
     }

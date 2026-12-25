@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: MIT
+
+=== unknown_rule
+option: Rules=Jthread;Jthreads
+invalid: warning: unknown threading rule 'Jthreads'
+--- main.cpp
+int value;
+
+=== private_header_type
+--- worker.h
+#include <thread>
+struct Worker
+{
+  // warn at worker: prefer std::jthread over std::thread for 'worker'
+  std::thread worker;
+};
+--- main.cpp
+#include "worker.h"

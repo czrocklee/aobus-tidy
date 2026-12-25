@@ -3,14 +3,21 @@
 
 #include "PointerNamingConventionCheck.h"
 
+#include "FunctionNamingHelpers.h"
+
 #include <clang-tidy/ClangTidyCheck.h>
 #include <clang-tidy/ClangTidyDiagnosticConsumer.h>
 #include <clang-tidy/ClangTidyOptions.h>
 #include <clang-tidy/utils/OptionsUtils.h>
 #include <clang/AST/Decl.h>
+#include <clang/AST/Expr.h>
 #include <clang/ASTMatchers/ASTMatchFinder.h>
 #include <clang/ASTMatchers/ASTMatchers.h>
 #include <clang/Basic/LLVM.h>
+#include <clang/Basic/SourceManager.h>
+#include <llvm/ADT/STLExtras.h>
+#include <llvm/ADT/StringRef.h>
+#include <llvm/ADT/StringSwitch.h>
 
 #include <algorithm>
 #include <cctype>
@@ -19,6 +26,30 @@ using clang::ast_matchers::MatchFinder;
 
 namespace clang::tidy::aobus
 {
+  namespace
+  {
+    // Returns the type that a standard factory creates, although its declared result depends on the arguments.
+    StringRef createdPointer(FunctionDecl const& function)
+    {
+      if (function.getIdentifier() == nullptr || !function.isInStdNamespace())
+      {
+        return {};
+      }
+
+      return llvm::StringSwitch<StringRef>{function.getName()}
+        .Cases({"make_unique", "make_unique_for_overwrite"}, "std::unique_ptr")
+        .Cases({"make_shared", "make_shared_for_overwrite", "allocate_shared", "allocate_shared_for_overwrite"},
+               "std::shared_ptr")
+        .Default({});
+    }
+
+    bool isSameName(StringRef name, StringRef qualifiedName)
+    {
+      name.consume_front("::");
+      return name == qualifiedName;
+    }
+  } // namespace
+
   PointerNamingConventionCheck::PointerNamingConventionCheck(StringRef name, ClangTidyContext* context)
     : ClangTidyCheck{name, context}
     , _managedPointerTypes{
@@ -45,23 +76,63 @@ namespace clang::tidy::aobus
       return;
     }
 
+    auto const addMatcher = [this, finder](auto const& type, StringRef id)
+    {
+      // The implicit variables are the copies of coroutine parameters and the variables behind bindings.
+      auto const variable = declaratorDecl(hasType(type), unless(isImplicit()));
+      finder->addMatcher(valueDecl(anyOf(variable, bindingDecl(hasType(type)))).bind(id), this);
+    };
+
     if (!_managedPointerTypes.empty())
     {
-      auto const managedPointerRecord = recordType(hasDeclaration(cxxRecordDecl(hasAnyName(_managedPointerTypes))));
-      auto const managed = qualType(hasUnqualifiedDesugaredType(managedPointerRecord));
-      finder->addMatcher(declaratorDecl(hasType(qualType(anyOf(managed, references(managed))))).bind("managed"), this);
+      auto const managedType = qualType(
+        hasDeclaration(namedDecl(anyOf(cxxRecordDecl(), classTemplateDecl()), hasAnyName(_managedPointerTypes))));
+      auto const managed = qualType(hasCanonicalType(managedType));
+      addMatcher(qualType(anyOf(managed, references(managed))), "managed");
+
+      // In a template, the type of auto is not known, but the called function can fix it.
+      finder->addMatcher(varDecl(hasType(autoType()),
+                                 hasInitializer(ignoringParenImpCasts(callExpr(isTypeDependent()).bind("factory"))),
+                                 unless(isInstantiated()))
+                           .bind("created"),
+                         this);
     }
 
     auto const raw = qualType(hasUnqualifiedDesugaredType(pointerType()));
-    finder->addMatcher(declaratorDecl(hasType(qualType(anyOf(raw, references(raw))))).bind("raw"), this);
+    addMatcher(qualType(anyOf(raw, references(raw))), "raw");
+  }
+
+  bool PointerNamingConventionCheck::hasManagedPointerResult(CallExpr const& call) const
+  {
+    auto const candidates = function_naming::callCandidates(call);
+    return !candidates.hasOpenCandidates && !candidates.functions.empty() &&
+           llvm::all_of(
+             candidates.functions,
+             [this](FunctionDecl const* function)
+             {
+               auto const created = createdPointer(*function);
+               return !function_naming::matchedTypeName(function->getReturnType(), _managedPointerTypes).empty() ||
+                      llvm::any_of(_managedPointerTypes,
+                                   [created](StringRef name) { return !created.empty() && isSameName(name, created); });
+             });
   }
 
   void PointerNamingConventionCheck::check(MatchFinder::MatchResult const& result)
   {
-    auto const* managed = result.Nodes.getNodeAs<DeclaratorDecl>("managed");
-    auto const* decl = managed != nullptr ? managed : result.Nodes.getNodeAs<DeclaratorDecl>("raw");
+    auto const* managed = result.Nodes.getNodeAs<ValueDecl>("managed");
 
-    if (decl == nullptr || decl->getIdentifier() == nullptr || decl->getName().empty())
+    if (auto const* factory = result.Nodes.getNodeAs<CallExpr>("factory");
+        factory != nullptr && hasManagedPointerResult(*factory))
+    {
+      managed = result.Nodes.getNodeAs<ValueDecl>("created");
+    }
+
+    auto const* decl = managed != nullptr ? managed : result.Nodes.getNodeAs<ValueDecl>("raw");
+    auto const& sm = *result.SourceManager;
+
+    if (decl == nullptr || decl->getIdentifier() == nullptr || decl->getName().empty() ||
+        decl->isPlaceholderVar(getLangOpts()) || sm.isInSystemHeader(decl->getLocation()) ||
+        sm.isMacroBodyExpansion(decl->getLocation()))
     {
       return;
     }
@@ -74,8 +145,16 @@ namespace clang::tidy::aobus
                              return name.starts_with(candidate) && name.size() > candidate.size() &&
                                     std::isupper(static_cast<unsigned char>(name[candidate.size()])) != 0;
                            });
-    bool const wrongSuffix =
-      !_managedPointerSuffix.empty() && name.ends_with(_managedPointerSuffix) != (managed != nullptr);
+    // The suffix alone is a complete name.
+    auto const matchesSuffix = [this, managed](StringRef words)
+    {
+      return words.ends_with(_managedPointerSuffix) ||
+             (managed != nullptr && words.ltrim('_').equals_insensitive(_managedPointerSuffix));
+    };
+    // A trailing underscore can mark a member, or be part of the configured suffix.
+    auto const words = name.rtrim('_');
+    bool const hasSuffix = matchesSuffix(name) || matchesSuffix(words);
+    bool const wrongSuffix = !_managedPointerSuffix.empty() && !words.empty() && hasSuffix != (managed != nullptr);
 
     if ((prefix == _hungarianPrefixes.end() && !wrongSuffix) ||
         !ast_matchers::match(ast_matchers::isInstantiated(), *decl, *result.Context).empty())

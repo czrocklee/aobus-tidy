@@ -17,12 +17,12 @@ namespace net
 using Response = net::Reply<int>;
 struct State
 {
-  // warn: net::Outcome field 'res' must be named 'out'/'m_out' or end with 'Outcome'
+  // warn at res: net::Outcome field 'res' must be named 'out'/'m_out' or end with 'Outcome'
   Response res;
   Response out;
   Response m_out;
   Response fetchOutcome;
-  // warn: net::Status field 'Outcome' must be named 'out'/'m_out' or end with 'Outcome'
+  // warn at Outcome: net::Status field 'Outcome' must be named 'out'/'m_out' or end with 'Outcome'
   net::Status Outcome;
   // warn: net::Outcome field 'reference'
   Response& reference;
@@ -155,8 +155,28 @@ template <class T, class U> void byOverload(T key, U index)
   auto number = api::load(index);
 }
 
+template <class T> struct Factory
+{
+  static T load(int);
+  static int load(double);
+};
+template <> Response Factory<Response>::load(int);
+
+template <class T> void bySpecialization(T key)
+{
+  // warn: net::Outcome variable 'reply'
+  auto reply = Factory<Response>::load(key);
+}
+
+template <class T> T stored{};
+// warn: net::Status variable 'stored'
+template <> net::Status stored<net::Status>{};
+
 void instantiate()
 {
+  bySpecialization(1);
+  bySpecialization(2.0);
+  decode(stored<Response>);
   byOverload(1, 2.0);
   // warn: net::Outcome variable 'value'
   auto value = Response{};

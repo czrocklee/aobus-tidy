@@ -168,7 +168,7 @@ namespace clang::tidy::aobus
     }
 
     if (!hasTaskContract(source, *function, _taskTypes) ||
-        function_naming::isFrameworkRequiredFunction(source, *result.SourceManager))
+        function_naming::hasRequiredName(source, *result.SourceManager))
     {
       return;
     }

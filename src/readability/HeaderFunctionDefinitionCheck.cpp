@@ -4,6 +4,7 @@
 #include "HeaderFunctionDefinitionCheck.h"
 
 #include <clang/AST/ASTContext.h>
+#include <clang/AST/Attr.h>
 #include <clang/AST/Decl.h>
 #include <clang/AST/DeclBase.h>
 #include <clang/AST/DeclCXX.h>
@@ -53,6 +54,12 @@ namespace clang::tidy::aobus
 
     bool needsVisibleDefinition(FunctionDecl const& function)
     {
+      // A local class cannot define its methods elsewhere.
+      if (function.getParentFunctionOrMethod() != nullptr || function.hasAttr<AlwaysInlineAttr>())
+      {
+        return true;
+      }
+
       if (function.isConstexpr() || function.getReturnType()->getContainedAutoType() != nullptr)
       {
         return true;
@@ -60,12 +67,17 @@ namespace clang::tidy::aobus
 
       if (auto const templatedKind = function.getTemplatedKind(); templatedKind == FunctionDecl::TK_NonTemplate)
       {
-        return function.getDeclContext()->isDependentContext();
+        return function.getDeclContext()->isDependentContext() ||
+               function.getLexicalDeclContext()->isDependentContext();
       }
 
       if (function.getTemplateSpecializationKind() == TSK_ExplicitSpecialization)
       {
-        return false;
+        // No declaration outside a class template can name its member specialization. An instantiation repeats it.
+        auto const* context = function.getLexicalDeclContext();
+        auto const* record = llvm::dyn_cast<CXXRecordDecl>(context);
+        return context->isDependentContext() ||
+               (record != nullptr && record->getTemplateInstantiationPattern() != nullptr);
       }
 
       return true;
@@ -119,6 +131,12 @@ namespace clang::tidy::aobus
     bool hasAllowedBody(FunctionDecl const& function)
     {
       auto const* body = function.getBody();
+
+      if (auto const* coroutine = llvm::dyn_cast_or_null<CoroutineBodyStmt>(body); coroutine != nullptr)
+      {
+        body = coroutine->getBody();
+      }
+
       auto const* compound = llvm::dyn_cast_or_null<CompoundStmt>(body);
 
       if (compound == nullptr)

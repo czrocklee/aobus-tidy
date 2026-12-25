@@ -1,36 +1,53 @@
 // SPDX-License-Identifier: MIT
 
+#include <cstddef>
+#include <memory>
+#include <type_traits>
+#include <vector>
+
 class Host
 {
-  // warn: should be marked 'final'
+  // warn at Internal: concrete struct 'Internal' should be marked 'final'
   struct Internal
   {
+    int value;
   };
 
 public:
   struct Exposed
   {
+    int value;
   };
 };
 
 struct PublicType
 {
+  int value;
 };
 namespace
 {
-  // warn: should be marked 'final'
+  union Value
+  {
+    int number;
+    float fraction;
+  };
+  // warn at Apiary: concrete struct 'Apiary' should be marked 'final'
   struct Apiary
   {
+    int bees;
   };
-  // warn: should be marked 'final'
+  // warn: concrete struct 'WorkerBase' should be marked 'final'
   struct WorkerBase
   {
+    int value;
   };
   struct WorkerParent
   {
+    int value;
   };
   struct ApiWorker
   {
+    int value;
   };
   struct Worker final
   {
@@ -39,9 +56,108 @@ namespace
   {
   protected:
     ExtensionPoint() = default;
+    int value;
   };
   struct Polymorphic
   {
     virtual ~Polymorphic() = default;
   };
+} // namespace
+
+// A final class cannot be a base class.
+template <class T> struct Mixin : T
+{
+};
+template <class T> class Counted
+{
+};
+class Registry
+{
+  struct Entry
+  {
+    int key;
+  };
+  struct Named : Entry
+  {
+  };
+  struct Policy
+  {
+    int limit;
+  };
+  using Alias = Policy;
+  struct Limited : private Alias
+  {
+  };
+  struct Trait
+  {
+    int bits;
+  };
+  Mixin<Trait> trait;
+};
+template <class T> class Table
+{
+  struct Row
+  {
+    int index;
+  };
+  struct Header : Row
+  {
+  };
+  // warn: concrete struct 'Cell' should be marked 'final'
+  struct Cell
+  {
+    T value;
+  };
+};
+Table<int> table;
+
+namespace
+{
+  struct Later
+  {
+    int value;
+  };
+  void local()
+  {
+    struct Derived : Later
+    {
+    };
+  }
+
+  // The code depends on the answer.
+  struct Queried
+  {
+    int value;
+  };
+  static_assert(!__is_final(Queried));
+  struct Trait
+  {
+    int value;
+  };
+  static_assert(!std::is_final_v<Trait> && !std::is_final<Trait>::value);
+
+  // An empty class can take no space in a template that does not find 'final'.
+  struct Release
+  {
+    void operator()(int* value) const;
+  };
+  static_assert(sizeof(std::unique_ptr<int, Release>) == sizeof(int*));
+  struct ReleaseFinal final
+  {
+    void operator()(int* value) const;
+  };
+  static_assert(sizeof(std::unique_ptr<int, ReleaseFinal>) > sizeof(int*));
+  // warn: concrete struct 'Deleter' should be marked 'final'
+  struct Deleter
+  {
+    void operator()(int* value) const;
+    int count;
+  };
+  std::unique_ptr<int, Deleter> owner{nullptr, Deleter{}};
+  // warn: concrete class 'Element' should be marked 'final'
+  class Element
+  {
+    int value;
+  };
+  std::vector<Element> elements;
 } // namespace

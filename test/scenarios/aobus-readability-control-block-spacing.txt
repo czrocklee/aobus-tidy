@@ -1,0 +1,70 @@
+=== function_try_at_end
+--- main.cpp
+int read(int);
+void last(int n) try
+{
+  read(n);
+}
+catch (...)
+{
+  read(n);
+}
+
+=== openmp
+flags: -fopenmp
+--- main.cpp
+int sum(int const* values, int count)
+{
+  int total = 0;
+
+#pragma omp parallel for reduction(+ : total)
+  for (int i = 0; i < count; ++i)
+  {
+    total += values[i];
+  }
+
+  return total;
+}
+
+=== openmp_in_a_branch
+flags: -fopenmp
+--- main.cpp
+void fill(int* values, bool ready)
+{
+  if (ready)
+#pragma omp parallel for
+    for (int i = 0; i < 5; ++i) [[likely]]
+    {
+      values[i] = i;
+    }
+  else
+    values[0] = 0;
+
+  if (ready)
+#pragma omp parallel for
+    for (int i = 0; i < 5; ++i)
+    {
+      values[i] = i;
+    }
+
+  values[0] = 0;
+#pragma omp parallel for // warn: expected a blank line before 'for'
+  for (int i = 0; i < 5; ++i)
+  {
+    values[i] = i;
+  }
+}
+
+=== block_at_end
+# Without a line break, nothing follows the block either.
+unterminated: body.inc
+--- body.inc
+if (n > 0)
+{
+  --n;
+}
+--- main.cpp
+void run(int n)
+{
+#include "body.inc"
+}

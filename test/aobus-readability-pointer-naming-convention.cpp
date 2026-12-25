@@ -17,11 +17,11 @@ namespace other
 } // namespace other
 
 using File = library::Handle<int>;
-// warn: managed pointer variable 'filePtr' should end with 'Ref'
+// warn at filePtr: managed pointer variable 'filePtr' should end with 'Ref'
 void open(File const& filePtr);
 void open(other::Handle<int> const& filePtr);
 File fileRef;
-// warn: managed pointer variable 'owner' should end with 'Ref'
+// warn at owner: managed pointer variable 'owner' should end with 'Ref'
 std::unique_ptr<int> owner;
 // warn: must not use Hungarian notation ('hp' prefix)
 File hpFileRef;
@@ -41,12 +41,22 @@ struct Files
   std::shared_ptr<int> unconfigured;
 };
 
+#define DECLARE_HANDLE(name) File generated, name
+// warn: managed pointer variable 'written' should end with 'Ref'
+DECLARE_HANDLE(written);
+
 template <class T> struct Holder
 {
   T value;
+  // warn: managed pointer variable 'backup' should end with 'Ref'
+  library::Handle<T> backup;
+  other::Handle<T> unrelated;
 };
 Holder<int> number;
 Holder<File> handle;
+
+// warn: managed pointer variable 'input' should end with 'Ref'
+template <class T> void save(std::unique_ptr<T> const& input);
 
 template <class T> void inspect(T lpData)
 {

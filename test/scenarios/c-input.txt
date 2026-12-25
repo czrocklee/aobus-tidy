@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: MIT
+#
+# A project can lint its C files with the same configuration. Only the checks that
+# do not depend on C++ may report anything.
+
+=== c23
+checks: aobus-*
+flags: -xc -std=c23
+main: main.c
+--- main.c
+int *first; // warn at int: file must start with an SPDX license identifier [aobus-license-header]
+struct item {
+  // warn at pNext: must not use Hungarian notation ('p' prefix) [aobus-readability-pointer-naming-convention]
+  struct item *pNext;
+  int (*callback)(void);
+  volatile int m_status;
+  unsigned long long size;
+};
+typedef struct { int values[3]; } numbers;
+static int read_all(struct item const *item, void *unused) {
+  (void)unused;
+  int count = (int)item->size;
+
+  if (count) {
+    return count;
+  }
+
+  return 0;
+}
+bool ready(int count) {
+  bool result = count;
+  numbers list = {{1, 2, 3}};
+  int other[] = {1, 2, 3};
+  for (int i = 0; i < 3; ++i) { // warn at for: expected a blank line before 'for' [aobus-readability-control-block-spacing]
+    list.values[i] = other[i];
+  }
+
+  return result && list.values[0];
+}
+int main(void) { return read_all(0, 0); }
+// warn at #include: #include directive appears after a declaration
+#include <stddef.h>

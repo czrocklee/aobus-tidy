@@ -18,5 +18,5 @@ struct Client
 // warn: local include 'headers/block.h' should use quotes
 #include <headers/block.h>
 #include "headers/entries.inc"
-// warn: #include directive appears after a C++ declaration
+// warn: #include directive appears after a declaration
 #include "headers/local.h"

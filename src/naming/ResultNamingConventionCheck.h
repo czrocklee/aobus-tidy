@@ -33,7 +33,7 @@ namespace clang::tidy::aobus
   private:
     StringRef resultType(QualType type) const;
     bool hasResultInitializerContract(Expr const& source, Expr const& instantiated) const;
-    void diagnoseDeclaration(DeclaratorDecl const& declaration, StringRef typeName);
+    void diagnoseDeclaration(ValueDecl const& declaration, StringRef typeName);
 
     std::vector<StringRef> const _resultTypes;
     StringRef const _shortName;

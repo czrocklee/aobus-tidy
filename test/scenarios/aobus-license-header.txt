@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: MIT
+
+=== carriage_return
+newline: cr
+option: RequiredLicense=MIT
+--- main.cpp
+// SPDX-License-Identifier: MIT
+int value;

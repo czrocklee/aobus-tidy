@@ -31,21 +31,32 @@ namespace clang::tidy::aobus
     void check(ast_matchers::MatchFinder::MatchResult const& result) override;
     void onEndOfTranslationUnit() override;
 
+    // The tokens [begin, end) of one directive, including its continued lines.
+    struct Directive final
+    {
+      size_t begin = 0;
+      size_t end = 0;
+      StringRef keyword;
+    };
+
+    struct FileTokens final
+    {
+      std::vector<Token> tokens;
+      std::vector<Directive> directives;
+    };
+
   private:
-    std::vector<Token> const& getTokens(FileID fid, SourceManager& sm, LangOptions const& langOpts);
+    FileTokens const& getTokens(FileID fid, SourceManager& sm, LangOptions const& langOpts);
     void checkFileOnce(FileID fid, SourceManager& sm, ASTContext& context);
     void checkSpacingBefore(size_t tokenIndex,
-                            std::vector<Token> const& tokens,
+                            FileTokens const& file,
                             StringRef buffer,
                             SourceManager const& sm,
                             StringRef stmtName);
     void checkControlStatement(SourceLocation loc, SourceManager& sm, ASTContext& context, StringRef stmtName);
     void checkBlockStart(SourceLocation loc, SourceManager& sm, ASTContext& context);
     void checkBlockEnd(CompoundStmt const* block, SourceManager& sm, ASTContext& context);
-    void checkSpacingAfterBlock(size_t rBraceIndex,
-                                size_t endIndex,
-                                std::vector<Token> const& tokens,
-                                SourceManager const& sm);
+    void checkSpacingAfterBlock(size_t rBraceIndex, size_t endIndex, FileTokens const& file, SourceManager const& sm);
 
     void handleControlStatement(Stmt const* ctrl,
                                 SourceManager& sm,
@@ -53,13 +64,10 @@ namespace clang::tidy::aobus
     void handleCompoundBlock(CompoundStmt const* block,
                              SourceManager& sm,
                              ast_matchers::MatchFinder::MatchResult const& result);
-    void handleControlBody(CompoundStmt const* ctrlBody,
-                           ASTContext& context,
-                           size_t index,
-                           std::vector<Token> const& tokens);
+    void handleControlBody(CompoundStmt const* ctrlBody, ASTContext& context, size_t index, FileTokens const& file);
 
     std::vector<StringRef> _testBlockMacros;
-    llvm::DenseMap<FileID, std::vector<Token>> _fileTokens;
+    llvm::DenseMap<FileID, FileTokens> _fileTokens;
     llvm::DenseSet<FileID> _processedFiles;
   };
 } // namespace clang::tidy::aobus

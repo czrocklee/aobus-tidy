@@ -3,16 +3,19 @@
 
 #include "ChronoNamingConventionCheck.h"
 
+#include "FunctionNamingHelpers.h"
+
 #include <clang-tidy/ClangTidyCheck.h>
 #include <clang-tidy/ClangTidyDiagnosticConsumer.h>
 #include <clang-tidy/ClangTidyOptions.h>
 #include <clang-tidy/utils/OptionsUtils.h>
 #include <clang/AST/Decl.h>
 #include <clang/AST/DeclBase.h>
-#include <clang/AST/DeclTemplate.h>
 #include <clang/ASTMatchers/ASTMatchFinder.h>
 #include <clang/ASTMatchers/ASTMatchers.h>
+#include <clang/Basic/CharInfo.h>
 #include <clang/Basic/LLVM.h>
+#include <clang/Basic/SourceManager.h>
 #include <llvm/ADT/ArrayRef.h>
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/StringExtras.h>
@@ -20,6 +23,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstddef>
 #include <string>
 
 using clang::ast_matchers::MatchFinder;
@@ -37,7 +41,15 @@ namespace clang::tidy::aobus
       }
 
       auto const start = name.size() - noun.size();
-      return start == 0 || name[start - 1] == '_' || std::isupper(static_cast<unsigned char>(name[start])) != 0;
+
+      if (start == 0 || name[start - 1] == '_')
+      {
+        return true;
+      }
+
+      // STORAGE is one word, but HTTPTimeout has a word that starts after the capitals.
+      auto const isUpper = [name](std::size_t index) { return isUppercase(static_cast<unsigned char>(name[index])); };
+      return isUpper(start) && (!isUpper(start - 1) || (noun.size() > 1 && !isUpper(start + 1)));
     }
 
     bool endsWithApprovedNoun(StringRef name, llvm::ArrayRef<StringRef> nouns)
@@ -45,16 +57,31 @@ namespace clang::tidy::aobus
       return std::ranges::any_of(nouns, [name](StringRef noun) { return endsWithNoun(name, noun); });
     }
 
+    // This includes the lambdas and local classes in a function template.
+    bool isInFunctionTemplate(NamedDecl const& declaration)
+    {
+      for (auto const* context = declaration.getDeclContext(); context != nullptr; context = context->getParent())
+      {
+        if (auto const* function = dyn_cast<FunctionDecl>(context);
+            function != nullptr && function->getTemplatedKind() != FunctionDecl::TK_NonTemplate)
+        {
+          return true;
+        }
+      }
+
+      return false;
+    }
+
     // Factories and conversions can be named after their inputs rather than their return type.
     bool isConversionFunctionName(StringRef name, llvm::ArrayRef<StringRef> prefixes)
     {
-      return std::ranges::any_of(
-        prefixes,
-        [name](StringRef prefix)
-        {
-          return name.starts_with(prefix) &&
-                 (name.size() == prefix.size() || std::isupper(static_cast<unsigned char>(name[prefix.size()])) != 0);
-        });
+      return std::ranges::any_of(prefixes,
+                                 [name](StringRef prefix)
+                                 {
+                                   return name.starts_with(prefix) &&
+                                          (name.size() == prefix.size() || name[prefix.size()] == '_' ||
+                                           isUppercase(static_cast<unsigned char>(name[prefix.size()])));
+                                 });
     }
   } // namespace
 
@@ -99,15 +126,28 @@ namespace clang::tidy::aobus
 
   bool ChronoNamingConventionCheck::isEventName(StringRef name) const
   {
-    name = name.ltrim('_');
-    return !_eventSuffix.empty() && name.size() > _eventSuffix.size() && name.ends_with(_eventSuffix);
+    name = name.trim('_');
+
+    if (_eventSuffix.empty() || name.size() <= _eventSuffix.size())
+    {
+      return false;
+    }
+
+    // In snake case, only the underscore marks the word: saved_at.
+    return name.ends_with(_eventSuffix) ||
+           (name.ends_with_insensitive(_eventSuffix) && name.drop_back(_eventSuffix.size()).ends_with('_'));
   }
 
   bool ChronoNamingConventionCheck::isShortTimePointName(StringRef name) const
   {
-    return llvm::is_contained(_shortTimePointNames, name) ||
-           (!_samplePrefix.empty() && name.consume_front(_samplePrefix) && !name.empty() &&
-            std::ranges::all_of(name, [](char ch) { return std::isdigit(static_cast<unsigned char>(ch)) != 0; }));
+    auto const matches = [this](StringRef candidate)
+    {
+      return llvm::is_contained(_shortTimePointNames, candidate) ||
+             (!_samplePrefix.empty() && candidate.consume_front(_samplePrefix) && !candidate.empty() &&
+              std::ranges::all_of(
+                candidate, [](char ch) { return std::isdigit(static_cast<unsigned char>(ch)) != 0; }));
+    };
+    return matches(name) || matches(name.trim('_'));
   }
 
   StringRef ChronoNamingConventionCheck::redundantStem(StringRef name) const
@@ -135,38 +175,48 @@ namespace clang::tidy::aobus
   {
     using namespace clang::ast_matchers;
 
-    auto const record = recordType(
-      hasDeclaration(classTemplateSpecializationDecl(hasAnyName("::std::chrono::duration", "::std::chrono::time_point"))
-                       .bind("chrono")));
+    // duration<Rep> already fixes the category, unlike a bare Rep instantiated with a duration.
+    auto const record =
+      qualType(hasDeclaration(namedDecl(anyOf(classTemplateDecl(), classTemplateSpecializationDecl()),
+                                        hasAnyName("::std::chrono::duration", "::std::chrono::time_point"))
+                                .bind("chrono")));
     auto const target = pointee(hasCanonicalType(record));
     auto const chronoType = qualType(hasCanonicalType(anyOf(record, referenceType(target), pointerType(target))));
-    finder->addMatcher(declaratorDecl(unless(isImplicit()), hasType(chronoType)).bind("decl"), this);
-    finder->addMatcher(functionDecl(returns(chronoType)).bind("decl"), this);
+    finder->addMatcher(
+      declaratorDecl(unless(isImplicit()), hasType(chronoType), unless(isInstantiated())).bind("decl"), this);
+    finder->addMatcher(functionDecl(returns(chronoType), unless(isInstantiated())).bind("decl"), this);
   }
 
   void ChronoNamingConventionCheck::check(MatchFinder::MatchResult const& result)
   {
     auto const* decl = result.Nodes.getNodeAs<NamedDecl>("decl");
+    auto const& sm = *result.SourceManager;
 
-    if (decl == nullptr || decl->getIdentifier() == nullptr || decl->getName().empty())
+    if (decl == nullptr || decl->getIdentifier() == nullptr || decl->getName().empty() ||
+        decl->isPlaceholderVar(getLangOpts()) || sm.isInSystemHeader(decl->getLocation()) ||
+        sm.isMacroBodyExpansion(decl->getLocation()))
     {
       return;
     }
 
-    if (auto const* fd = dyn_cast<FunctionDecl>(decl->getDeclContext());
-        fd != nullptr && fd->getTemplatedKind() != FunctionDecl::TK_NonTemplate)
+    if (isInFunctionTemplate(*decl))
     {
       return;
     }
 
     StringRef const name = decl->getName();
+    // A trailing underscore marks a field. It is not part of the last word.
+    StringRef const words = name.rtrim('_');
 
-    if (isa<FunctionDecl>(decl) && isConversionFunctionName(name, _conversionPrefixes))
+    if (auto const* function = dyn_cast<FunctionDecl>(decl);
+        function != nullptr && (isConversionFunctionName(name, _conversionPrefixes) ||
+                                !_checkedFunctions.insert(function->getCanonicalDecl()).second ||
+                                function_naming::hasRequiredName(*function, sm)))
     {
       return;
     }
 
-    StringRef const category = result.Nodes.getNodeAs<ClassTemplateSpecializationDecl>("chrono")->getName();
+    StringRef const category = result.Nodes.getNodeAs<NamedDecl>("chrono")->getName();
     bool const timePoint = category == "time_point";
     auto const& nouns = timePoint ? _timePointNouns : _durationNouns;
     auto const hasApprovedEnding = [this, timePoint, &nouns](StringRef candidate)
@@ -175,7 +225,7 @@ namespace clang::tidy::aobus
              (timePoint && (isShortTimePointName(candidate) || isEventName(candidate)));
     };
 
-    if (StringRef const stem = redundantStem(name); !stem.empty())
+    if (StringRef const stem = redundantStem(words); !stem.empty())
     {
       if (!timePoint && isEventName(stem))
       {
@@ -197,7 +247,7 @@ namespace clang::tidy::aobus
       return;
     }
 
-    if (hasApprovedEnding(name))
+    if (hasApprovedEnding(words))
     {
       return;
     }

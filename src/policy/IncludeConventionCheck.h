@@ -9,6 +9,7 @@
 #include <clang-tidy/ClangTidyDiagnosticConsumer.h>
 #include <clang-tidy/ClangTidyOptions.h>
 #include <clang/ASTMatchers/ASTMatchFinder.h>
+#include <clang/Basic/FileEntry.h>
 #include <clang/Basic/LLVM.h>
 #include <clang/Basic/SourceLocation.h>
 #include <clang/Basic/SourceManager.h>
@@ -34,13 +35,19 @@ namespace clang::tidy::aobus
     void check(ast_matchers::MatchFinder::MatchResult const& result) override;
     void onEndOfTranslationUnit() override;
 
-    void checkInclude(SourceLocation hashLoc,
-                      bool isAngled,
-                      StringRef fileName,
-                      StringRef resolvedPath,
-                      CharSourceRange filenameRange,
-                      SrcMgr::CharacteristicKind fileType,
-                      SourceManager const& sm);
+    struct Directive final
+    {
+      SourceLocation hashLoc;
+      // Whether #include_next continues a search that another spelling would restart.
+      bool isNext;
+      bool isAngled;
+      StringRef fileName;
+      CharSourceRange filenameRange;
+      OptionalFileEntryRef file;
+      SrcMgr::CharacteristicKind fileType;
+    };
+
+    void checkInclude(Directive const& directive, Preprocessor& pp);
 
   private:
     std::vector<StringRef> _projectIncludePrefixes;

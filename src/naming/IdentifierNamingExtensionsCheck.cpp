@@ -29,12 +29,6 @@ namespace clang::tidy::aobus
     {
       return !name.empty() && isLowercase(static_cast<unsigned char>(name[0])) && !name.contains('_');
     }
-
-    bool hasPrivateMembers(CXXRecordDecl const* record)
-    {
-      return std::ranges::any_of(
-        record->fields(), [](FieldDecl const* field) { return field->getAccess() == AS_private; });
-    }
   } // namespace
 
   IdentifierNamingExtensionsCheck::IdentifierNamingExtensionsCheck(StringRef name, ClangTidyContext* context)
@@ -45,6 +39,24 @@ namespace clang::tidy::aobus
   void IdentifierNamingExtensionsCheck::storeOptions(ClangTidyOptions::OptionMap& options)
   {
     Options.store(options, "ClassMemberPrefix", _classMemberPrefix);
+  }
+
+  void IdentifierNamingExtensionsCheck::onEndOfTranslationUnit()
+  {
+    _hasPrivateMembers.clear();
+  }
+
+  bool IdentifierNamingExtensionsCheck::hasPrivateMembers(CXXRecordDecl const& record)
+  {
+    auto const [it, inserted] = _hasPrivateMembers.try_emplace(&record, false);
+
+    if (inserted)
+    {
+      it->second =
+        std::ranges::any_of(record.fields(), [](FieldDecl const* field) { return field->getAccess() == AS_private; });
+    }
+
+    return it->second;
   }
 
   void IdentifierNamingExtensionsCheck::registerMatchers(MatchFinder* finder)
@@ -90,7 +102,8 @@ namespace clang::tidy::aobus
           << name << _classMemberPrefix << (_classMemberPrefix == "_" ? " after the underscore" : "");
       }
     }
-    else if (!_classMemberPrefix.empty() && name.starts_with(_classMemberPrefix) && !hasPrivateMembers(record))
+    else if (record->isStruct() && !_classMemberPrefix.empty() && name.starts_with(_classMemberPrefix) &&
+             !record->isAnonymousStructOrUnion() && !hasPrivateMembers(*record))
     {
       diag(field->getLocation(), "struct data member '%0' should use camelCase without %1 prefix")
         << name << prefixLabel;

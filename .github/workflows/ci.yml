@@ -44,7 +44,7 @@ jobs:
             buildifier -mode=check -lint=warn BUILD.bazel
             ruff format --check --target-version py39 script test
             ruff check --target-version py39 script test
-            mypy --strict script/*.py test/verify.py
+            mypy --strict script/*.py test/*.py test/fuzz/*.py
           '
 
       - name: Check source archive, plugin and C++20 consumer

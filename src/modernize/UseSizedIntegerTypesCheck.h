@@ -5,12 +5,12 @@
 #include <clang-tidy/ClangTidyCheck.h>
 #include <clang/Basic/LLVM.h>
 #include <clang/Basic/LangOptions.h>
-#include <llvm/ADT/DenseMap.h>
+#include <clang/Basic/SourceLocation.h>
+#include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/SmallPtrSet.h>
 
 namespace clang
 {
-  class Stmt;
   class ValueDecl;
 } // namespace clang
 
@@ -37,9 +37,15 @@ namespace clang::tidy::aobus
     bool isLanguageVersionSupported(LangOptions const& lang) const override { return lang.CPlusPlus11; }
     void registerMatchers(ast_matchers::MatchFinder* finder) override;
     void check(ast_matchers::MatchFinder::MatchResult const& result) override;
+    void onEndOfTranslationUnit() override;
 
   private:
-    bool isPassedToExternC(ValueDecl const* decl);
-    llvm::DenseMap<Stmt const*, llvm::SmallPtrSet<ValueDecl const*, 4>> _externCArguments;
+    bool isPassedToExternC(ValueDecl const& decl);
+
+    // Every declaration that this translation unit passes to an extern "C" function, or whose pointer or
+    // reference comes from one, and the location of its type specifier.
+    llvm::SmallPtrSet<ValueDecl const*, 16> _externCArguments;
+    llvm::SmallDenseSet<SourceLocation, 16> _externCTypes;
+    bool _hasExternCArguments = false;
   };
 } // namespace clang::tidy::aobus

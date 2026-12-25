@@ -1,0 +1,82 @@
+# SPDX-License-Identifier: MIT
+#
+# The width and the identity of the integer types depend on the target.
+
+=== int64_is_long_long
+flags: --target=x86_64-pc-windows-msvc
+main: main.cpp
+--- main.cpp
+using int64_t = __INT64_TYPE__;
+static_assert(__is_same(int64_t, long long));
+// warn: prefer explicit sized integer type 'std::int64_t' over 'long long'$
+long long ticks;
+// warn: prefer explicit sized integer types over 'long' (review external C API compatibility)
+auto narrow = static_cast<long>(ticks);
+
+=== int64_is_long
+flags: --target=x86_64-unknown-linux-gnu
+main: main.cpp
+--- main.cpp
+using int64_t = __INT64_TYPE__;
+static_assert(__is_same(int64_t, long));
+// warn: 'std::int64_t' over 'long long'; they are different types on this target
+long long ticks;
+// warn: 'std::uint64_t' over 'unsigned long long'; they are different types on this target
+auto bits = static_cast<unsigned long long>(ticks);
+// warn: prefer explicit sized integer type 'std::ptrdiff_t' over 'long'$
+auto narrow = static_cast<long>(ticks);
+
+=== int64_is_long_long_although_long_is_as_wide
+flags: --target=arm64-apple-macos15
+main: main.cpp
+--- main.cpp
+using int64_t = __INT64_TYPE__;
+static_assert(__is_same(int64_t, long long) && sizeof(long) == sizeof(int64_t));
+// warn: prefer explicit sized integer type 'std::int64_t' over 'long long'$
+long long ticks;
+// warn: prefer explicit sized integer type 'std::ptrdiff_t' over 'long'$
+auto narrow = static_cast<long>(ticks);
+
+=== ptrdiff_is_int
+flags: --target=i686-unknown-linux-gnu
+main: main.cpp
+--- main.cpp
+static_assert(__is_same(__PTRDIFF_TYPE__, int) && sizeof(long) == sizeof(int));
+// warn: prefer explicit sized integer types over 'long' (review external C API compatibility)
+auto pointer = static_cast<long*>(nullptr);
+// warn: prefer explicit sized integer type 'std::int64_t' over 'long long'$
+long long ticks;
+
+=== int_has_16_bits
+flags: --target=avr
+main: main.cpp
+--- main.cpp
+static_assert(sizeof(int) == 2);
+// warn: prefer explicit sized integer type 'std::int16_t' over 'int'$
+int count;
+
+=== objective_c_ivars
+flags: -xobjective-c++ -Wno-objc-root-class
+main: main.mm
+--- main.mm
+extern "C" void send(long* address);
+@interface Counter
+{
+@private
+  long _sent;
+  // warn: prefer explicit sized integer types over 'long' (review external C API compatibility)
+  long _kept;
+@protected
+  long _shared;
+}
+- (long)read:(long)input;
+@end
+@implementation Counter
+- (long)read:(long)input
+{
+  send(&_sent);
+  // warn: prefer explicit sized integer types over 'long' (review external C API compatibility)
+  long local = _kept;
+  return local;
+}
+@end

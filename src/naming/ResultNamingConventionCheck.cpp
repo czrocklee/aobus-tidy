@@ -11,7 +11,6 @@
 #include <clang-tidy/utils/OptionsUtils.h>
 #include <clang/AST/Decl.h>
 #include <clang/AST/Expr.h>
-#include <clang/AST/ExprCXX.h>
 #include <clang/AST/Type.h>
 #include <clang/ASTMatchers/ASTMatchFinder.h>
 #include <clang/ASTMatchers/ASTMatchers.h>
@@ -26,10 +25,10 @@ namespace clang::tidy::aobus
 {
   namespace
   {
-    UnresolvedLookupExpr const* unresolvedCallee(Expr const& init)
+    function_naming::CallCandidates initializerCandidates(Expr const& init)
     {
       auto const* call = dyn_cast<CallExpr>(init.IgnoreImplicitAsWritten());
-      return call != nullptr ? dyn_cast<UnresolvedLookupExpr>(call->getCallee()->IgnoreParenImpCasts()) : nullptr;
+      return call != nullptr ? function_naming::callCandidates(*call) : function_naming::CallCandidates{};
     }
   } // namespace
 
@@ -57,11 +56,10 @@ namespace clang::tidy::aobus
 
   bool ResultNamingConventionCheck::hasResultInitializerContract(Expr const& source, Expr const& instantiated) const
   {
-    auto const* lookup = unresolvedCallee(source);
     auto const* instantiatedCall = dyn_cast<CallExpr>(instantiated.IgnoreImplicitAsWritten());
     auto const* resolved = instantiatedCall != nullptr ? instantiatedCall->getDirectCallee() : nullptr;
 
-    if (lookup == nullptr || resolved == nullptr)
+    if (resolved == nullptr)
     {
       return false;
     }
@@ -75,13 +73,9 @@ namespace clang::tidy::aobus
 
     // Resolve only a function named by the source lookup. An arbitrary callable
     // parameter gaining a Result-returning operator() at instantiation is not proof.
-    return std::ranges::any_of(lookup->decls(),
-                               [&callee](NamedDecl const* declaration)
-                               {
-                                 auto const* function = declaration->getUnderlyingDecl()->getAsFunction();
-                                 return function != nullptr &&
-                                        &function_naming::sourceFunctionDeclaration(*function) == &callee;
-                               });
+    return std::ranges::any_of(initializerCandidates(source).functions,
+                               [&callee](FunctionDecl const* function)
+                               { return &function_naming::sourceFunctionDeclaration(*function) == &callee; });
   }
 
   void ResultNamingConventionCheck::registerMatchers(MatchFinder* finder)
@@ -91,13 +85,16 @@ namespace clang::tidy::aobus
       return;
     }
 
-    finder->addMatcher(declaratorDecl(unless(functionDecl())).bind("result_decl"), this);
+    // The implicit variables are the copies of coroutine parameters and the variables behind bindings.
+    finder->addMatcher(
+      valueDecl(anyOf(declaratorDecl(unless(functionDecl()), unless(isImplicit())), bindingDecl())).bind("result_decl"),
+      this);
   }
 
   void ResultNamingConventionCheck::check(MatchFinder::MatchResult const& result)
   {
     auto const& sm = *result.SourceManager;
-    auto const* resultDecl = result.Nodes.getNodeAs<DeclaratorDecl>("result_decl");
+    auto const* resultDecl = result.Nodes.getNodeAs<ValueDecl>("result_decl");
 
     if (resultDecl == nullptr || resultDecl->getIdentifier() == nullptr || resultDecl->getLocation().isMacroID() ||
         sm.isInSystemHeader(resultDecl->getLocation()))
@@ -105,10 +102,15 @@ namespace clang::tidy::aobus
       return;
     }
 
-    if (StringRef const name = resultDecl->getName();
-        name.empty() || name == "_" || name == _shortName ||
-        (name.starts_with(_memberPrefix) && name.drop_front(_memberPrefix.size()) == _shortName) ||
-        (name.ends_with(_suffix) && name != _suffix))
+    auto const isAccepted = [this](StringRef name)
+    {
+      return name.empty() || name == _shortName ||
+             (name.starts_with(_memberPrefix) && name.drop_front(_memberPrefix.size()) == _shortName) ||
+             (name.ends_with(_suffix) && name != _suffix);
+    };
+
+    // A trailing underscore can mark a member, or be part of the configured name.
+    if (auto const name = resultDecl->getName(); isAccepted(name) || isAccepted(name.rtrim('_')))
     {
       return;
     }
@@ -127,18 +129,14 @@ namespace clang::tidy::aobus
 
     // Only an unresolved named call can still prove a contract at instantiation.
     // Avoid building Clang's TU-wide parent map for unrelated declarations.
-    if (typeName.empty() && (!initializedAuto || unresolvedCallee(*variable->getInit()) == nullptr))
+    if (typeName.empty() && (!initializedAuto || initializerCandidates(*variable->getInit()).functions.empty()))
     {
       return;
     }
 
-    static auto const kInstantiated =
-      declaratorDecl(hasAncestor(decl(anyOf(functionDecl(clang::ast_matchers::isTemplateInstantiation()),
-                                            cxxRecordDecl(clang::ast_matchers::isTemplateInstantiation())))));
-
     // Join the two sets at the end of the translation unit so the source pattern
     // and its instantiations can arrive in either order.
-    if (!match(kInstantiated, *resultDecl, *result.Context).empty())
+    if (!match(isInstantiated(), *resultDecl, *result.Context).empty())
     {
       if (initializedAuto && !declaredType.empty())
       {
@@ -171,7 +169,7 @@ namespace clang::tidy::aobus
     }
   }
 
-  void ResultNamingConventionCheck::diagnoseDeclaration(DeclaratorDecl const& declaration, StringRef typeName)
+  void ResultNamingConventionCheck::diagnoseDeclaration(ValueDecl const& declaration, StringRef typeName)
   {
     StringRef const name = declaration.getName();
 

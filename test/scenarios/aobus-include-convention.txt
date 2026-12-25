@@ -1,0 +1,374 @@
+# SPDX-License-Identifier: MIT
+#
+# Advice must reach the same file. These cases depend on search paths, links or
+# command-line includes that one fixture cannot set up.
+
+=== angled_lookup_finds_another_file
+option: ProjectIncludePrefixes=net/
+flags: -I@DIR@/include
+main: app/main.cpp
+--- app/net/config.h
+inline int which() { return 1; }
+--- include/net/config.h
+inline int which() { return 2; }
+--- app/main.cpp
+#include "net/config.h"
+
+=== angled_lookup_finds_nothing
+option: ProjectIncludePrefixes=net/
+main: app/main.cpp
+--- app/net/config.h
+inline int which() { return 1; }
+--- app/main.cpp
+#include "net/config.h"
+
+=== quote_only_search_path
+option: ProjectIncludePrefixes=src/
+flags: -iquote @DIR@
+main: app/main.cpp
+--- src/config.h
+inline int which() { return 1; }
+--- app/main.cpp
+#include "src/config.h"
+
+=== angled_lookup_finds_the_same_file
+option: ProjectIncludePrefixes=net/
+flags: -I@DIR@/include
+main: app/main.cpp
+--- include/net/config.h
+inline int which() { return 1; }
+--- app/main.cpp
+// warn: project include 'net/config.h' should use angle brackets
+#include "net/config.h"
+
+=== quoted_lookup_finds_another_file
+option: SpellingMap=@DIR@/map.json
+flags: -I@DIR@/inc
+main: app/main.cpp
+--- map.json
+{"roots": ["."], "paths": {"inc/sub/c.h": "sub/c.h"}}
+--- inc/sub/c.h
+inline int which() { return 2; }
+--- app/sub/c.h
+inline int which() { return 1; }
+--- app/main.cpp
+#include <sub/c.h>
+
+=== quoted_lookup_finds_the_same_file
+option: SpellingMap=@DIR@/map.json
+flags: -I@DIR@/inc
+main: app/main.cpp
+--- map.json
+{"roots": ["."], "paths": {"inc/sub/c.h": "sub/c.h"}}
+--- inc/sub/c.h
+inline int which() { return 2; }
+--- app/main.cpp
+// warn: local include 'sub/c.h' should use quotes
+#include <sub/c.h>
+
+=== command_line_include
+# There is no source line to change.
+option: ProjectIncludePrefixes=foo/
+flags: -I@DIR@ -include foo/a.h -include stdio.h
+--- foo/a.h
+inline int which() { return 1; }
+--- main.cpp
+int value = which();
+
+=== include_next
+# The mapped spelling would restart the search and miss the wrapped header.
+option: SpellingMap=@DIR@/map.json
+flags: -I@DIR@/a -I@DIR@/b
+--- map.json
+{"roots": ["."], "paths": {"b/w.h": "b/w.h", "a/w.h": "w.h"}}
+--- a/w.h
+#include_next <w.h>
+--- b/w.h
+inline int which() { return 2; }
+--- main.cpp
+#include "w.h"
+
+=== exported_linkage_block
+# The include must stay inside the export.
+flags: -Wno-experimental-header-units
+main: main.cppm
+std: 20
+--- x.h
+struct X { };
+--- main.cppm
+export module m;
+export extern "C++"
+{
+#include "x.h"
+}
+
+=== empty_declaration
+--- x.h
+struct X { };
+--- main.cpp
+;
+#include "x.h"
+
+=== linker_pragma
+flags: --target=x86_64-pc-windows-msvc -fms-extensions
+--- x.h
+struct X { };
+--- main.cpp
+#pragma comment(lib, "user32")
+#include "x.h"
+
+=== neutral_language
+flags: -xc -std=c17
+--- x.h
+struct X { int a; };
+--- main.cpp
+int before;
+// warn: #include directive appears after a declaration
+#include "x.h"
+
+=== linked_directory
+# proj/link/.. is vendor, not proj, because link leaves the directory.
+option: SpellingMap=@DIR@/map.json
+link: proj/link -> ../vendor/dir
+flags: -I@DIR@
+--- map.json
+{"roots": ["."], "paths": {"proj/x.h": "api/x.h"}}
+--- proj/x.h
+struct X { int project; };
+--- vendor/x.h
+struct X { int vendor; };
+--- vendor/dir/keep.h
+struct Keep { };
+--- main.cpp
+#include "proj/link/../x.h"
+
+=== linked_checkout
+option: SpellingMap=@DIR@/real/map.json
+link: alias -> real
+flags: -I@DIR@/alias
+main: alias/main.cpp
+--- real/map.json
+{"roots": ["."], "paths": {"proj/x.h": "api/x.h"}}
+--- real/proj/x.h
+struct X { };
+--- real/main.cpp
+// warn: use the declared include path 'api/x.h' instead of 'proj/x.h'
+#include "proj/x.h"
+
+=== dotted_root
+option: SpellingMap=@DIR@/map.json
+flags: -I@DIR@
+--- map.json
+{"roots": ["./"], "paths": {"proj/x.h": "api/x.h"}}
+--- proj/x.h
+struct X { };
+--- main.cpp
+// warn: use the declared include path 'api/x.h' instead of 'proj/x.h'
+#include "proj/x.h"
+
+=== foreign_root
+# One map can serve several platforms.
+option: SpellingMap=@DIR@/map.json
+flags: -I@DIR@
+--- map.json
+{"roots": [".", "C:/work"], "paths": {"proj/x.h": "api/x.h"}}
+--- proj/x.h
+struct X { };
+--- main.cpp
+// warn: use the declared include path 'api/x.h' instead of 'proj/x.h'
+#include "proj/x.h"
+
+=== missing_map
+option: SpellingMap=@DIR@/missing.json
+invalid: error: missing.json': No such file
+--- main.cpp
+int value = 1;
+
+=== malformed_map
+option: SpellingMap=@DIR@/map.json
+invalid: error: map.json': [2:0
+--- map.json
+{"roots": ["."], "paths": {
+--- main.cpp
+int value = 1;
+
+=== no_roots
+option: SpellingMap=@DIR@/map.json
+invalid: error: map.json': expected a nonempty 'roots' array and a 'paths' object
+--- map.json
+{"roots": [], "paths": {}}
+--- main.cpp
+int value = 1;
+
+=== relative_root
+option: SpellingMap=@DIR@/map.json
+invalid: error: map.json': root 'src' is neither '.' nor absolute
+--- map.json
+{"roots": ["src"], "paths": {"a.h": "a.h"}}
+--- main.cpp
+int value = 1;
+
+=== outside_path
+option: SpellingMap=@DIR@/map.json
+invalid: error: map.json': path '../a.h' is not relative to a root
+--- map.json
+{"roots": ["."], "paths": {"../a.h": "a.h"}}
+--- main.cpp
+int value = 1;
+
+=== delimited_spelling
+# The advice would read #include <<api/a.h>>.
+option: SpellingMap=@DIR@/map.json
+invalid: error: map.json': spelling '<api/a.h>' of 'a.h'
+--- map.json
+{"roots": ["."], "paths": {"a.h": "<api/a.h>"}}
+--- main.cpp
+int value = 1;
+
+=== backslash_spelling
+option: SpellingMap=@DIR@/map.json
+invalid: error: map.json': spelling 'api\a.h' of 'a.h'
+--- map.json
+{"roots": ["."], "paths": {"a.h": "api\\a.h"}}
+--- main.cpp
+int value = 1;
+
+=== contradictory_paths
+option: SpellingMap=@DIR@/map.json
+invalid: error: map.json': path './a.h' has several spellings
+--- map.json
+{"roots": ["."], "paths": {"a.h": "a.h", "./a.h": "b.h"}}
+--- main.cpp
+int value = 1;
+
+=== import_directive
+flags: -fms-extensions -Wno-import-preprocessor-directive-pedantic
+option: ProjectIncludePrefixes=net/
+flags: -I@DIR@
+--- net/a.h
+#pragma once
+--- main.cpp
+// warn: project include 'net/a.h' should use angle brackets
+#import "net/a.h"
+
+=== parent_directory
+# The path to the header leaves the main file's directory and comes back.
+option: SpellingMap=@DIR@/map.json
+main: app/main.cpp
+--- map.json
+{"roots": ["."], "paths": {"proj/x.h": "api/x.h"}}
+--- proj/x.h
+struct X { };
+--- app/main.cpp
+// warn: use the declared include path 'api/x.h' instead of '../proj/x.h'
+#include "../proj/x.h"
+
+=== overlapping_roots
+# Through a link, a longer path can name a less specific root.
+option: SpellingMap=@DIR@/map.json
+link: long_name_of_the_tree -> tree
+flags: -I@DIR@/tree/sub -I@DIR@/tree
+--- map.json
+{"roots": ["@DIR@/long_name_of_the_tree", "@DIR@/tree/sub"], "paths": {"sub/x.h": "sub/x.h", "x.h": "api/x.h"}}
+--- tree/sub/x.h
+struct X { };
+--- main.cpp
+// warn: use the declared include path 'api/x.h' instead of 'x.h'
+#include "x.h"
+
+=== overlapping_roots_through_a_link
+option: SpellingMap=@DIR@/map.json
+link: long_name_of_the_tree -> tree
+link: other -> tree/sub
+flags: -I@DIR@/other
+--- map.json
+{"roots": ["@DIR@/long_name_of_the_tree", "@DIR@/tree/sub"], "paths": {"sub/x.h": "sub/x.h", "x.h": "api/x.h"}}
+--- tree/sub/x.h
+struct X { };
+--- main.cpp
+// warn: use the declared include path 'api/x.h' instead of 'x.h'
+#include "x.h"
+
+=== root_behind_a_link
+# link/.. is vendor, so the map does not cover this directory.
+option: SpellingMap=@DIR@/map.json
+link: link -> vendor/dir
+flags: -I@DIR@ -I@DIR@/vendor
+--- map.json
+{"roots": ["@DIR@/link/.."], "paths": {"x.h": "api/x.h", "y.h": "api/y.h"}}
+--- x.h
+struct X { };
+--- vendor/y.h
+struct Y { };
+--- vendor/dir/keep.h
+struct Keep { };
+--- main.cpp
+#include "x.h"
+// warn: use the declared include path 'api/y.h' instead of 'y.h'
+#include "y.h"
+
+=== map_behind_a_link
+option: SpellingMap=@DIR@/link/../map.json
+link: link -> vendor/dir
+flags: -I@DIR@
+--- vendor/map.json
+{"roots": ["."], "paths": {"x.h": "api/x.h"}}
+--- vendor/x.h
+struct X { };
+--- vendor/dir/keep.h
+struct Keep { };
+--- x.h
+struct Y { };
+--- main.cpp
+#include "x.h"
+// warn: use the declared include path 'api/x.h' instead of 'vendor/x.h'
+#include "vendor/x.h"
+
+=== relative_root_behind_a_link
+option: SpellingMap=@DIR@/map.json
+invalid: error: map.json': root 'link/..' is neither '.' nor absolute
+link: link -> vendor/dir
+--- vendor/dir/keep.h
+struct Keep { };
+--- map.json
+{"roots": ["link/.."], "paths": {"x.h": "api/x.h"}}
+--- main.cpp
+int value = 1;
+
+=== broken_spelling
+option: SpellingMap=@DIR@/map.json
+invalid: error: map.json': spelling of 'x.h' contains a control character
+--- map.json
+{"roots": ["."], "paths": {"x.h": "api/\nx.h"}}
+--- main.cpp
+int value = 1;
+
+=== linked_header_with_other_neighbors
+# Both delimiters find the same file, but it includes another version.h from each directory.
+option: ProjectIncludePrefixes=net/
+flags: -I@DIR@/include
+main: app/main.cpp
+link: app/net/config.h -> ../../include/net/config.h
+--- app/net/version.h
+constexpr int version = 1;
+--- include/net/version.h
+constexpr int version = 2;
+--- include/net/config.h
+#include "version.h"
+--- app/main.cpp
+#include "net/config.h"
+static_assert(version == 1);
+
+=== linked_directory_with_the_same_neighbors
+option: ProjectIncludePrefixes=net/
+flags: -I@DIR@/include
+main: app/main.cpp
+link: app/net -> ../include/net
+--- include/net/version.h
+constexpr int version = 2;
+--- include/net/config.h
+#include "version.h"
+--- app/main.cpp
+// warn: project include 'net/config.h' should use angle brackets
+#include "net/config.h"
+static_assert(version == 2);

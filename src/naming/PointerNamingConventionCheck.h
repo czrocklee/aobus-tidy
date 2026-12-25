@@ -11,6 +11,11 @@
 
 #include <vector>
 
+namespace clang
+{
+  class CallExpr;
+} // namespace clang
+
 namespace clang::tidy::aobus
 {
   class PointerNamingConventionCheck : public ClangTidyCheck
@@ -22,6 +27,8 @@ namespace clang::tidy::aobus
     void check(ast_matchers::MatchFinder::MatchResult const& result) override;
 
   private:
+    bool hasManagedPointerResult(CallExpr const& call) const;
+
     std::vector<StringRef> _managedPointerTypes;
     std::vector<StringRef> _hungarianPrefixes;
     StringRef _managedPointerSuffix;

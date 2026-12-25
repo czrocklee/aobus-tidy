@@ -6,8 +6,8 @@ if(NOT UNIX)
 endif()
 
 find_package(LLVM CONFIG REQUIRED)
-if(LLVM_VERSION_MAJOR LESS 22)
-  message(FATAL_ERROR "AobusTidy requires LLVM 22 or newer; found ${LLVM_PACKAGE_VERSION}")
+if(LLVM_VERSION_MAJOR LESS 23)
+  message(FATAL_ERROR "AobusTidy requires LLVM 23 or newer; found ${LLVM_PACKAGE_VERSION}")
 endif()
 find_package(Clang CONFIG REQUIRED)
 find_program(AOBUS_TIDY_EXECUTABLE NAMES clang-tidy-${LLVM_VERSION_MAJOR} clang-tidy

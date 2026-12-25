@@ -11,6 +11,7 @@ struct Handle
 };
 
 #define IDENTITY(x) x
+#define TEST_VALUE(x) if (auto value = x; value) {}
 
 void test(int* input, int size, double ratio, bool active)
 {
@@ -35,6 +36,8 @@ void test(int* input, int size, double ratio, bool active)
   {
   }
 
+  TEST_VALUE(input)
+  TEST_VALUE(Handle{})
   if (auto ptr = input; ptr != nullptr)
   {
   }
@@ -74,3 +77,38 @@ template <typename T> void checkValue(T input)
 
 template void checkValue<int>(int);
 template void checkValue<int*>(int*);
+
+// A comparison would call the operator of the enumeration.
+enum Status
+{
+  Success,
+  Failed
+};
+bool operator!=(Status, int) = delete;
+namespace mode
+{
+  enum Mode
+  {
+    Off,
+    On
+  };
+  bool operator==(Mode, int) = delete;
+  enum Plain
+  {
+    None,
+    Some
+  };
+} // namespace mode
+void enumerations(Status status, mode::Mode mode, mode::Plain plain)
+{
+  if (auto code = status; code)
+  {
+  }
+  if (auto code = mode; code)
+  {
+  }
+  // warn: use an explicit '!= 0' comparison instead
+  if (auto code = plain; code)
+  {
+  }
+}

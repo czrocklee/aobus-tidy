@@ -8,6 +8,7 @@
 #include <clang-tidy/ClangTidyOptions.h>
 #include <clang/ASTMatchers/ASTMatchFinder.h>
 #include <clang/ASTMatchers/ASTMatchers.h>
+#include <clang/Basic/CharInfo.h>
 #include <clang/Basic/LLVM.h>
 #include <clang/Basic/SourceLocation.h>
 #include <clang/Basic/SourceManager.h>
@@ -35,14 +36,15 @@ namespace clang::tidy::aobus
   {
     auto const& sm = *result.SourceManager;
     auto const fid = sm.getMainFileID();
-    auto const buf = sm.getBufferData(fid);
+    auto buf = sm.getBufferData(fid);
+    buf.consume_front("\xEF\xBB\xBF");
 
     if (buf.empty())
     {
       return;
     }
 
-    auto firstLine = buf.split('\n').first;
+    auto firstLine = buf.take_until([](char character) { return isVerticalWhitespace(character); });
     auto const identifier = firstLine.consume_front("// SPDX-License-Identifier: ") ? firstLine.trim() : StringRef{};
 
     if (auto const loc = sm.getLocForStartOfFile(fid); _requiredLicense.empty())

@@ -9,10 +9,13 @@
 #include <clang-tidy/ClangTidyDiagnosticConsumer.h>
 #include <clang-tidy/ClangTidyOptions.h>
 #include <clang-tidy/utils/OptionsUtils.h>
+#include <clang/AST/ASTTypeTraits.h>
+#include <clang/AST/Decl.h>
 #include <clang/AST/Expr.h>
-#include <clang/AST/NestedNameSpecifierBase.h>
+#include <clang/AST/NestedNameSpecifier.h> // NOLINT(misc-include-cleaner) -- inline location accessors
 #include <clang/ASTMatchers/ASTMatchFinder.h>
 #include <clang/ASTMatchers/ASTMatchers.h>
+#include <clang/Basic/Diagnostic.h>
 #include <clang/Basic/LLVM.h>
 
 #include <algorithm>
@@ -42,28 +45,30 @@ namespace clang::tidy::aobus
   void StdCLibraryQualificationCheck::registerMatchers(MatchFinder* finder)
   {
     finder->addMatcher(
-      callExpr(callee(functionDecl(isExternC())), unless(isExpansionInSystemHeader())).bind("call"), this);
+      traverse(TK_IgnoreUnlessSpelledInSource, callExpr(unless(isExpansionInSystemHeader())).bind("call")), this);
   }
 
   void StdCLibraryQualificationCheck::check(MatchFinder::MatchResult const& result)
   {
     auto const* call = result.Nodes.getNodeAs<CallExpr>("call");
-    auto const* ref = externalCReference(*call, *result.SourceManager);
+    auto const optCall = externalCall(*call, *result.Context);
 
-    if (ref == nullptr || !isCStandardLibraryFunction(ref->getDecl()->getName()) ||
-        (!_checkedFunctions.empty() && !std::ranges::contains(_checkedFunctions, ref->getDecl()->getName())))
+    if (!optCall || optCall->isFoundThroughStd)
     {
       return;
     }
 
-    if (auto const qualifier = ref->getQualifier();
-        qualifier && qualifier.getKind() == NestedNameSpecifier::Kind::Namespace &&
-        qualifier.getAsNamespaceAndPrefix().Namespace->getNamespace()->isStdNamespace())
+    auto const name = optCall->function->getName();
+
+    if (!isCStandardLibraryFunction(name) || !isInStandardNamespace(name, getLangOpts()) ||
+        (!_checkedFunctions.empty() && !std::ranges::contains(_checkedFunctions, name)) ||
+        canStdOverloadDiffer(*call, *optCall->function, *result.Context))
     {
       return;
     }
 
-    diag(ref->getBeginLoc(), "C standard library function '%0' should use 'std::%0' via <c...> header")
-      << ref->getDecl()->getName();
+    diag(optCall->qualifier ? optCall->qualifier.getBeginLoc() : optCall->nameLocation,
+         "C standard library function '%0' should use 'std::%0' via <c...> header")
+      << name;
   }
 } // namespace clang::tidy::aobus

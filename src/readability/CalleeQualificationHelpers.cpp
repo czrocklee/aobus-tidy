@@ -3,66 +3,308 @@
 
 #include "CalleeQualificationHelpers.h"
 
+#include "support/QualifiedNames.h"
+
+#include <clang/AST/ASTContext.h>
 #include <clang/AST/Decl.h>
+#include <clang/AST/DeclBase.h>
+#include <clang/AST/DeclCXX.h>
+#include <clang/AST/DeclTemplate.h>
+#include <clang/AST/DeclarationName.h>
 #include <clang/AST/Expr.h>
+#include <clang/AST/ExprCXX.h>
+#include <clang/AST/NestedNameSpecifier.h> // NOLINT(misc-include-cleaner) -- inline location accessors
+#include <clang/AST/NestedNameSpecifierBase.h>
+#include <clang/AST/OperationKinds.h>
+#include <clang/AST/Type.h>
+#include <clang/Basic/Builtins.h>
 #include <clang/Basic/LLVM.h>
+#include <clang/Basic/LangOptions.h>
 #include <clang/Basic/SourceLocation.h>
 #include <clang/Basic/SourceManager.h>
+#include <clang/Tooling/Inclusions/StandardLibrary.h>
+#include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/StringRef.h>
-#include <llvm/ADT/StringSwitch.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <optional>
 
 namespace clang::tidy::aobus
 {
+  namespace
+  {
+    std::optional<tooling::stdlib::Header> cHeader(llvm::StringRef name)
+    {
+      return tooling::stdlib::Symbol::named("", name, tooling::stdlib::Lang::C)
+        .and_then(&tooling::stdlib::Symbol::header);
+    }
+
+    bool isMathFunction(llvm::StringRef name)
+    {
+      auto const optHeader = cHeader(name);
+      return optHeader && optHeader->name() == "<math.h>";
+    }
+
+    bool isStdNamespace(NestedNameSpecifier qualifier)
+    {
+      return qualifier && qualifier.getKind() == NestedNameSpecifier::Kind::Namespace &&
+             qualifier.getAsNamespaceAndPrefix().Namespace->getNamespace()->isStdNamespace();
+    }
+
+    // The C++ library's own headers also import names into the global namespace.
+    bool isWrittenStdImport(NamedDecl const* found, SourceManager const& sm)
+    {
+      auto const* shadow = dyn_cast<UsingShadowDecl>(found);
+      auto const* import = shadow != nullptr ? dyn_cast<UsingDecl>(shadow->getIntroducer()) : nullptr;
+      return import != nullptr && !sm.isInSystemHeader(import->getLocation()) && isStdNamespace(import->getQualifier());
+    }
+
+    // Argument-dependent lookup during substitution could find another function
+    // for a value, or for a pointer if some namespace declares one.
+    bool canSubstitutionSelectAnother(CallExpr const& call, FunctionDecl const& function)
+    {
+      if (!call.isTypeDependent() &&
+          llvm::none_of(call.arguments(), [](Expr const* argument) { return argument->isTypeDependent(); }))
+      {
+        return false;
+      }
+
+      if (hasNamespaceMember(function.getASTContext(),
+                             function.getDeclName(),
+                             [&](NamedDecl const& found)
+                             {
+                               auto const* other = found.getUnderlyingDecl()->getAsFunction();
+                               return other != nullptr && !declaresSameEntity(other, &function);
+                             }))
+      {
+        return true;
+      }
+
+      return llvm::any_of(llvm::enumerate(call.arguments()),
+                          [&function](auto const& item)
+                          {
+                            auto const& [index, argument] = item;
+                            auto const* source = argument->IgnoreParenImpCasts();
+                            auto const* address = dyn_cast<UnaryOperator>(source);
+                            bool const isPointer = source->getType()->isPointerType() ||
+                                                   (address != nullptr && address->getOpcode() == UO_AddrOf);
+                            return argument->isTypeDependent() &&
+                                   (!isPointer || index >= function.getNumParams() ||
+                                    !function.getParamDecl(index)->getType()->isVoidPointerType());
+                          });
+    }
+
+    DeclContextLookupResult lookupInStd(DeclarationName name, ASTContext const& context)
+    {
+      auto const identifier = context.Idents.find("std");
+
+      if (identifier == context.Idents.end())
+      {
+        return {};
+      }
+
+      for (auto const* declaration : context.getTranslationUnitDecl()->lookup(identifier->second))
+      {
+        if (auto const* ns = dyn_cast<NamespaceDecl>(declaration); ns != nullptr)
+        {
+          return ns->lookup(name);
+        }
+      }
+
+      return {};
+    }
+  } // namespace
+
   bool isCStandardLibraryFunction(llvm::StringRef name)
   {
-    return llvm::StringSwitch<bool>{name}
-      .Cases({"memcpy", "memmove", "memcmp", "memset"}, true)
-      .Cases({"strlen", "strcmp", "strncmp", "strcpy", "strncpy"}, true)
-      .Cases({"strcat", "strncat", "strchr", "strrchr", "strstr"}, true)
-      .Cases({"abs", "labs", "llabs", "fabs", "fabsf", "fabsl"}, true)
-      .Cases({"div", "ldiv", "lldiv"}, true)
-      .Cases({"isalnum", "isalpha", "isblank", "iscntrl", "isdigit"}, true)
-      .Cases({"isgraph", "islower", "isprint", "ispunct", "isspace"}, true)
-      .Cases({"isupper", "isxdigit", "tolower", "toupper"}, true)
-      .Cases({"sin", "cos", "tan", "sqrt", "pow", "log", "exp"}, true)
-      .Cases({"floor", "ceil", "round", "trunc", "fmod"}, true)
-      .Cases({"malloc", "calloc", "realloc", "free"}, true)
-      .Cases({"qsort", "bsearch"}, true)
-      .Cases({"atoi", "atol", "atoll", "atof"}, true)
-      .Cases({"strtol", "strtoul", "strtoll", "strtoull"}, true)
-      .Cases({"strtof", "strtod", "strtold"}, true)
-      .Cases({"sprintf", "snprintf", "vsprintf", "vsnprintf"}, true)
-      .Cases({"fopen", "fclose", "fread", "fwrite", "fseek", "ftell"}, true)
-      .Cases({"fprintf", "fscanf", "fgets", "fputs"}, true)
-      .Cases({"remove", "rename", "tmpfile", "tmpnam"}, true)
-      .Cases({"rand", "srand"}, true)
-      .Cases({"clock", "time", "difftime", "mktime", "strftime"}, true)
-      .Default(false);
+    using tooling::stdlib::Symbol;
+
+    // Clang 23 omits remove from the C++ index and these other functions from the C index.
+    if (llvm::is_contained({"remove", "abort", "_Exit", "div", "ldiv", "lldiv", "imaxdiv", "c8rtomb", "mbrtoc8"}, name))
+    {
+      return true;
+    }
+
+    // Symbol also indexes types and the removed std::gets.
+    if (name.ends_with("_t") || llvm::is_contained({"FILE", "jmp_buf", "lconv", "timespec", "tm", "gets"}, name))
+    {
+      return false;
+    }
+
+    auto const optCHeader = cHeader(name);
+    auto const optCppHeader = Symbol::named("std::", name).and_then(&Symbol::header);
+
+    if (!optCHeader || !optCppHeader)
+    {
+      return false;
+    }
+
+    // Match <foo.h> to <cfoo>, not unrelated names such as <threads.h>'s call_once and std::call_once.
+    auto cName = optCHeader->name();
+    auto cppName = optCppHeader->name();
+    return cName.consume_front("<") && cName.consume_back(".h>") && cppName.consume_front("<c") &&
+           cppName.consume_back(">") && cName == cppName;
   }
 
-  DeclRefExpr const* externalCReference(CallExpr const& call, SourceManager const& sm)
+  bool isInStandardNamespace(llvm::StringRef name, LangOptions const& languageOptions)
   {
-    if (auto const loc = call.getBeginLoc(); loc.isInvalid() || loc.isMacroID() || sm.isInSystemHeader(loc))
+    if (llvm::is_contained({"c8rtomb", "mbrtoc8"}, name))
     {
-      return nullptr;
+      return languageOptions.CPlusPlus20;
     }
 
-    auto const* ref = dyn_cast<DeclRefExpr>(call.getCallee()->IgnoreParenImpCasts());
-
-    if (ref == nullptr || ref->getBeginLoc().isMacroID() || ref->getLocation().isMacroID())
+    if (llvm::is_contained({"aligned_alloc", "timespec_get"}, name))
     {
-      return nullptr;
+      return languageOptions.CPlusPlus17;
     }
 
-    auto const* function = dyn_cast<FunctionDecl>(ref->getDecl());
-
-    if (function == nullptr || function->getIdentifier() == nullptr || sm.isInMainFile(function->getLocation()) ||
-        function->getName().starts_with("__builtin_"))
+    if (languageOptions.CPlusPlus11)
     {
-      return nullptr;
+      return true;
     }
 
-    auto const* context = function->getDeclContext()->getRedeclContext();
-    return context->isTranslationUnit() || context->isStdNamespace() ? ref : nullptr;
+    if (isMathFunction(name))
+    {
+      return llvm::is_contained(
+        {
+          "acos",  "asin",  "atan",  "atan2", "ceil", "cos", "cosh", "exp",  "fabs", "fmod", "log",
+          "log10", "floor", "frexp", "ldexp", "modf", "pow", "sin",  "sinh", "sqrt", "tan",  "tanh",
+        },
+        name);
+    }
+
+    if (auto const optHeader = cHeader(name);
+        optHeader && llvm::is_contained({"<fenv.h>", "<inttypes.h>", "<uchar.h>"}, optHeader->name()))
+    {
+      return false;
+    }
+
+    return !llvm::is_contained(
+      {
+        "_Exit",    "at_quick_exit", "atoll",   "imaxdiv", "isblank",  "iswblank", "lldiv",    "llabs",  "quick_exit",
+        "snprintf", "strtof",        "strtold", "strtoll", "strtoull", "vfscanf",  "vfwscanf", "vscanf", "vsnprintf",
+        "vsscanf",  "vswscanf",      "vwscanf", "wcstof",  "wcstold",  "wcstoll",  "wcstoull",
+      },
+      name);
+  }
+
+  std::optional<ExternalCall> externalCall(CallExpr const& call, ASTContext const& context)
+  {
+    auto const& sm = context.getSourceManager();
+    auto result = ExternalCall{};
+    NamedDecl const* found = nullptr;
+    auto const* callee = call.getCallee()->IgnoreParenImpCasts();
+
+    if (auto const* reference = dyn_cast<DeclRefExpr>(callee); reference != nullptr)
+    {
+      found = reference->getFoundDecl();
+      result.qualifier = reference->getQualifierLoc();
+      result.nameLocation = reference->getLocation();
+    }
+    else if (auto const* lookup = dyn_cast<UnresolvedLookupExpr>(callee);
+             lookup != nullptr && lookup->getNumDecls() == 1)
+    {
+      found = *lookup->decls_begin();
+      result.qualifier = lookup->getQualifierLoc();
+      result.nameLocation = lookup->getNameLoc();
+    }
+
+    if (found == nullptr)
+    {
+      return std::nullopt;
+    }
+
+    result.function = dyn_cast<FunctionDecl>(found->getUnderlyingDecl());
+
+    if (result.function == nullptr || result.function->getIdentifier() == nullptr ||
+        result.function->getName().starts_with("__builtin_"))
+    {
+      return std::nullopt;
+    }
+
+    // Only a system header declares a C library function without C linkage: glibc
+    // overloads strchr for const char*, with the C function's symbol.
+    if (auto const* scope = result.function->getDeclContext()->getRedeclContext();
+        result.function->isExternC()
+          ? !scope->isTranslationUnit() && !scope->isStdNamespace()
+          : !scope->isTranslationUnit() || !sm.isInSystemHeader(result.function->getLocation()))
+    {
+      return std::nullopt;
+    }
+
+    auto const begin = result.qualifier ? result.qualifier.getBeginLoc() : result.nameLocation;
+
+    if (call.getBeginLoc().isMacroID() || begin.isMacroID() || result.nameLocation.isMacroID() ||
+        sm.isInSystemHeader(begin) ||
+        std::ranges::any_of(result.function->redecls(),
+                            [&sm](auto const* declaration) { return sm.isInMainFile(declaration->getLocation()); }))
+    {
+      return std::nullopt;
+    }
+
+    // Compiler intrinsics are not an API, although some headers declare them with C linkage.
+    if (auto const builtin = result.function->getBuiltinID(); context.BuiltinInfo.isTSBuiltin(builtin))
+    {
+      return std::nullopt;
+    }
+
+    if (!result.qualifier && canSubstitutionSelectAnother(call, *result.function))
+    {
+      return std::nullopt;
+    }
+
+    result.isFoundThroughStd =
+      isStdNamespace(result.qualifier.getNestedNameSpecifier()) || isWrittenStdImport(found, sm);
+    return result;
+  }
+
+  bool canStdOverloadDiffer(CallExpr const& call, FunctionDecl const& function, ASTContext const& context)
+  {
+    auto const overloads = lookupInStd(function.getDeclName(), context);
+    auto const isOverloadedOn = [&](std::uint32_t index)
+    {
+      // Without the C++ header, rely on the functions that it is known to overload.
+      if (overloads.empty())
+      {
+        return isMathFunction(function.getName()) || llvm::is_contained({"abs", "div"}, function.getName());
+      }
+
+      return std::ranges::any_of(overloads,
+                                 [&](NamedDecl const* found)
+                                 {
+                                   auto const* overload = dyn_cast<FunctionDecl>(found->getUnderlyingDecl());
+                                   return isa<FunctionTemplateDecl>(found->getUnderlyingDecl()) ||
+                                          (overload != nullptr && (index >= overload->getNumParams() ||
+                                                                   !ASTContext::hasSameUnqualifiedType(
+                                                                     overload->getParamDecl(index)->getType(),
+                                                                     function.getParamDecl(index)->getType())));
+                                 });
+    };
+
+    for (std::uint32_t index = 0; index < std::min(call.getNumArgs(), function.getNumParams()); ++index)
+    {
+      auto const parameter = function.getParamDecl(index)->getType();
+
+      if (!parameter->isArithmeticType())
+      {
+        continue;
+      }
+
+      // A class can have several conversion functions.
+      auto type = call.getArg(index)->IgnoreUnlessSpelledInSource()->getType();
+
+      if (!type->isDependentType() && context.isPromotableIntegerType(type))
+      {
+        type = context.getPromotedIntegerType(type);
+      }
+
+      if (!ASTContext::hasSameUnqualifiedType(type, parameter) && isOverloadedOn(index))
+      {
+        return true;
+      }
+    }
+
+    return false;
   }
 } // namespace clang::tidy::aobus

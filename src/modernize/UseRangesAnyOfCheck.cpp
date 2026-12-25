@@ -25,8 +25,7 @@ namespace clang::tidy::aobus
                                             hasArgument(0, declRefExpr(to(findObject))),
                                             hasArgument(1, expr().bind("range")));
     auto const end = algorithm::rangeEnd();
-    auto const operands =
-      hasOperands(ignoringImplicit(ignoringParenImpCasts(search)), ignoringImplicit(ignoringParenImpCasts(end)));
+    auto const operands = hasOperands(algorithm::asWritten(search), algorithm::asWritten(end));
 
     algorithm::matchSearchComparisons(*finder, this, operands);
   }
@@ -37,7 +36,7 @@ namespace clang::tidy::aobus
     auto const* comparison = equal != nullptr ? equal : result.Nodes.getNodeAs<Expr>("unequal");
     auto const source = comparison->getSourceRange();
 
-    if (!algorithm::isFileSpelled(*comparison) || !algorithm::isEndOfSearchRange(result.Nodes))
+    if (!algorithm::isEditable(*comparison, *result.SourceManager) || !algorithm::isEndOfSearchRange(result.Nodes))
     {
       return;
     }

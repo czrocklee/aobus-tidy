@@ -6,10 +6,12 @@
 #include <clang-tidy/ClangTidyCheck.h>
 #include <clang-tidy/ClangTidyDiagnosticConsumer.h>
 #include <clang-tidy/ClangTidyOptions.h>
+#include <clang/AST/ASTTypeTraits.h>
 #include <clang/ASTMatchers/ASTMatchFinder.h>
 #include <clang/Basic/LLVM.h>
 #include <clang/Basic/LangOptions.h>
 
+#include <optional>
 #include <vector>
 
 namespace clang::tidy::aobus
@@ -27,6 +29,7 @@ namespace clang::tidy::aobus
     bool isLanguageVersionSupported(LangOptions const& lang) const override { return lang.CPlusPlus11; }
     void storeOptions(ClangTidyOptions::OptionMap& options) override;
 
+    std::optional<TraversalKind> getCheckTraversalKind() const override { return TK_IgnoreUnlessSpelledInSource; }
     void registerMatchers(ast_matchers::MatchFinder* finder) override;
     void check(ast_matchers::MatchFinder::MatchResult const& result) override;
 

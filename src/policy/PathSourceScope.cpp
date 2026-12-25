@@ -3,12 +3,12 @@
 
 #include "PathSourceScope.h"
 
+#include "support/FilePaths.h"
+
 #include <clang-tidy/ClangTidyCheck.h>
 #include <clang-tidy/ClangTidyOptions.h>
-#include <clang/Basic/FileManager.h>
 #include <clang/Basic/SourceLocation.h>
 #include <clang/Basic/SourceManager.h>
-#include <llvm/ADT/SmallString.h>
 #include <llvm/ADT/StringRef.h>
 #include <llvm/Support/Error.h>
 #ifdef _MSC_VER
@@ -30,9 +30,6 @@ namespace clang::tidy::aobus
 {
   namespace
   {
-    constexpr std::size_t kInlineCapacity = 256;
-    using PathBuffer = llvm::SmallString<kInlineCapacity>;
-
     void normalize(PathBuffer& path)
     {
       std::ranges::replace(path, '\\', '/');
@@ -79,7 +76,9 @@ namespace clang::tidy::aobus
     {
       auto const optRoot = value.getAsString();
 
-      if (!optRoot || optRoot->empty())
+      if (!optRoot || optRoot->contains('\0') ||
+          (!llvm::sys::path::is_absolute(*optRoot, llvm::sys::path::Style::posix) &&
+           !llvm::sys::path::is_absolute(*optRoot, llvm::sys::path::Style::windows_backslash)))
       {
         continue;
       }
@@ -99,7 +98,7 @@ namespace clang::tidy::aobus
 
     if (_roots.size() != roots->size())
     {
-      check.configurationDiag("invalid SourceRoots entry: expected a nonempty path string");
+      check.configurationDiag("invalid SourceRoots entry: expected an absolute path string");
     }
   }
 
@@ -138,9 +137,8 @@ namespace clang::tidy::aobus
       return _cachedShouldCheck;
     }
 
-    auto filename = PathBuffer{sourceManager.getFilename(spelling)};
-    std::ignore = sourceManager.getFileManager().makeAbsolutePath(filename);
-    normalize(filename);
+    auto const optFile = sourceManager.getFileEntryRefForID(fileId);
+    auto const filename = optFile ? absolutePath(*optFile, sourceManager.getFileManager()) : PathBuffer{};
     auto relative = llvm::StringRef{};
     std::size_t longest = 0;
     bool windows = false;

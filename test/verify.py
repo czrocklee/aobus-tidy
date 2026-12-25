@@ -4,6 +4,7 @@ import json
 import re
 import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 
@@ -13,6 +14,7 @@ def run(*args: str) -> str:
         check=False,
         text=True,
         capture_output=True,
+        timeout=120,
     )
     if (
         result.returncode
@@ -65,17 +67,38 @@ def verify_registry() -> None:
         sys.exit(f"Default fixtures must not override options: {override}")
 
 
-def expected_warnings(source: Path) -> dict[int, str]:
+@dataclass(frozen=True)
+class Marker:
+    message: str
+    column: int = 0
+
+    def matches(self, message: str, column: int) -> bool:
+        """The text is a fragment of the message. A final `$` matches the end."""
+        if self.column and self.column != column:
+            return False
+        if self.message.endswith("$"):
+            return message.endswith(self.message[:-1])
+        return self.message in message
+
+
+def expected_warnings(lines: list[str]) -> dict[int, Marker]:
+    """Read `// warn: message` and `// warn at token: message` markers by line."""
     expected = {}
-    for line, text in enumerate(source.read_text(encoding="utf-8").splitlines(), 1):
-        before, marker, message = text.partition("// warn: ")
-        if marker:
-            number = line if before.strip() else line + 1
-            if not message.strip() or number in expected:
-                sys.exit(f"{source}:{line}: invalid warning marker")
-            expected[number] = message.strip()
-    if not expected:
-        sys.exit(f"{source}: no // warn: markers")
+    for index, text in enumerate(lines):
+        found = re.search(r"// warn(?: at (.+?))?: +(.*\S)", text)
+        if found is None:
+            if "// warn" in text:
+                sys.exit(f"line {index + 1}: invalid warning marker")
+            continue
+        target = index if text[: found.start()].strip() else index + 1
+        column = 0
+        if found[1]:
+            column = lines[target].find(found[1]) + 1
+            if not column:
+                sys.exit(f"line {target + 1}: no '{found[1]}' for the marker")
+        if target + 1 in expected:
+            sys.exit(f"line {index + 1}: second marker for one line")
+        expected[target + 1] = Marker(found[2], column)
     return expected
 
 
@@ -104,7 +127,9 @@ def fixture_config(source: Path, omit: str) -> str:
 def verify(
     source: Path, standard: str, *includes: str, silent: bool = False, omit: str = ""
 ) -> None:
-    expected = expected_warnings(source)
+    expected = expected_warnings(source.read_text(encoding="utf-8").splitlines())
+    if not expected:
+        sys.exit(f"{source}: no // warn: markers")
     if silent:
         expected.clear()
     output = run(
@@ -117,31 +142,38 @@ def verify(
         *(f"-isystem{path}" for path in includes),
     )
     print(output, end="")
+    problems = []
     for diagnostic in output.splitlines():
-        if "warning:" not in diagnostic:
+        if "warning:" not in diagnostic or re.match(r"\s*\d+ \|", diagnostic):
             continue
-        match = re.fullmatch(r"(.+):(\d+):\d+: warning: (.*) \[([^]]+)\]", diagnostic)
+        match = re.fullmatch(r"(.+):(\d+):(\d+): warning: (.*) \[([^]]+)\]", diagnostic)
         if not match:
             sys.exit(f"Unexpected diagnostic: {diagnostic}")
-        path, lineno, message, alias = match.groups()
+        path, lineno, column, message, alias = match.groups()
         required = expected.pop(int(lineno), None)
         if (
             Path(path) != source
             or alias != source.stem
             or not required
-            or required not in message
+            or not required.matches(message, int(column))
         ):
-            sys.exit(f"Unexpected diagnostic: {diagnostic}\nExpected: {required}")
-    if expected:
-        sys.exit(f"Missing {source.stem} diagnostics: {expected}")
+            problems.append(f"Unexpected: {diagnostic}")
+            problems += [f"  Expected: {required.message}"] if required else []
+    problems += [
+        f"Missing: {source}:{line}: {marker.message}"
+        for line, marker in expected.items()
+    ]
+    if problems:
+        sys.exit("\n".join(problems))
 
 
-tidy, plugin, fixture, *flags = sys.argv[1:]
-if fixture == "--registry":
-    verify_registry()
-elif fixture == "--silent":
-    verify(Path(flags[0]), *flags[1:], silent=True)
-elif fixture == "--silent-without":
-    verify(Path(flags[1]), *flags[2:], silent=True, omit=flags[0])
-else:
-    verify(Path(fixture), *flags)
+if __name__ == "__main__":
+    tidy, plugin, fixture, *flags = sys.argv[1:]
+    if fixture == "--registry":
+        verify_registry()
+    elif fixture == "--silent":
+        verify(Path(flags[0]), *flags[1:], silent=True)
+    elif fixture == "--silent-without":
+        verify(Path(flags[1]), *flags[2:], silent=True, omit=flags[0])
+    else:
+        verify(Path(fixture), *flags)

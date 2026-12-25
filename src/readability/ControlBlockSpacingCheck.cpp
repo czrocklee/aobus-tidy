@@ -9,8 +9,10 @@
 #include <clang-tidy/utils/OptionsUtils.h>
 #include <clang/AST/ASTContext.h>
 #include <clang/AST/ASTTypeTraits.h>
+#include <clang/AST/Decl.h>
 #include <clang/AST/Stmt.h>
 #include <clang/AST/StmtCXX.h>
+#include <clang/AST/StmtOpenMP.h>
 #include <clang/ASTMatchers/ASTMatchFinder.h>
 #include <clang/ASTMatchers/ASTMatchers.h>
 #include <clang/Basic/Diagnostic.h>
@@ -21,11 +23,14 @@
 #include <clang/Lex/Lexer.h>
 #include <clang/Lex/Token.h>
 #include <llvm/ADT/STLExtras.h>
+#include <llvm/ADT/SmallVector.h>
 #include <llvm/ADT/StringRef.h>
 #include <llvm/Support/Casting.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <utility>
 #include <vector>
 
@@ -69,21 +74,68 @@ namespace clang::tidy::aobus
       return index < tokens.size() && tokens[index].is(tok::semi) ? index : tokens.size();
     }
 
-    bool hasFollowingHandler(CXXCatchStmt const& handler, ASTContext& context)
+    Stmt const* withAttributes(Stmt const* stmt, ASTContext& context)
     {
-      for (auto const& parent : context.getParents(handler))
+      for (auto const& parent : context.getParents(*stmt))
       {
-        if (auto const* tryStmt = parent.get<CXXTryStmt>(); tryStmt != nullptr)
+        if (auto const* attributed = parent.get<AttributedStmt>(); attributed != nullptr)
         {
-          if (std::uint32_t const count = tryStmt->getNumHandlers();
-              count > 0 && tryStmt->getHandler(count - 1) != &handler)
-          {
-            return true;
-          }
+          return attributed;
         }
       }
 
-      return false;
+      return stmt;
+    }
+
+    // The statement with its labels, attributes and OpenMP directives, as the parent contains it.
+    Stmt const* withWrappers(Stmt const* stmt, ASTContext& context)
+    {
+      auto node = DynTypedNode::create(*stmt);
+
+      while (true)
+      {
+        auto const parents = context.getParents(node);
+
+        if (parents.empty())
+        {
+          return stmt;
+        }
+
+        node = parents[0];
+
+        if (auto const* wrapper = node.get<Stmt>(); isa_and_nonnull<AttributedStmt,
+                                                                    LabelStmt,
+                                                                    SwitchCase,
+                                                                    CapturedStmt,
+                                                                    OMPExecutableDirective,
+                                                                    OMPCanonicalLoop>(wrapper))
+        {
+          stmt = wrapper;
+        }
+        else if (node.get<CapturedDecl>() == nullptr)
+        {
+          return stmt;
+        }
+      }
+    }
+
+    bool isControlParent(DynTypedNode const& parent)
+    {
+      auto const* stmt = parent.get<Stmt>();
+      return stmt != nullptr &&
+             llvm::isa<IfStmt, ForStmt, CXXForRangeStmt, WhileStmt, DoStmt, SwitchStmt, CXXTryStmt, CXXCatchStmt>(stmt);
+    }
+
+    bool hasFollowingBranch(Stmt const& control, Stmt const* body)
+    {
+      if (auto const* branch = llvm::dyn_cast<IfStmt>(&control); branch != nullptr)
+      {
+        return branch->getThen() == body && branch->getElse() != nullptr;
+      }
+
+      auto const* attempt = llvm::dyn_cast<CXXTryStmt>(&control);
+      return attempt != nullptr && attempt->getNumHandlers() != 0 &&
+             attempt->getHandler(attempt->getNumHandlers() - 1) != body;
     }
 
     StringRef tokenGap(Token const& left, Token const& right, StringRef buffer, SourceManager const& sm)
@@ -132,15 +184,13 @@ namespace clang::tidy::aobus
 
     size_t skipSameLineTokens(size_t startIndex, std::vector<Token> const& tokens, SourceManager const& sm)
     {
-      std::uint32_t const line = sm.getSpellingLineNumber(tokens[startIndex].getLocation());
-      size_t index = startIndex + 1;
-
-      while (index < tokens.size() && sm.getSpellingLineNumber(tokens[index].getLocation()) == line)
-      {
-        index++;
-      }
-
-      return index;
+      auto const [fid, offset] = sm.getDecomposedLoc(tokens[startIndex].getLocation());
+      std::uint32_t const line = sm.getLineNumber(fid, offset);
+      // Search instead of walking: a generated file can have thousands of blocks on one line.
+      auto const rest = llvm::drop_begin(tokens, startIndex + 1);
+      auto const next = llvm::partition_point(
+        rest, [&](Token const& token) { return sm.getLineNumber(fid, sm.getFileOffset(token.getLocation())) == line; });
+      return static_cast<size_t>(next - tokens.begin());
     }
 
     size_t skipLeadingComments(size_t nextIndex, std::vector<Token> const& tokens, SourceManager const& sm)
@@ -188,67 +238,141 @@ namespace clang::tidy::aobus
       return false;
     }
 
-    // The raw lexer retains comments for spacing checks, but a leading
-    // comment counts as whitespace when deciding whether '#' starts a line.
-    size_t logicalLineStartIndex(size_t index,
-                                 std::vector<Token> const& tokens,
-                                 StringRef buffer,
-                                 SourceManager const& sm)
+    StringRef directiveKeywordAt(size_t index, ControlBlockSpacingCheck::FileTokens const& file)
     {
-      size_t first = index;
-
-      while (first > 0 && !containsLogicalLineBreak(tokenGap(tokens[first - 1], tokens[first], buffer, sm)))
-      {
-        --first;
-      }
-
-      while (first + 1 < tokens.size() && tokens[first].is(tok::comment) &&
-             !containsLogicalLineBreak(tokenGap(tokens[first], tokens[first + 1], buffer, sm)))
-      {
-        ++first;
-      }
-
-      return first;
+      auto const next = llvm::partition_point(file.directives,
+                                              [index](ControlBlockSpacingCheck::Directive const& directive)
+                                              { return directive.end <= index; });
+      return next != file.directives.end() && next->begin <= index ? next->keyword : StringRef{};
     }
 
-    StringRef directiveKeywordOnLine(size_t index,
-                                     std::vector<Token> const& tokens,
-                                     StringRef buffer,
-                                     SourceManager const& sm)
+    // The raw lexer retains comments for spacing checks, but a leading
+    // comment counts as whitespace when deciding whether '#' starts a line.
+    std::vector<ControlBlockSpacingCheck::Directive> findDirectives(std::vector<Token> const& tokens,
+                                                                    StringRef buffer,
+                                                                    SourceManager const& sm)
     {
-      if (index >= tokens.size())
+      auto result = std::vector<ControlBlockSpacingCheck::Directive>{};
+      auto const isComment = [](Token const& token) { return token.is(tok::comment); };
+
+      for (size_t begin = 0; begin < tokens.size();)
       {
-        return StringRef{};
+        size_t end = begin + 1;
+
+        while (end < tokens.size() && !containsLogicalLineBreak(tokenGap(tokens[end - 1], tokens[end], buffer, sm)))
+        {
+          ++end;
+        }
+
+        auto const line = llvm::ArrayRef<Token>{tokens}.slice(begin, end - begin);
+
+        if (auto const* hash = llvm::find_if_not(line, isComment); hash != line.end() && hash->is(tok::hash))
+        {
+          // Comments are preprocessor whitespace between '#' and the name.
+          auto const* name = std::find_if_not(std::next(hash), line.end(), isComment);
+          result.push_back({
+            .begin = begin + static_cast<size_t>(hash - line.begin()),
+            .end = end,
+            .keyword = name != line.end() && name->is(tok::raw_identifier) ? name->getRawIdentifier() : StringRef{},
+          });
+        }
+
+        begin = end;
       }
 
-      size_t const first = logicalLineStartIndex(index, tokens, buffer, sm);
+      return result;
+    }
 
-      if (!tokens[first].is(tok::hash))
+    // A pragma such as "pack(pop)" ends what precedes it.
+    bool isEndOfRegion(ControlBlockSpacingCheck::Directive const& directive, std::vector<Token> const& tokens)
+    {
+      return llvm::any_of(llvm::ArrayRef<Token>{tokens}.slice(directive.begin, directive.end - directive.begin),
+                          [](Token const& token)
+                          {
+                            return token.is(tok::raw_identifier) &&
+                                   llvm::is_contained(
+                                     {"pop", "pop_macro", "end", "endregion"}, token.getRawIdentifier());
+                          });
+    }
+
+    // A pragma applies to the statement directly below it. Return the start of that group.
+    size_t skipAttachedPragmas(size_t tokenIndex,
+                               ControlBlockSpacingCheck::FileTokens const& file,
+                               StringRef buffer,
+                               SourceManager const& sm)
+    {
+      size_t first = tokenIndex;
+
+      for (size_t index = tokenIndex;;)
       {
-        return StringRef{};
+        auto const next = llvm::partition_point(file.directives,
+                                                [index](ControlBlockSpacingCheck::Directive const& directive)
+                                                { return directive.end <= index; });
+
+        // The location of a loop hint is inside its own pragma.
+        if (next != file.directives.end() && next->begin <= index && next->keyword == "pragma")
+        {
+          if (index != tokenIndex && isEndOfRegion(*next, file.tokens))
+          {
+            return first;
+          }
+
+          first = next->begin;
+        }
+
+        index = first;
+
+        while (index > 0 && file.tokens[index - 1].is(tok::comment))
+        {
+          --index;
+        }
+
+        if (index == 0 || directiveKeywordAt(index - 1, file) != "pragma" ||
+            tokenGap(file.tokens[index - 1], file.tokens[index], buffer, sm).count('\n') >= 2)
+        {
+          return first;
+        }
+
+        --index;
       }
+    }
 
-      // Comments are preprocessor whitespace between '#' and the name.
-      size_t name = first + 1;
+    // A line such as `[] { while (next()) {} }` has no room for blank lines.
+    bool isInOneLineBlock(Stmt const& control, ASTContext& context)
+    {
+      auto const& sm = context.getSourceManager();
+      auto node = DynTypedNode::create(control);
 
-      while (name < tokens.size() && tokens[name].is(tok::comment))
+      while (true)
       {
-        ++name;
-      }
+        auto const parents = context.getParents(node);
 
-      if (name >= tokens.size() || !tokens[name].is(tok::raw_identifier))
-      {
-        return StringRef{};
-      }
+        if (parents.empty())
+        {
+          return false;
+        }
 
-      // A name-like token on the next line, for example after a null '#'
-      // directive, is not part of the directive.
-      if (logicalLineStartIndex(name, tokens, buffer, sm) != first)
-      {
-        return StringRef{};
-      }
+        node = parents[0];
 
-      return tokens[name].getRawIdentifier();
+        if (auto const* block = node.get<CompoundStmt>(); block != nullptr)
+        {
+          return block->getLBracLoc().isFileID() && block->getRBracLoc().isFileID() &&
+                 sm.getSpellingLineNumber(block->getLBracLoc()) == sm.getSpellingLineNumber(block->getRBracLoc());
+        }
+
+        if (node.get<Stmt>() == nullptr)
+        {
+          return false;
+        }
+      }
+    }
+
+    // A function-try-block is the body of a function, not a statement in one.
+    bool isFunctionBody(Stmt const& control, ASTContext& context)
+    {
+      return isa<CXXTryStmt>(control) &&
+             llvm::any_of(context.getParents(control),
+                          [](DynTypedNode const& parent) { return parent.get<FunctionDecl>() != nullptr; });
     }
 
     // Conditional directives separate branches on either side of a control
@@ -287,9 +411,9 @@ namespace clang::tidy::aobus
     finder->addMatcher(compoundStmt().bind("stmt"), this);
   }
 
-  std::vector<Token> const& ControlBlockSpacingCheck::getTokens(FileID fid,
-                                                                SourceManager& sm,
-                                                                LangOptions const& langOpts)
+  ControlBlockSpacingCheck::FileTokens const& ControlBlockSpacingCheck::getTokens(FileID fid,
+                                                                                  SourceManager& sm,
+                                                                                  LangOptions const& langOpts)
   {
     if (auto const it = _fileTokens.find(fid); it != _fileTokens.end())
     {
@@ -314,7 +438,8 @@ namespace clang::tidy::aobus
       }
     }
 
-    return _fileTokens[fid] = std::move(tokens);
+    auto directives = findDirectives(tokens, buffer, sm);
+    return _fileTokens[fid] = {.tokens = std::move(tokens), .directives = std::move(directives)};
   }
 
   void ControlBlockSpacingCheck::onEndOfTranslationUnit()
@@ -324,18 +449,20 @@ namespace clang::tidy::aobus
   }
 
   void ControlBlockSpacingCheck::checkSpacingBefore(size_t tokenIndex,
-                                                    std::vector<Token> const& tokens,
+                                                    FileTokens const& file,
                                                     StringRef buffer,
                                                     SourceManager const& sm,
                                                     StringRef stmtName)
   {
-    size_t const commentStartIndex = checkLeadingComments(tokenIndex, tokens, buffer, sm, stmtName, *this);
+    auto const& tokens = file.tokens;
+    size_t const firstIndex = skipAttachedPragmas(tokenIndex, file, buffer, sm);
+    size_t const commentStartIndex = checkLeadingComments(firstIndex, tokens, buffer, sm, stmtName, *this);
 
     if (commentStartIndex > 0)
     {
       size_t const codePrevIndex = commentStartIndex - 1;
 
-      if (isConditionalCompilationDirective(directiveKeywordOnLine(codePrevIndex, tokens, buffer, sm)))
+      if (isConditionalCompilationDirective(directiveKeywordAt(codePrevIndex, file)))
       {
         return;
       }
@@ -346,9 +473,9 @@ namespace clang::tidy::aobus
 
       // A leading comment provides visual separation only if it starts on
       // its own line. Measure the gap before the comment, not after it.
-      size_t const newlinesMin = (commentStartIndex < tokenIndex) ? 1 : 2;
+      size_t const newlinesMin = (commentStartIndex < firstIndex) ? 1 : 2;
 
-      bool const isChainAfterBrace = (stmtName == "catch" || stmtName == "try") && previousCodeToken.is(tok::r_brace);
+      bool const isChainAfterBrace = stmtName == "catch" && previousCodeToken.is(tok::r_brace);
 
       if (!isBlockStart && !isChainAfterBrace &&
           tokenGap(previousCodeToken, nextToken, buffer, sm).count('\n') < newlinesMin)
@@ -364,18 +491,18 @@ namespace clang::tidy::aobus
                                                        StringRef stmtName)
   {
     FileID const fid = sm.getFileID(loc);
-    auto const& tokens = getTokens(fid, sm, context.getLangOpts());
+    auto const& file = getTokens(fid, sm, context.getLangOpts());
 
-    if (auto const index = tokenIndexAt(loc, tokens); index < tokens.size())
+    if (auto const index = tokenIndexAt(loc, file.tokens); index < file.tokens.size())
     {
-      checkSpacingBefore(index, tokens, sm.getBufferData(fid), sm, stmtName);
+      checkSpacingBefore(index, file, sm.getBufferData(fid), sm, stmtName);
     }
   }
 
   void ControlBlockSpacingCheck::checkBlockStart(SourceLocation loc, SourceManager& sm, ASTContext& context)
   {
     FileID const fid = sm.getFileID(loc);
-    auto const& tokens = getTokens(fid, sm, context.getLangOpts());
+    auto const& tokens = getTokens(fid, sm, context.getLangOpts()).tokens;
 
     if (auto const index = tokenIndexAt(loc, tokens); index + 1 < tokens.size())
     {
@@ -393,7 +520,8 @@ namespace clang::tidy::aobus
   {
     auto const loc = block->getRBracLoc();
     FileID const fid = sm.getFileID(loc);
-    auto const& tokens = getTokens(fid, sm, context.getLangOpts());
+    auto const& file = getTokens(fid, sm, context.getLangOpts());
+    auto const& tokens = file.tokens;
     auto const index = tokenIndexAt(loc, tokens);
 
     if (index == tokens.size())
@@ -411,7 +539,7 @@ namespace clang::tidy::aobus
       }
     }
 
-    handleControlBody(block, context, index, tokens);
+    handleControlBody(block, context, index, file);
   }
 
   void ControlBlockSpacingCheck::checkFileOnce(FileID fid, SourceManager& sm, ASTContext& context)
@@ -421,16 +549,18 @@ namespace clang::tidy::aobus
       return;
     }
 
-    auto const& tokens = getTokens(fid, sm, context.getLangOpts());
+    auto const& file = getTokens(fid, sm, context.getLangOpts());
+    auto const& tokens = file.tokens;
     StringRef const buffer = sm.getBufferData(fid);
 
     for (size_t i = 1; i < tokens.size(); ++i)
     {
       if (tokens[i].is(tok::raw_identifier))
       {
-        if (StringRef const name = tokens[i].getRawIdentifier(); llvm::is_contained(_testBlockMacros, name))
+        if (StringRef const name = tokens[i].getRawIdentifier();
+            llvm::is_contained(_testBlockMacros, name) && directiveKeywordAt(i, file).empty())
         {
-          checkSpacingBefore(i, tokens, buffer, sm, name);
+          checkSpacingBefore(i, file, buffer, sm, name);
         }
       }
     }
@@ -438,20 +568,21 @@ namespace clang::tidy::aobus
 
   void ControlBlockSpacingCheck::checkSpacingAfterBlock(size_t rBraceIndex,
                                                         size_t endIndex,
-                                                        std::vector<Token> const& tokens,
+                                                        FileTokens const& file,
                                                         SourceManager const& sm)
   {
+    auto const& tokens = file.tokens;
     auto const rBraceLoc = tokens[rBraceIndex].getLocation();
     StringRef const buffer = sm.getBufferData(sm.getFileID(rBraceLoc));
     size_t const nextIndex = skipSameLineTokens(endIndex, tokens, sm);
     size_t const codeIndex = skipLeadingComments(nextIndex, tokens, sm);
 
-    if (codeIndex >= tokens.size() || tokens[codeIndex].is(tok::r_brace))
+    if (codeIndex >= tokens.size() || tokens[codeIndex].isOneOf(tok::r_brace, tok::eof))
     {
       return;
     }
 
-    if (isConditionalCompilationDirective(directiveKeywordOnLine(codeIndex, tokens, buffer, sm)))
+    if (isConditionalCompilationDirective(directiveKeywordAt(codeIndex, file)))
     {
       return;
     }
@@ -487,9 +618,17 @@ namespace clang::tidy::aobus
                                                         SourceManager& sm,
                                                         MatchFinder::MatchResult const& result)
   {
-    SourceLocation const loc = ctrl->getBeginLoc();
+    auto const* statement = withAttributes(ctrl, *result.Context);
+    SourceLocation const loc = statement->getBeginLoc();
 
     if (loc.isInvalid() || loc.isMacroID() || sm.isInSystemHeader(loc))
+    {
+      return;
+    }
+
+    if ((!llvm::isa<CXXCatchStmt>(ctrl) &&
+         llvm::any_of(result.Context->getParents(*withWrappers(ctrl, *result.Context)), isControlParent)) ||
+        isFunctionBody(*ctrl, *result.Context) || isInOneLineBlock(*statement, *result.Context))
     {
       return;
     }
@@ -498,12 +637,6 @@ namespace clang::tidy::aobus
 
     if (llvm::isa<IfStmt>(ctrl))
     {
-      if (llvm::any_of(result.Context->getParents(*ctrl),
-                       [](DynTypedNode const& parent) { return parent.get<IfStmt>() != nullptr; }))
-      {
-        return;
-      }
-
       stmtName = "if";
     }
     else if (llvm::isa<ForStmt>(ctrl) || llvm::isa<CXXForRangeStmt>(ctrl))
@@ -557,63 +690,50 @@ namespace clang::tidy::aobus
   void ControlBlockSpacingCheck::handleControlBody(CompoundStmt const* ctrlBody,
                                                    ASTContext& context,
                                                    size_t index,
-                                                   std::vector<Token> const& tokens)
+                                                   FileTokens const& file)
   {
-    // Shared template nodes can have multiple parents. Only the final branch
-    // of an if/else or try/catch chain needs spacing after its closing brace.
+    // An unbraced outer statement can attach an else or a do-while tail
+    // to this closing brace. Shared template statements can have multiple parents.
+    auto pending = llvm::SmallVector<Stmt const*, 4>{ctrlBody};
     bool isControlBody = false;
     size_t endIndex = index;
 
-    for (auto const& parent : context.getParents(*ctrlBody))
+    while (!pending.empty())
     {
-      if (auto const* parentIf = parent.get<IfStmt>(); parentIf != nullptr)
+      auto const* body = withWrappers(pending.pop_back_val(), context);
+
+      for (auto const& parent : context.getParents(*body))
       {
-        if (parentIf->getThen() == ctrlBody && parentIf->getElse() != nullptr)
+        if (!isControlParent(parent))
+        {
+          continue;
+        }
+
+        auto const* control = parent.get<Stmt>();
+
+        if (hasFollowingBranch(*control, body) || isFunctionBody(*control, context))
         {
           return;
         }
 
-        isControlBody = true;
-      }
-      else if (auto const* parentTry = parent.get<CXXTryStmt>(); parentTry != nullptr)
-      {
-        if (parentTry->getTryBlock() == ctrlBody && parentTry->getNumHandlers() > 0)
+        if (auto const* loop = llvm::dyn_cast<DoStmt>(control); loop != nullptr)
         {
-          return;
+          endIndex = doWhileSemicolonIndex(*loop, file.tokens);
+
+          if (endIndex == file.tokens.size())
+          {
+            return;
+          }
         }
 
         isControlBody = true;
-      }
-      else if (auto const* parentCatch = parent.get<CXXCatchStmt>(); parentCatch != nullptr)
-      {
-        if (hasFollowingHandler(*parentCatch, context))
-        {
-          return;
-        }
-
-        isControlBody = true;
-      }
-      else if (auto const* loop = parent.get<DoStmt>(); loop != nullptr)
-      {
-        endIndex = doWhileSemicolonIndex(*loop, tokens);
-
-        if (endIndex == tokens.size())
-        {
-          return;
-        }
-
-        isControlBody = true;
-      }
-      else if (auto const* stmt = parent.get<Stmt>();
-               stmt != nullptr && llvm::isa<ForStmt, CXXForRangeStmt, WhileStmt, SwitchStmt>(stmt))
-      {
-        isControlBody = true;
+        pending.push_back(control);
       }
     }
 
-    if (isControlBody)
+    if (isControlBody && !isInOneLineBlock(*ctrlBody, context))
     {
-      checkSpacingAfterBlock(index, endIndex, tokens, context.getSourceManager());
+      checkSpacingAfterBlock(index, endIndex, file, context.getSourceManager());
     }
   }
 } // namespace clang::tidy::aobus

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024-2026 Aobus Contributors
 
+#include <concepts>
+#include <functional>
 #include <type_traits>
 
 namespace lib
@@ -35,6 +37,45 @@ namespace lib::detail
   lib::State parent;
 } // namespace lib::detail
 lib::State other;
+
+namespace access
+{
+  class Inspector
+  {
+  public:
+    static constexpr int read();
+  };
+  template <class T> class Visitor;
+
+  namespace detail
+  {
+    class Vault
+    {
+      // An unqualified elaborated friend would declare detail::Inspector.
+      friend class access::Inspector;
+      int secret = 7;
+    };
+
+    struct Other
+    {
+      // warn at access::Inspector: redundant namespace qualification 'access::'
+      friend access::Inspector;
+      // warn at access::Visitor: redundant namespace qualification 'access::'
+      friend class access::Visitor<int>;
+    };
+  } // namespace detail
+
+  constexpr int Inspector::read() { return detail::Vault{}.secret; }
+  static_assert(Inspector::read() == 7);
+
+  struct Peer
+  {
+    // warn: redundant namespace qualification 'access::'
+    friend class access::Inspector;
+    // warn: redundant namespace qualification 'access::'
+    friend struct access::detail::Other;
+  };
+} // namespace access
 
 namespace lookup
 {
@@ -528,3 +569,391 @@ namespace calls::client
   }
   static_assert(dependent<int>() == 11 && dependent<associated::Convertible>() == 11);
 } // namespace calls::client
+
+namespace incomplete
+{
+  using Index = long long;
+  enum class Kind
+  {
+    Plain
+  };
+  // The parameters belong to a record that is never defined.
+  // warn: redundant namespace qualification 'incomplete::'
+  template <incomplete::Index N> struct Sized;
+  // warn: redundant namespace qualification 'incomplete::'
+  template <incomplete::Kind K> struct Tagged;
+  // warn: redundant namespace qualification 'incomplete::'
+  template <class T, class = incomplete::Index> struct Defaulted;
+} // namespace incomplete
+
+namespace block
+{
+  constexpr int pick(long)
+  {
+    return 1;
+  }
+  struct Item
+  {
+    int value;
+  };
+  constexpr int count = 1;
+  namespace nested
+  {
+    constexpr int pick(int)
+    {
+      return 2;
+    }
+  } // namespace nested
+} // namespace block
+
+namespace block::client
+{
+  namespace deeper
+  {
+    struct Item
+    {
+      double first, second;
+    };
+  } // namespace deeper
+
+  constexpr int directive()
+  {
+    using namespace nested;
+    static_assert(block::pick(0) == 1 && pick(0) == 2);
+    return block::pick(0);
+  }
+  constexpr bool hidesType()
+  {
+    using namespace deeper;
+    return sizeof(block::Item) == sizeof(int) && sizeof(Item) == 2 * sizeof(double);
+  }
+  static_assert(directive() == 1 && hidesType());
+  constexpr int afterDirective()
+  {
+    {
+      using namespace nested;
+    }
+    // warn: redundant namespace qualification 'block::'
+    return block::pick(0);
+  }
+  static_assert(afterDirective() == 1);
+
+  // The declared entity belongs to the namespace, but the names follow block scope.
+  void localExtern()
+  {
+    using Item = double;
+    constexpr int count = 7;
+    extern block::Item external;
+    extern int bounded[block::count];
+    void take(block::Item);
+    block::Item make();
+    static_assert(sizeof(external) == sizeof(int) && sizeof(Item) == sizeof(double));
+    static_assert(sizeof(bounded) == sizeof(int) && count == 7);
+  }
+  void visibleExtern()
+  {
+    // warn: redundant namespace qualification 'block::'
+    extern block::Item other;
+  }
+} // namespace block::client
+
+namespace object
+{
+  struct Widget
+  {
+    constexpr int id() const { return 1; }
+  };
+} // namespace object
+
+namespace derived
+{
+  struct Widget : object::Widget
+  {
+    constexpr int id() const { return 2; }
+  };
+  struct Button : object::Widget
+  {
+  };
+} // namespace derived
+
+namespace object
+{
+  // The name is looked up in the class of the object first.
+  constexpr int hidden(derived::Widget const& widget) { return widget.object::Widget::id(); }
+  static_assert(hidden({}) == 1 && derived::Widget{}.Widget::id() == 2);
+  // warn: redundant namespace qualification 'object::'
+  constexpr int same(derived::Button const& button) { return button.object::Widget::id(); }
+
+  namespace gui
+  {
+    // Widget already names gui::Widget in its own base clause.
+    struct Widget : object::Widget
+    {
+    };
+  } // namespace gui
+} // namespace object
+
+namespace outside
+{
+  struct State
+  {
+  };
+  struct Key
+  {
+  };
+  template <class T> struct Traits;
+  State make();
+  extern State global;
+  struct Owner
+  {
+    static State member;
+    State run(State);
+    template <class T> State map(T);
+  };
+  template <class T> State convert(T);
+} // namespace outside
+
+// Names before the declarator-id are not looked up in the namespace.
+outside::State outside::make()
+{
+  // warn: redundant namespace qualification 'outside::'
+  return outside::State{};
+}
+outside::State outside::global{};
+outside::State outside::Owner::member{};
+outside::State outside::Owner::run(
+  // warn: redundant namespace qualification 'outside::'
+  outside::State state)
+{
+  return state;
+}
+template <class T> outside::State outside::Owner::map(T)
+{
+  return {};
+}
+template <> outside::State outside::convert(int)
+{
+  return {};
+}
+template <> struct outside::Traits<outside::Key>
+{
+};
+
+namespace keyword
+{
+  struct State
+  {
+  };
+  template <class T> struct Holder
+  {
+  };
+  void run()
+  {
+    // Nothing valid would follow typename or template.
+    typename keyword::State state{};
+    keyword::template Holder<int> holder;
+  }
+} // namespace keyword
+
+namespace linkage
+{
+  struct Item
+  {
+    double value;
+  };
+  namespace inner
+  {
+    extern "C++"
+    {
+      namespace hidden
+      {
+        struct Item
+        {
+          char value;
+        };
+      } // namespace hidden
+      using namespace hidden;
+    }
+    static_assert(sizeof(linkage::Item) == sizeof(double) && sizeof(Item) == 1);
+  } // namespace inner
+} // namespace linkage
+
+namespace ordinary
+{
+  struct State
+  {
+  };
+  struct Base
+  {
+    int value;
+  };
+  struct Shadow
+  {
+    using State = int;
+  };
+  template <class T>
+  concept Small = sizeof(T) <= 8;
+  void none();
+  void log(char const*);
+  void store(int*);
+  void both(char const*, int);
+} // namespace ordinary
+
+namespace ordinary::client
+{
+  namespace
+  {
+    int counter;
+  } // namespace
+  // warn: redundant namespace qualification 'ordinary::'
+  ordinary::State state;
+
+  // warn: redundant namespace qualification 'ordinary::'
+  struct Derived : ordinary::Base
+  {
+    // warn: redundant namespace qualification 'ordinary::'
+    ordinary::State state;
+  };
+  struct Hidden : Shadow
+  {
+    ordinary::State state;
+    static_assert(!std::is_same_v<State, ordinary::State>);
+  };
+  template <class T> struct Dependent : T
+  {
+    // T can declare a State of its own.
+    ordinary::State state;
+  };
+
+  // warn: redundant namespace qualification 'ordinary::'
+  using Callback = void (*)(ordinary::State);
+  // warn: redundant namespace qualification 'ordinary::'
+  using Function = std::function<void(ordinary::State)>;
+  // warn: redundant namespace qualification 'ordinary::'
+  template <ordinary::Small T> void constrained(T);
+  // warn: redundant namespace qualification 'ordinary::'
+  static_assert(ordinary::Small<int>);
+
+  auto selected()
+  {
+    // warn: redundant namespace qualification 'ordinary::'
+    return ordinary::none;
+  }
+  void calls(int* ptr)
+  {
+    // Fundamental types and pointers to them have no associated namespaces.
+    // warn: redundant namespace qualification 'ordinary::'
+    ordinary::log("message");
+    // warn: redundant namespace qualification 'ordinary::'
+    ordinary::store(ptr);
+    // warn: redundant namespace qualification 'ordinary::'
+    ordinary::both("message", 1);
+  }
+} // namespace ordinary::client
+
+namespace ordinary::masked
+{
+  namespace
+  {
+    struct State
+    {
+      char value;
+    };
+  } // namespace
+  ordinary::State state;
+  static_assert(!std::is_same_v<State, ordinary::State>);
+} // namespace ordinary::masked
+
+namespace reopened
+{
+  struct State
+  {
+  };
+  struct Owner
+  {
+    State read();
+  };
+} // namespace reopened
+
+namespace reopened
+{
+  State Owner::read()
+  {
+    // warn: redundant namespace qualification 'reopened::'
+    return reopened::State{};
+  }
+} // namespace reopened
+
+namespace imports
+{
+  struct Item
+  {
+  };
+  namespace unrelated
+  {
+    struct Other
+    {
+    };
+  } // namespace unrelated
+} // namespace imports
+
+namespace imports::client
+{
+  using namespace unrelated;
+  // The directive does not make another Item visible.
+  // warn: redundant namespace qualification 'imports::'
+  imports::Item item;
+  void run()
+  {
+    using namespace unrelated;
+    // warn: redundant namespace qualification 'imports::'
+    imports::Item local;
+  }
+} // namespace imports::client
+
+// Only a name directly before '::' ignores variables and functions. Before '<', they hide the template.
+int const value = 0;
+namespace before_angle
+{
+  template <int> struct Traits
+  {
+    static constexpr int value = 42;
+  };
+  struct Plain
+  {
+    static constexpr int value = 42;
+  };
+  struct Config
+  {
+    int Traits;
+    int Plain;
+  };
+  struct Derived : Config
+  {
+    constexpr int hidden() const { return before_angle::Traits<1>::value; }
+    // warn: 'before_angle::'
+    constexpr int found() const { return before_angle::Plain::value; }
+  };
+  static_assert(Derived{}.hidden() == 42);
+  constexpr int parameter(int Traits, int Plain)
+  {
+    // warn: 'before_angle::'
+    return before_angle::Traits<1>::value + before_angle::Plain::value;
+  }
+  inline int local()
+  {
+    int Traits = 1;
+    return before_angle::Traits<2>::value + Traits;
+  }
+  // warn: 'before_angle::'
+  constexpr int free = before_angle::Traits<1>::value;
+} // namespace before_angle
+
+// 'template' needs a qualifier.
+namespace keyword
+{
+  template <class> concept Check = true;
+  static_assert(keyword::template Check<int>);
+  // warn: 'keyword::'
+  static_assert(keyword::Check<int>);
+} // namespace keyword

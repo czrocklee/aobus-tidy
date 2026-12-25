@@ -6,6 +6,7 @@
 #include "InitializationHelpers.h"
 
 #include <clang/AST/ASTContext.h>
+#include <clang/AST/ASTTypeTraits.h>
 #include <clang/AST/Decl.h>
 #include <clang/AST/DeclCXX.h>
 #include <clang/AST/DeclTemplate.h>
@@ -20,7 +21,6 @@
 #include <clang/Basic/TokenKinds.h>
 #include <clang/Lex/Lexer.h>
 #include <clang/Lex/Token.h>
-#include <llvm/ADT/StringSwitch.h>
 
 #include <optional>
 #include <string>
@@ -31,78 +31,25 @@ namespace clang::tidy::aobus
 {
   namespace
   {
-    bool isAmbiguousContainer(QualType type)
+    bool isUnsafeDependentTarget(QualType type)
     {
-      if (type.isNull())
+      auto const* record = sourceKnownRecord(type);
+
+      if (record == nullptr)
       {
-        return false;
+        return type->isDependentType();
       }
 
-      auto const* record = type.getCanonicalType()->getAsCXXRecordDecl();
-
-      if (record == nullptr || !record->isInStdNamespace())
-      {
-        return false;
-      }
-
-      StringRef name = record->getName();
-
-      if (name.empty())
-      {
-        if (auto const* spec = dyn_cast<ClassTemplateSpecializationDecl>(record); spec != nullptr)
-        {
-          name = spec->getSpecializedTemplate()->getName();
-        }
-      }
-
-      return llvm::StringSwitch<bool>{name}
-        .Cases({"vector", "deque", "list", "forward_list"}, true)
-        .Cases({"basic_string", "string"}, true)
-        .Default(false);
+      return !record->hasDefinition() || hasInitializerListConstructor(*record);
     }
 
-    bool isDangerousInitialization(QualType type, CXXConstructExpr const* construct)
+    // That check suggests a literal suffix, but only for automatic variables.
+    bool isHandledByLocalStyleCheck(VarDecl const* var, Expr const* initializer)
     {
-      if (construct == nullptr)
-      {
-        return false;
-      }
+      auto const* construct = dyn_cast<CXXConstructExpr>(initializer);
 
-      if (!isAmbiguousContainer(type))
-      {
-        return hasInitializerListConstructor(*construct->getConstructor()->getParent());
-      }
-
-      if (construct->getNumArgs() == 0 || construct->getArg(0)->isDefaultArgument())
-      {
-        return false;
-      }
-
-      // Keep implicit conversions: even a class argument can select the size_type overload.
-      return construct->getArg(0)->getType()->isIntegerType() ||
-             (construct->getNumArgs() > 1 && !construct->getArg(1)->isDefaultArgument());
-    }
-
-    bool isScalarType(QualType type)
-    {
-      if (type.isNull())
-      {
-        return false;
-      }
-
-      QualType const canon = type.getCanonicalType();
-      return canon->isArithmeticType() || canon->isAnyCharacterType() || canon->isPointerType() ||
-             canon->isEnumeralType();
-    }
-
-    bool isHandledByLocalStyleCheck(VarDecl const* var, CXXConstructExpr const* construct)
-    {
-      if (isScalarType(var->getType()))
-      {
-        return true;
-      }
-
-      if (construct->getNumArgs() == 0 || !isa<StringLiteral>(construct->getArg(0)->IgnoreImplicit()))
+      if (construct == nullptr || construct->getNumArgs() == 0 || !var->hasLocalStorage() ||
+          !isa<StringLiteral>(construct->getArg(0)->IgnoreImplicit()))
       {
         return false;
       }
@@ -119,53 +66,48 @@ namespace clang::tidy::aobus
       std::string name;
     };
 
-    std::optional<BraceTarget> analyzeCtorInit(CXXCtorInitializer const* init)
+    std::optional<BraceTarget> analyzeCtorInit(CXXCtorInitializer const* init, ASTContext const& context)
     {
-      auto optTarget = BraceTarget{.lParen = init->getLParenLoc(), .rParen = init->getRParenLoc(), .name = ""};
+      auto const* member = init->getAnyMember();
+      auto const* typeInfo = init->getTypeSourceInfo();
 
-      if (auto const* member = init->getMember(); member != nullptr)
-      {
-        optTarget.name = member->getNameAsString();
-      }
-      else if (auto const* base = init->getBaseClass(); base != nullptr)
-      {
-        if (auto const* record = base->getAsCXXRecordDecl(); record != nullptr)
-        {
-          optTarget.name = record->getNameAsString();
-        }
-        else if (auto const* type = base->getAs<TypedefType>(); type != nullptr)
-        {
-          optTarget.name = type->getDecl()->getNameAsString();
-        }
-      }
-
-      auto const* expression = init->getInit();
-
-      if (auto const* construct =
-            expression != nullptr ? dyn_cast<CXXConstructExpr>(expression->IgnoreImplicit()) : nullptr;
-          construct != nullptr)
-      {
-        QualType const initType =
-          init->getTypeSourceInfo() != nullptr ? init->getTypeSourceInfo()->getType() : construct->getType();
-
-        if (isDangerousInitialization(initType, construct))
-        {
-          return std::nullopt;
-        }
-      }
-
-      return optTarget;
-    }
-
-    std::optional<BraceTarget> analyzeFunctionalCast(CXXFunctionalCastExpr const* cast)
-    {
-      if (isScalarType(cast->getType()))
+      if ((member == nullptr && typeInfo == nullptr) || init->getInit() == nullptr)
       {
         return std::nullopt;
       }
 
-      if (auto const* construct = dyn_cast<CXXConstructExpr>(cast->getSubExpr()->IgnoreImplicit());
-          isDangerousInitialization(cast->getType(), construct))
+      QualType const type = member != nullptr ? member->getType() : typeInfo->getType();
+      auto const* expression = init->getInit()->IgnoreImplicit();
+
+      // A dependent initializer has no selected constructor yet. Inspect the target
+      // declared in the template, not the overload chosen by one instantiation.
+      if (auto const* parens = dyn_cast<ParenListExpr>(expression); parens != nullptr && parens->getNumExprs() != 0)
+      {
+        if (isUnsafeDependentTarget(type) || canNarrowInTemplate(type, *parens, context))
+        {
+          return std::nullopt;
+        }
+      }
+      else if (type->isDependentType() ? sourceKnownRecord(type) != nullptr && isUnsafeDependentTarget(type)
+                                       : !canUseBraces(type, *init->getInit(), context))
+      {
+        return std::nullopt;
+      }
+
+      return BraceTarget{
+        .lParen = init->getLParenLoc(),
+        .rParen = init->getRParenLoc(),
+        .name = member != nullptr ? member->getNameAsString() : type.getAsString(context.getPrintingPolicy()),
+      };
+    }
+
+    // Only a class type can select a constructor. Other casts can even change their category or be void.
+    std::optional<BraceTarget> analyzeFunctionalCast(CXXFunctionalCastExpr const* cast, ASTContext const& context)
+    {
+      QualType const type = cast->getTypeAsWritten();
+
+      if (cast->isListInitialization() || type->isReferenceType() || !cast->getType()->isRecordType() ||
+          !canUseBraces(cast->getTypeInfoAsWritten()->getType(), *cast->getSubExpr(), context))
       {
         return std::nullopt;
       }
@@ -177,57 +119,58 @@ namespace clang::tidy::aobus
       };
     }
 
-    std::optional<BraceTarget> analyzeTempObject(CXXTemporaryObjectExpr const* temp)
+    std::optional<BraceTarget> analyzeTempObject(CXXTemporaryObjectExpr const* temp, ASTContext const& context)
     {
-      if (isScalarType(temp->getType()) || isDangerousInitialization(temp->getType(), temp))
+      if (!canUseBraces(temp->getTypeSourceInfo()->getType(), *temp, context))
       {
         return std::nullopt;
       }
 
       auto const range = temp->getParenOrBraceRange();
-      auto optTarget = BraceTarget{.lParen = range.getBegin(), .rParen = range.getEnd(), .name = ""};
-
-      if (auto const* ctor = temp->getConstructor(); ctor != nullptr)
-      {
-        optTarget.name = ctor->getParent()->getNameAsString();
-      }
-
-      return optTarget;
-    }
-
-    std::optional<BraceTarget> analyzeNewExpr(MatchFinder::MatchResult const& result)
-    {
-      auto const* construct = result.Nodes.getNodeAs<CXXConstructExpr>("new_construct");
-
-      if (construct == nullptr || isDangerousInitialization(construct->getType(), construct))
-      {
-        return std::nullopt;
-      }
-
-      auto const range = construct->getParenOrBraceRange();
       return BraceTarget{
         .lParen = range.getBegin(),
         .rParen = range.getEnd(),
-        .name = construct->getType().getAsString(),
+        .name = temp->getConstructor()->getParent()->getNameAsString(),
       };
     }
 
-    std::optional<BraceTarget> analyzeVarDecl(VarDecl const* var, MatchFinder::MatchResult const& result)
+    std::optional<BraceTarget> analyzeNewExpr(CXXNewExpr const* expression, ASTContext const& context)
     {
-      auto const* construct = result.Nodes.getNodeAs<CXXConstructExpr>("var_construct");
-
-      if (construct == nullptr || isDangerousInitialization(var->getType(), construct) ||
-          isHandledByLocalStyleCheck(var, construct))
+      if (auto const* initializer = expression->getInitializer();
+          initializer == nullptr || expression->isArray() || !expression->getAllocatedType()->isRecordType() ||
+          !canUseBraces(expression->getAllocatedTypeSourceInfo()->getType(), *initializer, context))
       {
         return std::nullopt;
       }
 
-      if (var->getInitStyle() != VarDecl::CallInit)
+      auto const range = expression->getDirectInitRange();
+      return BraceTarget{
+        .lParen = range.getBegin(),
+        .rParen = range.getEnd(),
+        .name = expression->getAllocatedType().getAsString(),
+      };
+    }
+
+    std::optional<BraceTarget> analyzeVarDecl(VarDecl const* var, ASTContext const& context)
+    {
+      // The matcher also finds the initializer of another redeclaration.
+      if (!var->hasInit())
       {
         return std::nullopt;
       }
 
-      auto const range = construct->getParenOrBraceRange();
+      auto const* initializer = var->getInit()->IgnoreImplicit();
+
+      if (auto const* typeInfo = var->getTypeSourceInfo();
+          typeInfo == nullptr || !var->getType()->isRecordType() || var->getInitStyle() == VarDecl::CInit ||
+          var->getInitStyle() == VarDecl::ListInit || isHandledByLocalStyleCheck(var, initializer) ||
+          !canUseBraces(typeInfo->getType(), *var->getInit(), context))
+      {
+        return std::nullopt;
+      }
+
+      auto const* construct = dyn_cast<CXXConstructExpr>(initializer);
+      auto const range = construct != nullptr ? construct->getParenOrBraceRange() : initializer->getSourceRange();
       return BraceTarget{.lParen = range.getBegin(), .rParen = range.getEnd(), .name = var->getNameAsString()};
     }
   } // namespace
@@ -236,16 +179,18 @@ namespace clang::tidy::aobus
   {
     using namespace clang::ast_matchers;
 
-    finder->addMatcher(cxxCtorInitializer(isWritten()).bind("ctor_init"), this);
-    finder->addMatcher(cxxTemporaryObjectExpr(unless(isListInitialization())).bind("temp_obj"), this);
-    finder->addMatcher(cxxFunctionalCastExpr(unless(hasDescendant(initListExpr()))).bind("func_cast"), this);
     finder->addMatcher(
-      cxxNewExpr(has(cxxConstructExpr(unless(isListInitialization())).bind("new_construct"))).bind("new_expr"), this);
-    finder->addMatcher(varDecl(unless(isImplicit()),
-                               unless(parmVarDecl()),
-                               hasInitializer(cxxConstructExpr(unless(isListInitialization())).bind("var_construct")))
-                         .bind("var_decl"),
-                       this);
+      traverse(TK_IgnoreUnlessSpelledInSource, cxxCtorInitializer(isWritten()).bind("ctor_init")), this);
+
+    // A safe instantiation of T(a, b) says nothing about the other choices of T.
+    auto const inSource = unless(isInTemplateInstantiation());
+    finder->addMatcher(cxxTemporaryObjectExpr(unless(isListInitialization()), inSource).bind("temp_obj"), this);
+    finder->addMatcher(cxxFunctionalCastExpr(inSource).bind("func_cast"), this);
+    finder->addMatcher(cxxNewExpr(inSource).bind("new_expr"), this);
+    finder->addMatcher(
+      varDecl(unless(isImplicit()), unless(parmVarDecl()), hasInitializer(expr()), unless(isInstantiated()))
+        .bind("var_decl"),
+      this);
   }
 
   void BracedInitializationCheck::check(MatchFinder::MatchResult const& result)
@@ -255,23 +200,23 @@ namespace clang::tidy::aobus
 
     if (auto const* init = result.Nodes.getNodeAs<CXXCtorInitializer>("ctor_init"); init != nullptr)
     {
-      optTarget = analyzeCtorInit(init);
+      optTarget = analyzeCtorInit(init, *result.Context);
     }
     else if (auto const* cast = result.Nodes.getNodeAs<CXXFunctionalCastExpr>("func_cast"); cast != nullptr)
     {
-      optTarget = analyzeFunctionalCast(cast);
+      optTarget = analyzeFunctionalCast(cast, *result.Context);
     }
     else if (auto const* temp = result.Nodes.getNodeAs<CXXTemporaryObjectExpr>("temp_obj"); temp != nullptr)
     {
-      optTarget = analyzeTempObject(temp);
+      optTarget = analyzeTempObject(temp, *result.Context);
     }
-    else if (result.Nodes.getNodeAs<CXXNewExpr>("new_expr") != nullptr)
+    else if (auto const* allocation = result.Nodes.getNodeAs<CXXNewExpr>("new_expr"); allocation != nullptr)
     {
-      optTarget = analyzeNewExpr(result);
+      optTarget = analyzeNewExpr(allocation, *result.Context);
     }
     else if (auto const* var = result.Nodes.getNodeAs<VarDecl>("var_decl"); var != nullptr)
     {
-      optTarget = analyzeVarDecl(var, result);
+      optTarget = analyzeVarDecl(var, *result.Context);
     }
 
     if (!optTarget || optTarget->lParen.isInvalid() || optTarget->rParen.isInvalid())

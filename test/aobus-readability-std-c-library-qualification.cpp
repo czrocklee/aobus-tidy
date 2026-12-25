@@ -5,7 +5,7 @@
 
 #define LENGTH strlen
 
-// warn: C standard library function 'strlen' should use 'std::strlen'
+// warn at ::strlen: C standard library function 'strlen' should use 'std::strlen'
 auto length = ::strlen("abc");
 auto macroLength = ::LENGTH("abc");
 auto size = std::strlen("abc");
@@ -20,6 +20,10 @@ auto result = apply<::strlen>();
 
 int moveFile(char const* from, char const* to)
 {
+  // warn: C standard library function 'printf' should use 'std::printf'
+  printf("%s", from);
+  puts(to);
+  fflush(stdout);
   return ::rename(from, to);
 }
 

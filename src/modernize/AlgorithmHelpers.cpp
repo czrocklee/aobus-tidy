@@ -3,20 +3,45 @@
 
 #include "AlgorithmHelpers.h"
 
+#include "support/QualifiedNames.h"
+
 #include <clang/AST/Decl.h>
+#include <clang/AST/DeclBase.h>
 #include <clang/AST/DeclCXX.h>
 #include <clang/AST/Expr.h>
 #include <clang/AST/ExprCXX.h>
 #include <clang/AST/OperationKinds.h>
 #include <clang/ASTMatchers/ASTMatchers.h>
 #include <clang/Basic/LLVM.h>
+#include <clang/Basic/OperatorKinds.h>
+#include <clang/Basic/SourceManager.h>
 
 namespace clang::tidy::aobus::algorithm
 {
-  bool isFileSpelled(Expr const& expr)
+  bool isEditable(Expr const& expr, SourceManager const& sm)
   {
-    auto const source = expr.getSourceRange();
-    return source.isValid() && source.getBegin().isFileID() && source.getEnd().isFileID();
+    auto begin = expr.getBeginLoc();
+    auto end = expr.getEndLoc();
+
+    if (begin.isInvalid() || end.isInvalid())
+    {
+      return false;
+    }
+
+    while (begin.isMacroID() || end.isMacroID())
+    {
+      // Both ends of one argument expand where the macro names its parameter.
+      if (!sm.isMacroArgExpansion(begin) || !sm.isMacroArgExpansion(end) ||
+          sm.getImmediateExpansionRange(begin).getBegin() != sm.getImmediateExpansionRange(end).getBegin())
+      {
+        return false;
+      }
+
+      begin = sm.getImmediateSpellingLoc(begin);
+      end = sm.getImmediateSpellingLoc(end);
+    }
+
+    return true;
   }
 
   namespace
@@ -39,7 +64,66 @@ namespace clang::tidy::aobus::algorithm
 
       return node;
     }
+
+    bool isInStdRanges(Decl const& declaration)
+    {
+      auto const* space = dyn_cast<NamespaceDecl>(declaration.getDeclContext()->getRedeclContext());
+
+      while (space != nullptr && space->isInline())
+      {
+        space = dyn_cast<NamespaceDecl>(space->getParent());
+      }
+
+      return space != nullptr && space->getName() == "ranges" && space->isInStdNamespace();
+    }
+
+    Expr const* accessedRange(Expr const& expr, StringRef name, StringRef constName)
+    {
+      auto const* call = dyn_cast<CallExpr>(expr.IgnoreUnlessSpelledInSource());
+
+      if (call == nullptr)
+      {
+        return nullptr;
+      }
+
+      auto const isAccessor = [&](NamedDecl const* accessor)
+      {
+        return accessor != nullptr && accessor->getIdentifier() != nullptr &&
+               (accessor->getName() == name || accessor->getName() == constName);
+      };
+
+      if (auto const* member = dyn_cast<CXXMemberCallExpr>(call); member != nullptr)
+      {
+        return member->getNumArgs() == 0 && isAccessor(member->getMethodDecl()) ? member->getImplicitObjectArgument()
+                                                                                : nullptr;
+      }
+
+      if (auto const* object = dyn_cast<CXXOperatorCallExpr>(call); object != nullptr)
+      {
+        // std::ranges::begin and its relatives are function objects.
+        auto const* callee = dyn_cast<DeclRefExpr>(object->getArg(0)->IgnoreParenImpCasts());
+        return object->getOperator() == OO_Call && object->getNumArgs() == 2 && callee != nullptr &&
+                   isInStdRanges(*callee->getDecl()) && isAccessor(callee->getDecl())
+                 ? object->getArg(1)
+                 : nullptr;
+      }
+
+      auto const* function = call->getDirectCallee();
+      return call->getNumArgs() == 1 && function != nullptr && function->isInStdNamespace() && isAccessor(function)
+               ? call->getArg(0)
+               : nullptr;
+    }
   } // namespace
+
+  Expr const* beginRange(Expr const& expr)
+  {
+    return accessedRange(expr, "begin", "cbegin");
+  }
+
+  Expr const* endRange(Expr const& expr)
+  {
+    return accessedRange(expr, "end", "cend");
+  }
 
   bool isStableRange(Expr const& range, Expr const* sameAs)
   {
@@ -48,8 +132,20 @@ namespace clang::tidy::aobus::algorithm
 
     // A field declaration alone doesn't distinguish a.items from b.items.
     // Follow the entire path, stopping at calls (including overloaded ->).
-    while (auto const* field = dyn_cast<MemberExpr>(left))
+    while (true)
     {
+      if (left->getType().isVolatileQualified() || right->getType().isVolatileQualified())
+      {
+        return false;
+      }
+
+      auto const* field = dyn_cast<MemberExpr>(left);
+
+      if (field == nullptr)
+      {
+        break;
+      }
+
       auto const* peer = dyn_cast<MemberExpr>(right);
 
       if (peer == nullptr || !isa<FieldDecl>(field->getMemberDecl()) ||
@@ -60,11 +156,6 @@ namespace clang::tidy::aobus::algorithm
 
       left = objectPath(*field->getBase());
       right = objectPath(*peer->getBase());
-
-      if (left->getType().isVolatileQualified() || right->getType().isVolatileQualified())
-      {
-        return false;
-      }
     }
 
     if (isa<CXXThisExpr>(left))
@@ -78,6 +169,25 @@ namespace clang::tidy::aobus::algorithm
            first->getDecl()->getCanonicalDecl() == second->getDecl()->getCanonicalDecl();
   }
 
+  namespace
+  {
+    // Whether the first parameter of a function can take an object of the class.
+    bool canAccept(NamedDecl const& declaration, CXXRecordDecl const& record)
+    {
+      auto const* function = declaration.getUnderlyingDecl()->getAsFunction();
+
+      if (function == nullptr || function->param_empty())
+      {
+        return false;
+      }
+
+      auto const type = function->getParamDecl(0)->getType().getNonReferenceType();
+      auto const* parameter = type->getAsCXXRecordDecl();
+      return type->isDependentType() ||
+             (parameter != nullptr && (declaresSameEntity(parameter, &record) || record.isDerivedFrom(parameter)));
+    }
+  } // namespace
+
   bool isEndOfSearchRange(ast_matchers::BoundNodes const& nodes)
   {
     auto const* range = nodes.getNodeAs<Expr>("range");
@@ -87,13 +197,25 @@ namespace clang::tidy::aobus::algorithm
       return false;
     }
 
-    // A custom range's cend() need not be the sentinel used by the search.
-    if (nodes.getNodeAs<NamedDecl>("accessor")->getName() != "cend")
+    auto const* accessor = nodes.getNodeAs<NamedDecl>("accessor");
+    auto const* record = range->getType()->getAsCXXRecordDecl();
+
+    if (record != nullptr && record->isInStdNamespace())
     {
       return true;
     }
 
-    auto const* record = range->getType()->getAsCXXRecordDecl();
-    return record != nullptr && record->isInStdNamespace();
+    // A custom range's cend() need not be the sentinel used by the search.
+    if (accessor->getName() == "cend")
+    {
+      return false;
+    }
+
+    // The search calls a free end() if the member does not return a sentinel.
+    return record == nullptr || isa<VarDecl>(accessor) ||
+           !hasNamespaceMember(
+             accessor->getASTContext(),
+             accessor->getASTContext().DeclarationNames.getIdentifier(&accessor->getASTContext().Idents.get("end")),
+             [record](NamedDecl const& declaration) { return canAccept(declaration, *record); });
   }
 } // namespace clang::tidy::aobus::algorithm

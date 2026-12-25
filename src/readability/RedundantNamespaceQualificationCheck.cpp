@@ -3,12 +3,15 @@
 
 #include "RedundantNamespaceQualificationCheck.h"
 
+#include <clang-tidy/ClangTidyCheck.h>
+#include <clang-tidy/ClangTidyDiagnosticConsumer.h>
 #include <clang/AST/ASTContext.h>
 #include <clang/AST/ASTTypeTraits.h>
 #include <clang/AST/Attr.h>
 #include <clang/AST/Decl.h>
 #include <clang/AST/DeclBase.h>
 #include <clang/AST/DeclCXX.h>
+#include <clang/AST/DeclFriend.h>
 #include <clang/AST/DeclTemplate.h>
 #include <clang/AST/DeclarationName.h>
 #include <clang/AST/Expr.h>
@@ -16,7 +19,6 @@
 #include <clang/AST/ExprConcepts.h>
 #include <clang/AST/NestedNameSpecifier.h> // NOLINT(misc-include-cleaner) -- inline location accessors
 #include <clang/AST/NestedNameSpecifierBase.h>
-#include <clang/AST/OperationKinds.h>
 #include <clang/AST/ParentMapContext.h>
 #include <clang/AST/Stmt.h>
 #include <clang/AST/StmtCXX.h>
@@ -25,6 +27,7 @@
 #include <clang/AST/TypeLoc.h>
 #include <clang/ASTMatchers/ASTMatchFinder.h>
 #include <clang/ASTMatchers/ASTMatchers.h>
+#include <clang/ASTMatchers/ASTMatchersInternal.h>
 #include <clang/ASTMatchers/ASTMatchersMacros.h>
 #include <clang/Basic/Diagnostic.h>
 #include <clang/Basic/LLVM.h>
@@ -35,14 +38,90 @@
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/SmallVector.h>
+#include <llvm/ADT/TypeSwitch.h>
 
 #include <algorithm>
+#include <memory>
 #include <optional>
+#include <utility>
 
 using clang::ast_matchers::MatchFinder;
 
 namespace clang::tidy::aobus
 {
+  // Function scopes have no lookup table, and the directives in them belong to no context.
+  class BlockScopeNames final
+  {
+  public:
+    struct Names final
+    {
+      llvm::DenseMap<DeclarationName, SmallVector<NamedDecl const*, 1>> declarations;
+      llvm::DenseMap<DeclarationName, SmallVector<EnumDecl const*, 1>> enumerations;
+    };
+
+    struct Directive final
+    {
+      UsingDirectiveDecl const* declaration;
+      SourceLocation scopeEnd;
+    };
+
+    Names const& find(DeclContext const* context)
+    {
+      auto const [entry, inserted] = _names.try_emplace(context);
+
+      if (inserted)
+      {
+        for (auto const* declaration : context->decls())
+        {
+          if (auto const* named = dyn_cast<NamedDecl>(declaration); named != nullptr && named->getDeclName())
+          {
+            entry->second.declarations[named->getDeclName()].push_back(named);
+          }
+
+          if (auto const* enumeration = dyn_cast<EnumDecl>(declaration);
+              enumeration != nullptr && !enumeration->isScoped())
+          {
+            for (auto const* enumerator : enumeration->enumerators())
+            {
+              entry->second.enumerations[enumerator->getDeclName()].push_back(enumeration);
+            }
+          }
+        }
+      }
+
+      return entry->second;
+    }
+
+    // Directives arrive in source order, before the uses that follow them.
+    void addDirective(UsingDirectiveDecl const* declaration,
+                      SourceLocation scopeEnd,
+                      SourceManager const& sourceManager)
+    {
+      dropEndedDirectives(declaration->getBeginLoc(), sourceManager);
+      _directives.push_back({.declaration = declaration, .scopeEnd = scopeEnd});
+    }
+
+    llvm::ArrayRef<Directive> directives(SourceLocation useLocation, SourceManager const& sourceManager)
+    {
+      dropEndedDirectives(useLocation, sourceManager);
+      return _directives;
+    }
+
+  private:
+    void dropEndedDirectives(SourceLocation location, SourceManager const& sourceManager)
+    {
+      while (!_directives.empty() &&
+             sourceManager.isBeforeInTranslationUnit(
+               sourceManager.getExpansionLoc(_directives.back().scopeEnd), sourceManager.getExpansionLoc(location)))
+      {
+        _directives.pop_back();
+      }
+    }
+
+    llvm::DenseMap<DeclContext const*, Names> _names;
+    SmallVector<Directive, 4> _directives;
+  };
+
   namespace
   {
     bool hasInstantiatedSource(Decl const* declaration);
@@ -194,6 +273,10 @@ namespace clang::tidy::aobus
 
       bool hasNearestRequiresExpression() const { return _nearestHasRequiresExpression; }
 
+      // The member access or function types between the use and its nearest declaration.
+      Expr const* memberAccess() const { return _memberAccess; }
+      llvm::ArrayRef<FunctionTypeLoc> functionTypes() const { return _functionTypes; }
+
       std::optional<SmallVector<Decl const*, 8>> sourceDeclarations(DynTypedNode const& node,
                                                                     bool nearestOnly,
                                                                     DeclarationName unqualifiedName = {},
@@ -209,6 +292,8 @@ namespace clang::tidy::aobus
         {
           _fullSourceReady = false;
           _nearestHasRequiresExpression = false;
+          _memberAccess = nullptr;
+          _functionTypes.clear();
         }
 
         _sourceScopes.clear();
@@ -283,6 +368,38 @@ namespace clang::tidy::aobus
                _sourceManager.isPointWithin(useLocation, begin, end);
       }
 
+      void recordNearestNode(DynTypedNode const& node)
+      {
+        _nearestHasRequiresExpression |= node.get<RequiresExpr>() != nullptr;
+
+        if (auto const* type = node.get<TypeLoc>(); type != nullptr)
+        {
+          if (auto const functionType = type->getAs<FunctionTypeLoc>(); !functionType.isNull())
+          {
+            _functionTypes.push_back(functionType);
+          }
+        }
+
+        if (auto const* qualifier = node.get<NestedNameSpecifierLoc>(); qualifier != nullptr)
+        {
+          for (auto const& parent : _context.getParents(node))
+          {
+            if (auto const* expression = parent.get<Expr>();
+                isa_and_nonnull<MemberExpr, UnresolvedMemberExpr, CXXDependentScopeMemberExpr, CXXPseudoDestructorExpr>(
+                  expression))
+            {
+              _memberAccess = expression;
+            }
+          }
+        }
+      }
+
+      // Until a function owns it, a parameter in a function type belongs to the translation unit.
+      static bool isFunctionTypeParameter(Decl const* declaration)
+      {
+        return isa<ParmVarDecl>(declaration) && isa<TranslationUnitDecl>(declaration->getDeclContext());
+      }
+
       bool hasShadowingRequiresParameter(DynTypedNode const& node,
                                          DeclarationName name,
                                          SourceLocation useLocation) const
@@ -329,7 +446,7 @@ namespace clang::tidy::aobus
 
         if (nearestOnly)
         {
-          _nearestHasRequiresExpression |= node.get<RequiresExpr>() != nullptr;
+          recordNearestNode(node);
         }
         else
         {
@@ -341,7 +458,7 @@ namespace clang::tidy::aobus
           }
         }
 
-        if (declaration != nullptr)
+        if (declaration != nullptr && !(nearestOnly && isFunctionTypeParameter(declaration)))
         {
           declarations.push_back(declaration);
 
@@ -449,28 +566,12 @@ namespace clang::tidy::aobus
       llvm::SmallDenseMap<DeclContext const*, bool, 8> _instantiatedOwners;
       llvm::SmallPtrSet<Stmt const*, 16> _sourceScopes;
       DynTypedNode _rootNode;
+      Expr const* _memberAccess = nullptr;
+      SmallVector<FunctionTypeLoc, 1> _functionTypes;
       bool _fullSourceReady{false};
       bool _fullSourceValid{false};
       bool _nearestHasRequiresExpression{false};
     };
-
-    bool isAncestor(DeclContext const* ancestor, DeclContext const* descendant)
-    {
-      if (ancestor == nullptr || descendant == nullptr)
-      {
-        return false;
-      }
-
-      for (auto const* dc = descendant; dc != nullptr; dc = dc->getParent())
-      {
-        if (dc == ancestor)
-        {
-          return true;
-        }
-      }
-
-      return false;
-    }
 
     NamespaceDecl const* namespaceDecl(NestedNameSpecifierLoc const& specLocItem)
     {
@@ -485,10 +586,91 @@ namespace clang::tidy::aobus
       return namespaceBase != nullptr ? namespaceBase->getNamespace() : nullptr;
     }
 
-    bool isNamespaceRedundant(NestedNameSpecifierLoc const& specLocItem, DeclContext const* currentContext)
+    bool isWrittenBefore(SourceLocation location, SourceLocation other, SourceManager const& sourceManager)
+    {
+      return sourceManager.isBeforeInTranslationUnit(
+        sourceManager.getExpansionLoc(location), sourceManager.getExpansionLoc(other));
+    }
+
+    SourceLocation endOfDeclaredName(Decl const* declaration)
+    {
+      ASTTemplateArgumentListInfo const* arguments = nullptr;
+
+      if (auto const* function = dyn_cast<FunctionDecl>(declaration); function != nullptr)
+      {
+        arguments = function->getTemplateSpecializationArgsAsWritten();
+
+        if (arguments == nullptr)
+        {
+          return function->getNameInfo().getEndLoc();
+        }
+      }
+      else if (auto const* record = dyn_cast<ClassTemplateSpecializationDecl>(declaration); record != nullptr)
+      {
+        arguments = record->getTemplateArgsAsWritten();
+      }
+      else if (auto const* variable = dyn_cast<VarTemplateSpecializationDecl>(declaration); variable != nullptr)
+      {
+        arguments = variable->getTemplateArgsAsWritten();
+      }
+
+      return arguments != nullptr ? arguments->getRAngleLoc() : declaration->getLocation();
+    }
+
+    // Names up to the end of the declared name are looked up where the
+    // declaration is written; later names, where the entity belongs.
+    DeclContext const* enclosingLookupContext(Decl const* declaration,
+                                              SourceLocation useLocation,
+                                              SourceManager const& sourceManager)
+    {
+      if (auto const* named = dyn_cast<NamedDecl>(declaration);
+          declaration->isLocalExternDecl() ||
+          (named != nullptr && !isWrittenBefore(endOfDeclaredName(named), useLocation, sourceManager)))
+      {
+        return declaration->getLexicalDeclContext();
+      }
+
+      auto const* context = dyn_cast<DeclContext>(declaration);
+      return context != nullptr ? context->getLookupParent() : declaration->getDeclContext();
+    }
+
+    struct LookupScope final
+    {
+      DeclContext const* context;
+      // The base clause and the parts before it do not see the class members.
+      bool hasMembers;
+    };
+
+    using LookupScopes = SmallVector<LookupScope, 8>;
+
+    LookupScopes lookupScopes(Decl const* declaration, SourceLocation useLocation, SourceManager const& sourceManager)
+    {
+      auto scopes = LookupScopes{};
+      auto const* context = dyn_cast<DeclContext>(declaration);
+
+      if (context == nullptr)
+      {
+        context = enclosingLookupContext(declaration, useLocation, sourceManager);
+      }
+
+      while (context != nullptr)
+      {
+        auto const* tag = dyn_cast<TagDecl>(context);
+        bool const hasMembers =
+          tag == nullptr || (tag->getBraceRange().isValid() &&
+                             isWrittenBefore(tag->getBraceRange().getBegin(), useLocation, sourceManager));
+        scopes.push_back({.context = context, .hasMembers = hasMembers});
+        context = enclosingLookupContext(Decl::castFromDeclContext(context), useLocation, sourceManager);
+      }
+
+      return scopes;
+    }
+
+    bool isNamespaceRedundant(NestedNameSpecifierLoc const& specLocItem, LookupScopes const& scopes)
     {
       auto const* ns = namespaceDecl(specLocItem);
-      return ns != nullptr && isAncestor(ns, currentContext);
+      return ns != nullptr &&
+             std::ranges::any_of(scopes, [ns](auto const& scope) { return ns->Equals(scope.context); });
     }
 
     NamedDecl const* referencedTypeDeclaration(Type const* type)
@@ -549,9 +731,151 @@ namespace clang::tidy::aobus
         return declRef->getFoundDecl();
       }
 
+      if (auto const* constraint = node.get<ConceptSpecializationExpr>(); constraint != nullptr)
+      {
+        return constraint->getFoundDecl();
+      }
+
       auto const* type = node.get<TypeLoc>();
-      return type != nullptr ? referencedTypeDeclaration(type->getTypePtr()) : nullptr;
+
+      if (type == nullptr)
+      {
+        return nullptr;
+      }
+
+      auto const placeholder = type->getAs<AutoTypeLoc>();
+      return placeholder.isNull() ? referencedTypeDeclaration(type->getTypePtr()) : placeholder.getFoundDecl();
     }
+
+    ElaboratedTypeKeyword writtenKeyword(Type const* type)
+    {
+      return llvm::TypeSwitch<Type const*, ElaboratedTypeKeyword>{type}
+        .Case<TypedefType, UsingType, TagType, TemplateSpecializationType, DeducedTemplateSpecializationType>(
+          [](auto const* named) { return named->getKeyword(); })
+        .Default(ElaboratedTypeKeyword::None);
+    }
+
+    // 'typename X' and 'template X' need a qualifier.
+    bool needsQualifier(DynTypedNode const& node, NestedNameSpecifierLoc const& firstRemaining)
+    {
+      auto const hasTemplateKeyword = [](TypeLoc type)
+      {
+        auto const specialization = type.getAs<TemplateSpecializationTypeLoc>();
+        return !specialization.isNull() && specialization.getTemplateKeywordLoc().isValid();
+      };
+
+      if (firstRemaining)
+      {
+        auto const type = firstRemaining.getAsTypeLoc();
+        return !type.isNull() && hasTemplateKeyword(type);
+      }
+
+      if (auto const* reference = node.get<DeclRefExpr>(); reference != nullptr)
+      {
+        return reference->hasTemplateKeyword();
+      }
+
+      if (auto const* constraint = node.get<ConceptSpecializationExpr>(); constraint != nullptr)
+      {
+        return constraint->getTemplateKWLoc().isValid();
+      }
+
+      auto const* type = node.get<TypeLoc>();
+      return type != nullptr &&
+             (writtenKeyword(type->getTypePtr()) == ElaboratedTypeKeyword::Typename || hasTemplateKeyword(*type));
+    }
+
+    // In object.q::Type::member, Type is looked up in the class of object first.
+    bool canMemberLookupDiffer(Expr const* access, NamedDecl const* declaration, bool hasSurvivingQualifier)
+    {
+      auto const* member = dyn_cast<MemberExpr>(access);
+
+      if (member == nullptr)
+      {
+        return true;
+      }
+
+      if (member->isImplicitAccess())
+      {
+        return false;
+      }
+
+      // The access converts the object to the class that declares the member.
+      auto const object = member->getBase()->IgnoreImpCasts()->getType();
+      auto const type = member->isArrow() ? object->getPointeeType() : object;
+      auto const* record = type.isNull() ? nullptr : type->getAsCXXRecordDecl();
+
+      if (record == nullptr || !record->hasDefinition())
+      {
+        return true;
+      }
+
+      auto const* target = dyn_cast<CXXRecordDecl>(declaration);
+      auto const findsAnother = [&](CXXRecordDecl const* owner)
+      {
+        return std::ranges::any_of(
+          owner->lookup(declaration->getDeclName()),
+          [&](NamedDecl const* found)
+          {
+            auto const* injected = dyn_cast<CXXRecordDecl>(found);
+            auto const* named =
+              injected != nullptr && injected->isInjectedClassName() ? cast<Decl>(injected->getDeclContext()) : found;
+            return canAffectLookup(*found, hasSurvivingQualifier) &&
+                   (target == nullptr || named->getCanonicalDecl() != target->getCanonicalDecl());
+          });
+      };
+      return findsAnother(record) ||
+             !record->forallBases([&findsAnother](CXXRecordDecl const* base) { return !findsAnother(base); });
+    }
+
+    // A using-directive makes names visible in the nearest namespace enclosing
+    // both the directive and the nominated namespace. Above the redundant
+    // namespace, those names come after the one that lookup already found.
+    class DirectiveQuery final
+    {
+    public:
+      DirectiveQuery(DeclarationName name,
+                     NamespaceDecl const* redundantNamespace,
+                     SourceLocation useLocation,
+                     SourceManager const& sourceManager)
+        : _name{name}, _redundantNamespace{redundantNamespace}, _useLocation{useLocation}, _sourceManager{sourceManager}
+      {
+      }
+
+      // Lookup in a namespace also covers its inline namespaces and linkage blocks.
+      // Source order filters directives, not direct candidates in the nominated
+      // namespace, so a later declaration there can also block a warning.
+      bool canReachName(NamespaceDecl const* scope)
+      {
+        return llvm::any_of(scope->using_directives(),
+                            [this](auto const* directive)
+                            {
+                              return isSourceLocusBeforeUse(directive->getBeginLoc(), _useLocation, _sourceManager) &&
+                                     canReachNameThrough(*directive);
+                            });
+      }
+
+      bool canReachNameThrough(UsingDirectiveDecl const& directive)
+      {
+        auto const* nominated = directive.getNominatedNamespace();
+
+        if (nominated == nullptr || !_visited.insert(nominated->getCanonicalDecl()).second)
+        {
+          return false;
+        }
+
+        return (!nominated->Equals(_redundantNamespace) && _redundantNamespace->Encloses(nominated) &&
+                !nominated->lookup(_name).empty()) ||
+               canReachName(nominated);
+      }
+
+    private:
+      DeclarationName _name;
+      NamespaceDecl const* _redundantNamespace;
+      SourceLocation _useLocation;
+      SourceManager const& _sourceManager;
+      llvm::SmallPtrSet<NamespaceDecl const*, 4> _visited;
+    };
 
     bool hasSameNamespaceLookup(NamedDecl const* declaration,
                                 NestedNameSpecifierLoc const& lastRedundant,
@@ -566,29 +890,12 @@ namespace clang::tidy::aobus
       }
 
       auto const name = declaration->getDeclName();
-      auto const precedesUse = [useLocation, &sourceManager](UsingDirectiveDecl const* directive)
-      { return isSourceLocusBeforeUse(directive->getBeginLoc(), useLocation, sourceManager); };
 
       // Qualified lookup can stop at a direct declaration while unqualified
       // lookup adds overloads from an active using-directive in this namespace.
-      // This can miss safe removals when unqualified lookup stops here before
-      // reaching the directive's common ancestor at global scope. Source order
-      // filters directives, not direct candidates in the nominated namespace,
-      // so a later declaration there can also block a warning.
-      for (auto const* directive : ns->using_directives())
+      if (DirectiveQuery{name, ns, useLocation, sourceManager}.canReachName(ns))
       {
-        if (!precedesUse(directive))
-        {
-          continue;
-        }
-
-        // Direct lookup can rule out an unrelated name, but cannot exclude a
-        // transitive import. Do not walk arbitrary using-directive graphs.
-        if (auto const* nominated = directive->getNominatedNamespace();
-            !nominated->lookup(name).empty() || llvm::any_of(nominated->using_directives(), precedesUse))
-        {
-          return false;
-        }
+        return false;
       }
 
       auto const lookup = ns->lookup(name);
@@ -680,7 +987,8 @@ namespace clang::tidy::aobus
                         SourceLocation useLocation,
                         SourceManager const& sourceManager,
                         bool hasSurvivingQualifier,
-                        SourceQuery& sourceQuery)
+                        SourceQuery& sourceQuery,
+                        BlockScopeNames& blockScopeNames)
         : _name{name}
         , _redundantNamespace{namespaceDecl(lastRedundant)}
         , _enclosingDeclaration{enclosingDeclaration}
@@ -688,10 +996,11 @@ namespace clang::tidy::aobus
         , _sourceManager{sourceManager}
         , _hasSurvivingQualifier{hasSurvivingQualifier}
         , _sourceQuery{sourceQuery}
+        , _blockScopeNamesPtr{blockScopeNames}
       {
       }
 
-      bool hasShadowingDeclaration(DeclContext const* currentContext)
+      bool hasShadowingDeclaration(LookupScopes const& scopes)
       {
         if (_name.isEmpty() || _redundantNamespace == nullptr)
         {
@@ -700,17 +1009,26 @@ namespace clang::tidy::aobus
 
         // A static member definition's outer lists belong to its VarDecl,
         // which is not itself a DeclContext.
-        if (hasShadowingTemplateParameter(
+        if (canIntroduceFriendClass(scopes) || canReachBlockScopeDirective() ||
+            hasShadowingTemplateParameter(
               _enclosingDeclaration, _name, _useLocation, _sourceManager, _hasSurvivingQualifier))
         {
           return true;
         }
 
-        for (auto const* context = currentContext;
-             context != nullptr && context->getRedeclContext() != _redundantNamespace->getRedeclContext();
-             context = context->getLookupParent())
+        for (auto const& scope : scopes)
         {
-          if (hasShadowingContextDeclaration(context))
+          if (_redundantNamespace->Equals(scope.context))
+          {
+            break;
+          }
+
+          if (hasShadowingTemplateParameter(Decl::castFromDeclContext(scope.context),
+                                            _name,
+                                            _useLocation,
+                                            _sourceManager,
+                                            _hasSurvivingQualifier) ||
+              (scope.hasMembers && hasShadowingMember(scope.context)))
           {
             return true;
           }
@@ -720,14 +1038,52 @@ namespace clang::tidy::aobus
       }
 
     private:
-      bool hasShadowingContextDeclaration(DeclContext const* context)
+      // Unlike 'friend X;' or 'friend class X<int>;', 'friend class X;'
+      // can declare a new class in the innermost enclosing namespace.
+      bool canIntroduceFriendClass(LookupScopes const& scopes) const
       {
-        return hasShadowingTemplateParameter(
-                 Decl::castFromDeclContext(context), _name, _useLocation, _sourceManager, _hasSurvivingQualifier) ||
-               hasFunctionScopeShadow(dyn_cast<FunctionDecl>(context)) ||
-               hasRequiresScopeShadow(dyn_cast<RequiresExprBodyDecl>(context)) ||
-               hasRecordScopeUncertainty(dyn_cast<CXXRecordDecl>(context)) || hasPotentialShadow(context) ||
-               hasNamespaceShadow(dyn_cast<NamespaceDecl>(context));
+        auto const* friendship = dyn_cast<FriendDecl>(_enclosingDeclaration);
+        auto const* type = friendship != nullptr ? friendship->getFriendType() : nullptr;
+
+        if (_hasSurvivingQualifier || type == nullptr)
+        {
+          return false;
+        }
+
+        auto const record = type->getTypeLoc().getAs<RecordTypeLoc>();
+        return !record.isNull() && record.getElaboratedKeywordLoc().isValid() &&
+               record.getNonElaboratedBeginLoc() == _useLocation &&
+               !_redundantNamespace->Equals(scopes.front().context->getEnclosingNamespaceContext());
+      }
+
+      bool canReachBlockScopeDirective() const
+      {
+        auto query = DirectiveQuery{_name, _redundantNamespace, _useLocation, _sourceManager};
+        return std::ranges::any_of(_blockScopeNamesPtr.directives(_useLocation, _sourceManager),
+                                   [&query](auto const& directive)
+                                   { return query.canReachNameThrough(*directive.declaration); });
+      }
+
+      bool hasShadowingMember(DeclContext const* context)
+      {
+        if (auto const* record = dyn_cast<CXXRecordDecl>(context); record != nullptr)
+        {
+          return hasRecordShadow(record);
+        }
+
+        if (auto const* ns = dyn_cast<NamespaceDecl>(context); ns != nullptr)
+        {
+          return hasNamespaceShadow(ns);
+        }
+
+        // The enclosing namespace or class finds what these blocks declare.
+        if (isa<LinkageSpecDecl, ExportDecl>(context))
+        {
+          return false;
+        }
+
+        return hasFunctionScopeShadow(dyn_cast<FunctionDecl>(context)) ||
+               hasRequiresScopeShadow(dyn_cast<RequiresExprBodyDecl>(context)) || hasBlockScopeShadow(context);
       }
 
       bool hasShadowingCapture(CXXRecordDecl const* record) const
@@ -739,10 +1095,9 @@ namespace clang::tidy::aobus
                  { return capture.capturesVariable() && capture.getCapturedVar()->getDeclName() == _name; });
       }
 
-      bool canCandidateHide(NamedDecl const* declaration, DeclContext const* context)
+      bool canCandidateHide(NamedDecl const* declaration, DeclContext const* context) const
       {
-        if (declaration == nullptr || declaration->getDeclName() != _name ||
-            !canAffectLookup(*declaration, _hasSurvivingQualifier) || isa<ParmVarDecl>(declaration))
+        if (!canAffectLookup(*declaration, _hasSurvivingQualifier) || isa<ParmVarDecl>(declaration))
         {
           return false;
         }
@@ -753,43 +1108,59 @@ namespace clang::tidy::aobus
           return canHideEnumeratorAt(*enumerator, _name, _useLocation, _sourceManager, _hasSurvivingQualifier);
         }
 
-        // Class lookup must also agree with lookup in the completed class,
-        // even outside a complete-class context ([class.member.lookup]). A
-        // later member therefore forbids shortening, not just an earlier one.
         return true;
       }
 
-      bool hasPotentialShadow(DeclContext const* context)
+      // Class lookup must also agree with lookup in the completed class,
+      // even outside a complete-class context ([class.member.lookup]). A
+      // later member therefore forbids shortening, not just an earlier one.
+      bool hasRecordShadow(CXXRecordDecl const* record) const
       {
-        if (auto const* record = dyn_cast<CXXRecordDecl>(context); record != nullptr)
+        auto const canMemberHide = [this](CXXRecordDecl const* owner)
         {
-          return std::ranges::any_of(record->lookup(_name),
-                                     [this, context](auto const* declaration)
-                                     { return canCandidateHide(declaration, context); });
-        }
+          return std::ranges::any_of(
+            owner->lookup(_name), [this, owner](auto const* member) { return canCandidateHide(member, owner); });
+        };
 
-        return std::ranges::any_of(context->decls(),
-                                   [this, context](auto const* declaration)
-                                   { return canContextDeclarationHide(declaration, context); });
+        // This also rejects dependent bases, which can declare any member.
+        return hasShadowingCapture(record) ||
+               (record->hasDefinition() &&
+                (canMemberHide(record) ||
+                 !record->forallBases([&canMemberHide](CXXRecordDecl const* base) { return !canMemberHide(base); })));
       }
 
-      bool canContextDeclarationHide(Decl const* declaration, DeclContext const* context)
+      bool hasNamespaceShadow(NamespaceDecl const* ns) const
       {
-        // Inspect local enumerators during the existing declaration scan,
-        // rather than rescanning every local for every qualified reference.
-        if (auto const* enumeration = dyn_cast<EnumDecl>(declaration);
-            enumeration != nullptr && isa<FunctionDecl>(context) &&
-            _sourceQuery.hasActiveLocalEnumerator(*enumeration, _name, _useLocation, _hasSurvivingQualifier))
+        return DirectiveQuery{_name, _redundantNamespace, _useLocation, _sourceManager}.canReachName(ns) ||
+               std::ranges::any_of(ns->lookup(_name),
+                                   [this](auto const* declaration)
+                                   { return canAffectLookup(*declaration, _hasSurvivingQualifier); });
+      }
+
+      bool hasBlockScopeShadow(DeclContext const* context)
+      {
+        auto const& names = _blockScopeNamesPtr.find(context);
+
+        if (auto const found = names.declarations.find(_name);
+            found != names.declarations.end() &&
+            std::ranges::any_of(found->second,
+                                [this, context](auto const* declaration)
+                                { return canCandidateHide(declaration, context); }))
         {
           return true;
         }
 
-        auto const* ns = dyn_cast<NamespaceDecl>(declaration);
-        return isa<UsingDirectiveDecl>(declaration) || (ns != nullptr && ns->isInline()) ||
-               canCandidateHide(dyn_cast<NamedDecl>(declaration), context);
+        auto const found = names.enumerations.find(_name);
+        return found != names.enumerations.end() &&
+               std::ranges::any_of(found->second,
+                                   [this](auto const* enumeration)
+                                   {
+                                     return _sourceQuery.hasActiveLocalEnumerator(
+                                       *enumeration, _name, _useLocation, _hasSurvivingQualifier);
+                                   });
       }
 
-      bool hasFunctionScopeShadow(FunctionDecl const* function)
+      bool hasFunctionScopeShadow(FunctionDecl const* function) const
       {
         if (function == nullptr)
         {
@@ -817,28 +1188,6 @@ namespace clang::tidy::aobus
                                    });
       }
 
-      bool hasRecordScopeUncertainty(CXXRecordDecl const* record) const
-      {
-        return record != nullptr && (record->getNumBases() != 0 || hasShadowingCapture(record));
-      }
-
-      bool hasNamespaceShadow(NamespaceDecl const* ns)
-      {
-        if (ns == nullptr)
-        {
-          return false;
-        }
-
-        // Namespace lookup includes transparent unscoped enumerations and
-        // declarations from reopened namespace blocks.
-        bool const lookupHides = std::ranges::any_of(ns->lookup(_name),
-                                                     [this](auto const* declaration)
-                                                     { return canAffectLookup(*declaration, _hasSurvivingQualifier); });
-        return lookupHides ||
-               std::ranges::any_of(
-                 ns->redecls(), [this](auto const* redeclaration) { return hasPotentialShadow(redeclaration); });
-      }
-
       DeclarationName _name;
       NamespaceDecl const* _redundantNamespace;
       Decl const* _enclosingDeclaration;
@@ -846,21 +1195,8 @@ namespace clang::tidy::aobus
       SourceManager const& _sourceManager;
       bool _hasSurvivingQualifier;
       SourceQuery& _sourceQuery;
+      BlockScopeNames& _blockScopeNamesPtr;
     };
-
-    bool hasCloserShadowingDeclaration(DeclarationName name,
-                                       NestedNameSpecifierLoc const& lastRedundant,
-                                       Decl const* enclosingDeclaration,
-                                       DeclContext const* currentContext,
-                                       SourceLocation useLocation,
-                                       SourceManager const& sourceManager,
-                                       bool hasSurvivingQualifier,
-                                       SourceQuery& sourceQuery)
-    {
-      return LookupShadowQuery{
-        name, lastRedundant, enclosingDeclaration, useLocation, sourceManager, hasSurvivingQualifier, sourceQuery}
-        .hasShadowingDeclaration(currentContext);
-    }
 
     bool hasInstantiatedSource(Decl const* declaration)
     {
@@ -873,6 +1209,21 @@ namespace clang::tidy::aobus
       };
       return hasPattern(dyn_cast<FunctionDecl>(declaration)) || hasPattern(dyn_cast<CXXRecordDecl>(declaration)) ||
              hasPattern(dyn_cast<VarDecl>(declaration)) || hasPattern(dyn_cast<EnumDecl>(declaration));
+    }
+
+    bool hasNoAssociatedNamespaces(QualType type)
+    {
+      if (type.isNull())
+      {
+        return false;
+      }
+
+      while (type->isPointerType() || type->isReferenceType() || type->isArrayType())
+      {
+        type = type->isArrayType() ? QualType{type->getArrayElementTypeNoTypeQual(), 0} : type->getPointeeType();
+      }
+
+      return type->isFundamentalType();
     }
 
     bool hasAssociationFreeArguments(CallExpr const* call,
@@ -909,9 +1260,8 @@ namespace clang::tidy::aobus
                                    }
 
                                    auto const* source = argument->IgnoreImplicitAsWritten();
-                                   auto const type = source->getType();
-                                   return !source->isInstantiationDependent() && !type.isNull() &&
-                                          type->isFundamentalType();
+                                   return !source->isInstantiationDependent() &&
+                                          hasNoAssociatedNamespaces(source->getType());
                                  });
     }
 
@@ -939,77 +1289,11 @@ namespace clang::tidy::aobus
           continue;
         }
 
-        // Parenthesized callees and address-taking cannot enable ADL.
-        if (isa_and_nonnull<ParenExpr>(parent))
-        {
-          return true;
-        }
-
-        if (auto const* unary = dyn_cast_or_null<UnaryOperator>(parent); unary != nullptr)
-        {
-          return unary->getOpcode() == UO_AddrOf;
-        }
-
-        if (auto const* call = dyn_cast_or_null<CallExpr>(parent); call != nullptr && call->getCallee() == expression)
-        {
-          return hasAssociationFreeArguments(call, reference, enclosingDeclaration, currentContext);
-        }
-
-        // Do not infer a callee's source syntax from an unfamiliar parent.
-        return false;
+        // Only the callee of a call enables ADL, unless it is parenthesized.
+        auto const* call = dyn_cast_or_null<CallExpr>(parent);
+        return call == nullptr || call->getCallee() != expression ||
+               hasAssociationFreeArguments(call, reference, enclosingDeclaration, currentContext);
       }
-    }
-
-    bool hasNamespaceDeclarationNamed(DeclContext const* context, DeclarationName name)
-    {
-      if (context == nullptr || name.isEmpty())
-      {
-        return false;
-      }
-
-      auto const declaresInSingleContext = [name](DeclContext const* candidate)
-      {
-        return std::ranges::any_of(candidate->decls(),
-                                   [name](auto const* decl)
-                                   {
-                                     auto const* ns = dyn_cast<NamespaceBaseDecl>(decl);
-                                     return ns != nullptr && ns->getDeclName() == name;
-                                   });
-      };
-
-      if (declaresInSingleContext(context))
-      {
-        return true;
-      }
-
-      if (auto const* nsContext = dyn_cast<NamespaceDecl>(context); nsContext != nullptr)
-      {
-        for (auto const* redecl : nsContext->redecls())
-        {
-          if (redecl != nsContext && declaresInSingleContext(redecl))
-          {
-            return true;
-          }
-        }
-      }
-
-      return false;
-    }
-
-    bool isShadowedByIntermediateNamespace(NamespaceDecl const* redundantNs,
-                                           DeclarationName targetName,
-                                           DeclContext const* currentContext)
-    {
-      for (auto const* dc = currentContext; dc != nullptr && dc != redundantNs; dc = dc->getParent())
-      {
-        if (auto const* ns = dyn_cast<NamespaceDecl>(dc);
-            (ns != nullptr && ns->getDeclName() == targetName) || hasNamespaceDeclarationNamed(dc, targetName))
-        {
-          return true;
-        }
-      }
-
-      return false;
     }
 
     NestedNameSpecifierLoc qualifierLoc(DeclRefExpr const& reference)
@@ -1017,9 +1301,31 @@ namespace clang::tidy::aobus
       return reference.getQualifierLoc();
     }
 
+    NestedNameSpecifierLoc qualifierLoc(ConceptSpecializationExpr const& constraint)
+    {
+      return constraint.getNestedNameSpecifierLoc();
+    }
+
     NestedNameSpecifierLoc qualifierLoc(TypeLoc type)
     {
-      return type.getUnqualifiedLoc().getPrefix();
+      auto const placeholder = type.getUnqualifiedLoc().getAs<AutoTypeLoc>();
+      return placeholder.isNull() ? type.getUnqualifiedLoc().getPrefix() : placeholder.getNestedNameSpecifierLoc();
+    }
+
+    NestedNameSpecifierLoc qualifierLoc(DynTypedNode const& node)
+    {
+      if (auto const* reference = node.get<DeclRefExpr>(); reference != nullptr)
+      {
+        return qualifierLoc(*reference);
+      }
+
+      if (auto const* constraint = node.get<ConceptSpecializationExpr>(); constraint != nullptr)
+      {
+        return qualifierLoc(*constraint);
+      }
+
+      auto const* type = node.get<TypeLoc>();
+      return type != nullptr ? qualifierLoc(*type) : NestedNameSpecifierLoc{};
     }
 
     SmallVector<NestedNameSpecifierLoc, 4> qualifierChain(NestedNameSpecifierLoc current)
@@ -1038,7 +1344,8 @@ namespace clang::tidy::aobus
 
     // Filter before binding. The qualifier, not the whole type or reference,
     // determines whether the spelling belongs to a macro or system header.
-    AST_POLYMORPHIC_MATCHER(hasWrittenQualifier, AST_POLYMORPHIC_SUPPORTED_TYPES(DeclRefExpr, TypeLoc))
+    AST_POLYMORPHIC_MATCHER(hasWrittenQualifier,
+                            AST_POLYMORPHIC_SUPPORTED_TYPES(DeclRefExpr, ConceptSpecializationExpr, TypeLoc))
     {
       auto const qualifier = qualifierLoc(Node);
 
@@ -1050,21 +1357,79 @@ namespace clang::tidy::aobus
       auto const loc = qualifier.getBeginLoc();
       return loc.isValid() && !loc.isMacroID() && !Finder->getASTContext().getSourceManager().isInSystemHeader(loc);
     }
+
+    AST_MATCHER(DeclStmt, isUsingDirective)
+    {
+      return Node.isSingleDecl() && isa<UsingDirectiveDecl>(Node.getSingleDecl());
+    }
+
+    ast_matchers::internal::VariadicDynCastAllOfMatcher<Stmt, ConceptSpecializationExpr> const
+      conceptSpecializationExpr; // NOLINT(readability-identifier-naming) -- matcher spelling
+
+    void recordDirective(DeclStmt const& statement, ASTContext& context, BlockScopeNames& names)
+    {
+      auto end = SourceLocation{};
+      auto node = DynTypedNode::create(statement);
+
+      // A label can separate the directive from its block.
+      while (true)
+      {
+        auto const parents = context.getParents(node);
+        auto const* parent = parents.empty() ? nullptr : parents[0].get<Stmt>();
+
+        if (parent == nullptr)
+        {
+          return;
+        }
+
+        if (isa<CompoundStmt>(parent))
+        {
+          end = parent->getEndLoc();
+          break;
+        }
+
+        node = parents[0];
+      }
+
+      names.addDirective(cast<UsingDirectiveDecl>(statement.getSingleDecl()), end, context.getSourceManager());
+    }
   } // namespace
+
+  RedundantNamespaceQualificationCheck::RedundantNamespaceQualificationCheck(StringRef name, ClangTidyContext* context)
+    : ClangTidyCheck{name, context}, _blockScopeNamesPtr{std::make_unique<BlockScopeNames>()}
+  {
+  }
+
+  RedundantNamespaceQualificationCheck::~RedundantNamespaceQualificationCheck() = default;
+
+  void RedundantNamespaceQualificationCheck::onEndOfTranslationUnit()
+  {
+    _blockScopeNamesPtr = std::make_unique<BlockScopeNames>();
+  }
 
   void RedundantNamespaceQualificationCheck::registerMatchers(MatchFinder* finder)
   {
     using namespace clang::ast_matchers;
 
+    finder->addMatcher(declStmt(isUsingDirective()).bind("directive"), this);
+
     // Diagnose written expressions once, not their default-use or implicit
     // instantiation copies. Lookup proofs below still reject dependent calls.
     finder->addMatcher(traverse(TK_IgnoreUnlessSpelledInSource, declRefExpr(hasWrittenQualifier()).bind("use")), this);
     finder->addMatcher(traverse(TK_IgnoreUnlessSpelledInSource, typeLoc(hasWrittenQualifier()).bind("use")), this);
+    finder->addMatcher(conceptSpecializationExpr(hasWrittenQualifier()).bind("use"), this);
   }
 
   void RedundantNamespaceQualificationCheck::check(MatchFinder::MatchResult const& result)
   {
     auto const& sm = *result.SourceManager;
+
+    if (auto const* directive = result.Nodes.getNodeAs<DeclStmt>("directive"); directive != nullptr)
+    {
+      recordDirective(*directive, *result.Context, *_blockScopeNamesPtr);
+      return;
+    }
+
     auto const use = result.Nodes.getMap().find("use");
 
     if (use == result.Nodes.getMap().end())
@@ -1073,15 +1438,7 @@ namespace clang::tidy::aobus
     }
 
     auto const& node = use->second;
-    auto const* reference = node.get<DeclRefExpr>();
-    auto const* type = node.get<TypeLoc>();
-
-    if (reference == nullptr && type == nullptr)
-    {
-      return;
-    }
-
-    auto const specLoc = reference != nullptr ? qualifierLoc(*reference) : qualifierLoc(*type);
+    auto const specLoc = qualifierLoc(node);
     auto const chain = qualifierChain(specLoc);
 
     // A leading :: or type cannot be removed. Avoid building the AST parent
@@ -1103,26 +1460,21 @@ namespace clang::tidy::aobus
     struct EnclosingScope
     {
       Decl const* declaration;
-      DeclContext const* context;
+      LookupScopes scopes;
     };
 
-    auto enclosingScopes = SmallVector<EnclosingScope, 4>{};
+    auto enclosingScopes = SmallVector<EnclosingScope, 2>{};
 
     for (auto const* declaration : *optEnclosingDeclarations)
     {
-      auto const* context = dyn_cast<DeclContext>(declaration);
+      auto scopes = lookupScopes(declaration, loc, sm);
 
-      if (context == nullptr)
-      {
-        context = declaration->getDeclContext();
-      }
-
-      if (context == nullptr)
+      if (scopes.empty())
       {
         return;
       }
 
-      enclosingScopes.push_back({.declaration = declaration, .context = context});
+      enclosingScopes.push_back({.declaration = declaration, .scopes = std::move(scopes)});
     }
 
     auto lastRedundant = NestedNameSpecifierLoc{};
@@ -1132,7 +1484,7 @@ namespace clang::tidy::aobus
     {
       if (!std::ranges::all_of(enclosingScopes,
                                [&specLocItem](auto const& scope)
-                               { return isNamespaceRedundant(specLocItem, scope.context); }))
+                               { return isNamespaceRedundant(specLocItem, scope.scopes); }))
       {
         firstRemaining = specLocItem;
         break;
@@ -1141,7 +1493,7 @@ namespace clang::tidy::aobus
       lastRedundant = specLocItem;
     }
 
-    if (!lastRedundant)
+    if (!lastRedundant || needsQualifier(node, firstRemaining))
     {
       return;
     }
@@ -1158,51 +1510,64 @@ namespace clang::tidy::aobus
     // Only a potentially redundant qualifier needs the outer source-owner
     // proof. Template parameter defaults and requires bodies can have semantic
     // namespace contexts, so nearest DeclContext alone is insufficient.
-    bool const hasSurvivingQualifier = static_cast<bool>(firstRemaining);
-    auto const unqualifiedName = hasSurvivingQualifier ? DeclarationName{} : firstDeclaration->getDeclName();
+    // In Outer<T>::Inner, a value named Outer does hide the template.
+    bool const hasSurvivingQualifier =
+      firstRemaining && firstRemaining.getAsTypeLoc().getAs<TemplateSpecializationTypeLoc>().isNull();
+    auto const name = firstDeclaration->getDeclName();
+
+    if (sourceQuery.memberAccess() != nullptr &&
+        canMemberLookupDiffer(sourceQuery.memberAccess(), firstDeclaration, hasSurvivingQualifier))
+    {
+      return;
+    }
+
+    if (llvm::any_of(sourceQuery.functionTypes(),
+                     [name, loc, &sm, hasSurvivingQualifier](FunctionTypeLoc functionType)
+                     {
+                       return llvm::any_of(functionType.getParams(),
+                                           [name, loc, &sm, hasSurvivingQualifier](auto const* parameter)
+                                           {
+                                             return parameter != nullptr &&
+                                                    canHideFunctionParameterAt(
+                                                      *parameter, name, loc, sm, hasSurvivingQualifier);
+                                           });
+                     }))
+    {
+      return;
+    }
+
+    auto const unqualifiedName = hasSurvivingQualifier ? DeclarationName{} : name;
     bool const useHasFunctionBodyOwners =
       !sourceQuery.hasNearestRequiresExpression() &&
-      std::ranges::all_of(
-        enclosingScopes, [loc, &sm](auto const& scope) { return hasFunctionBodyLookupOwners(scope.context, loc, sm); });
+      std::ranges::all_of(enclosingScopes,
+                          [loc, &sm](auto const& scope)
+                          { return hasFunctionBodyLookupOwners(scope.scopes.front().context, loc, sm); });
     auto const optOwners = useHasFunctionBodyOwners ? optEnclosingDeclarations
                                                     : sourceQuery.sourceDeclarations(node, false, unqualifiedName, loc);
 
     if (!optOwners ||
         std::ranges::any_of(*optOwners,
-                            [firstDeclaration, loc, &sm, hasSurvivingQualifier](auto const* owner)
+                            [name, loc, &sm, hasSurvivingQualifier](auto const* owner)
                             {
-                              return hasShadowingTemplateParameter(
-                                       owner, firstDeclaration->getDeclName(), loc, sm, hasSurvivingQualifier) ||
-                                     hasShadowingFunctionParameter(
-                                       owner, firstDeclaration->getDeclName(), loc, sm, hasSurvivingQualifier);
+                              return hasShadowingTemplateParameter(owner, name, loc, sm, hasSurvivingQualifier) ||
+                                     hasShadowingFunctionParameter(owner, name, loc, sm, hasSurvivingQualifier);
                             }) ||
         std::ranges::any_of(
           enclosingScopes,
-          [firstDeclaration, &lastRedundant, loc, &sm, hasSurvivingQualifier, &sourceQuery](auto const& scope)
+          [this, name, &lastRedundant, loc, &sm, hasSurvivingQualifier, &sourceQuery](auto const& scope)
           {
-            return hasCloserShadowingDeclaration(firstDeclaration->getDeclName(),
-                                                 lastRedundant,
-                                                 scope.declaration,
-                                                 scope.context,
-                                                 loc,
-                                                 sm,
-                                                 hasSurvivingQualifier,
-                                                 sourceQuery);
+            return LookupShadowQuery{
+              name,
+              lastRedundant,
+              scope.declaration,
+              loc,
+              sm,
+              hasSurvivingQualifier,
+              sourceQuery,
+              *_blockScopeNamesPtr,
+            }
+              .hasShadowingDeclaration(scope.scopes);
           }))
-    {
-      return;
-    }
-
-    // An intervening namespace can itself have the target namespace's name,
-    // even if none of its members do.
-    if (auto const* target = namespaceDecl(firstRemaining);
-        target != nullptr &&
-        std::ranges::any_of(enclosingScopes,
-                            [target, &lastRedundant](auto const& scope)
-                            {
-                              return isShadowedByIntermediateNamespace(
-                                namespaceDecl(lastRedundant), target->getDeclName(), scope.context);
-                            }))
     {
       return;
     }
@@ -1210,11 +1575,14 @@ namespace clang::tidy::aobus
     // Ordinary lookup alone is insufficient when complete removal turns a
     // namespace-qualified call into an unqualified call and enables ADL.
     // A surviving qualifier (including a record) still suppresses ADL.
-    if (reference != nullptr && isa<FunctionDecl>(reference->getDecl()) && !hasSurvivingQualifier &&
-        std::ranges::any_of(
-          enclosingScopes,
-          [&result, reference](auto const& scope)
-          { return !hasSafeUnqualifiedFunctionUse(*result.Context, reference, scope.declaration, scope.context); }))
+    if (auto const* reference = node.get<DeclRefExpr>();
+        reference != nullptr && isa<FunctionDecl>(reference->getDecl()) && !hasSurvivingQualifier &&
+        std::ranges::any_of(enclosingScopes,
+                            [&result, reference](auto const& scope)
+                            {
+                              return !hasSafeUnqualifiedFunctionUse(
+                                *result.Context, reference, scope.declaration, scope.scopes.front().context);
+                            }))
     {
       return;
     }

@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: MIT
+
+=== underscore_in_the_configured_suffix
+option: ManagedPointerSuffix=Ptr_
+--- main.cpp
+#include <memory>
+std::unique_ptr<int> filePtr_;
+std::unique_ptr<int> ptr_;
+// warn: managed pointer variable 'file_' should end with 'Ptr_'
+std::unique_ptr<int> file_;
+// warn: raw pointer variable 'rawPtr_' must not use the 'Ptr_' suffix
+int* rawPtr_ = nullptr;
+int* raw_ = nullptr;
