@@ -19,10 +19,12 @@ class Tools:
 
     def flags(self) -> list[str]:
         system = [f"-isystem{path}" for path in self.includes]
-        return ["-xc++", "-std=c++23", "-Wno-everything", "-ferror-limit=0", *system]
+        # Suppressing warnings would also hide errors: -Wno-everything those that Clang
+        # treats as warnings, such as narrowing, and -w those of -Werror below.
+        return ["-xc++", "-std=c++23", "-ferror-limit=0", *system]
 
     def compile(self, path: Path) -> str:
-        """The errors and notes of the compiler."""
+        """The diagnostics of the compiler."""
         result = subprocess.run(
             [
                 self.compiler,
@@ -43,6 +45,30 @@ class Tools:
         if result.returncode not in (0, 1):
             raise RuntimeError(f"the compiler failed on {path}:\n{result.stderr}")
         return result.stderr
+
+    def emit(self, path: Path) -> list[str]:
+        """The LLVM IR of every function and variable, also of unused ones."""
+        result = subprocess.run(
+            [
+                self.compiler,
+                "-S",
+                "-emit-llvm",
+                "-O0",
+                "-femit-all-decls",
+                "-Wno-everything",
+                *self.flags(),
+                str(path),
+                "-o",
+                "-",
+            ],
+            check=False,
+            text=True,
+            capture_output=True,
+            timeout=120,
+        )
+        if result.returncode:
+            raise RuntimeError(f"the compiler failed on {path}:\n{result.stderr}")
+        return result.stdout.splitlines()
 
     def check(self, alias: str, path: Path) -> dict[int, list[str]]:
         """The messages for each line."""
@@ -135,6 +161,11 @@ class Batch(ABC):
     @abstractmethod
     def describe(self, case: int, edit: str) -> str: ...
 
+    def changes(self, edits: dict[int, str]) -> dict[int, str]:
+        """What the edits change in cases that still compile, if a batch can tell."""
+        del edits
+        return {}
+
     def write(self, stem: str, cases: list[int], edits: dict[int, str]) -> Source:
         path = self.directory / (stem + self.suffix)
         source = self.source(path.name, cases, edits)
@@ -149,14 +180,19 @@ class Batch(ABC):
         output = self.tools.compile(self.directory / (stem + self.suffix))
         unknown = -1
         errors: list[tuple[int, str]] = []
+        level = ""
         for line in output.splitlines():
-            match = re.match(r"(.+?):(\d+):\d+: (?:fatal )?(error|note): (.*)", line)
+            match = re.match(
+                r"(.+?):(\d+):\d+: (?:fatal )?(error|warning|note): (.*)", line
+            )
             if match is None:
                 continue
             case = places.get((Path(match[1]).name, int(match[2])), unknown)
+            if match[3] != "note":
+                level = match[3]
             if match[3] == "error":
                 errors.append((case, match[4]))
-            elif errors and errors[-1][0] == unknown:
+            elif match[3] == "note" and level == "error" and errors[-1][0] == unknown:
                 # A note can name the case for an error in a library header.
                 errors[-1] = (case, errors[-1][1])
         failures: dict[int, str] = {}
@@ -201,11 +237,16 @@ class Batch(ABC):
             if case is not None and (edit := self.edit(case, messages)):
                 edits[case] = edit
         wrong = self.failures("after", cases, edits)
+        kept = {case: edit for case, edit in edits.items() if case not in wrong}
+        wrong |= self.changes(kept)
         if wrong:
             self.write("wrong", list(wrong), edits)
 
         others = {case: self.usual_edit(case) for case in cases if case not in edits}
         needed = self.failures("unreported", list(others), others)
+        needed |= self.changes(
+            {case: edit for case, edit in others.items() if case not in needed}
+        )
         return Result(
             valid=len(cases),
             reported=len(edits),

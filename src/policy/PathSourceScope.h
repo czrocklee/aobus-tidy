@@ -6,6 +6,7 @@
 #include <clang-tidy/ClangTidyCheck.h>
 #include <clang-tidy/ClangTidyOptions.h>
 #include <clang/Basic/SourceLocation.h>
+#include <llvm/ADT/StringRef.h>
 #include <llvm/Support/Regex.h>
 
 #include <string>
@@ -30,8 +31,18 @@ namespace clang::tidy::aobus
     struct Root final
     {
       std::string path;
+      std::string realPath;
       bool windows;
     };
+
+    // The path of a file below the longest root that contains it, or an empty path.
+    struct RelativeLocation final
+    {
+      llvm::StringRef path;
+      bool windows = false;
+    };
+
+    RelativeLocation relativeLocation(llvm::StringRef filename, std::string Root::* member) const;
 
     std::string _sourceRootsJson;
     std::string _excludedPattern;

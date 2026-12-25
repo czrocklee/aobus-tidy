@@ -957,3 +957,29 @@ namespace keyword
   // warn: 'keyword::'
   static_assert(keyword::Check<int>);
 } // namespace keyword
+
+// Without the namespace, lookup finds the name of the base in the class of the object, where it can be private.
+namespace access
+{
+  struct Base
+  {
+    static constexpr int kSize = 1;
+  };
+  struct PrivateMiddle : private Base
+  {
+  };
+  struct PrivateLeaf : PrivateMiddle
+  {
+  };
+  struct PublicMiddle : Base
+  {
+  };
+  struct PublicLeaf : PublicMiddle
+  {
+  };
+  int read(PrivateLeaf& hidden, PublicLeaf* visible)
+  {
+    // warn: redundant namespace qualification 'access::'
+    return hidden.access::Base::kSize + visible->access::Base::kSize;
+  }
+} // namespace access

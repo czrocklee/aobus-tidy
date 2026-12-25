@@ -31,7 +31,8 @@ struct Derived : Base
 {
   using Base::check;
   bool check(int) const;
-  template<class T = int> bool test() const;
+  template<class T = int>
+  bool test() const;
   constexpr bool enabled() const override { return true; }
 };
 
@@ -103,8 +104,7 @@ void test(std::vector<Item>& v)
   (void)std::ranges::any_of(v,
                             [](Item const& item)
                             {
-                              if (item.id == 0)
-                                return false;
+                              if (item.id == 0) return false;
                               return item.valid();
                             });
   (void)std::ranges::any_of(v, [](Item const& item) { return item.valid() && item.id > 10; });
@@ -140,17 +140,15 @@ private:
 static_assert(!std::is_invocable_v<decltype(&Item::id), Account&>);
 
 struct Left : Item
-{
-};
+{};
 struct Right : Item
-{
-};
-struct Both : Left, Right
-{
-};
+{};
+struct Both
+  : Left
+  , Right
+{};
 struct Counted : Left
-{
-};
+{};
 static_assert(!std::is_invocable_v<decltype(&Left::id), Both&>);
 static_assert(std::is_invocable_v<decltype(&Left::id), Counted&>);
 
@@ -256,4 +254,52 @@ void outputs(std::vector<Row> const& rows, Sink* sinks, int* numbers, std::vecto
   std::ranges::transform(rows, numbers, [](Row const& row) { return row.reference(); });
   // warn: use a projection instead of a single-argument lambda
   std::ranges::transform(rows, std::back_inserter(totals), [](Row const& row) { return row.value; });
+}
+
+// The constness of the iterator selects the operator that the algorithm calls.
+struct Selecting
+{
+  using difference_type = std::ptrdiff_t;
+  int& operator*() const;
+  Sink& operator*();
+  Selecting& operator++();
+  Selecting operator++(int);
+};
+struct Consistent
+{
+  using difference_type = std::ptrdiff_t;
+  long& operator*() const;
+  int& operator*();
+  Consistent& operator++();
+  Consistent operator++(int);
+};
+void overloadedOutputs(std::vector<Row> const& rows)
+{
+  std::ranges::transform(rows, Selecting{}, [](Row const& row) { return row.value; });
+  // warn: use a projection instead of a single-argument lambda
+  std::ranges::transform(rows, Consistent{}, [](Row const& row) { return row.value; });
+}
+
+// std::ranges::less needs all comparisons.
+enum Ordered
+{
+  low,
+  high,
+};
+enum Unordered
+{
+  first,
+  second,
+};
+bool operator==(Unordered, Unordered) = delete;
+struct Task
+{
+  Ordered priority;
+  Unordered phase;
+};
+void enumerations(Task (&tasks)[2])
+{
+  // warn: use std::ranges::less with a projection instead of a double-argument lambda
+  std::ranges::sort(tasks, [](Task const& a, Task const& b) { return a.priority < b.priority; });
+  std::ranges::sort(tasks, [](Task const& a, Task const& b) { return a.phase < b.phase; });
 }

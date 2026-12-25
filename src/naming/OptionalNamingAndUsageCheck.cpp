@@ -3,24 +3,20 @@
 
 #include "OptionalNamingAndUsageCheck.h"
 
-#include "FunctionNamingHelpers.h"
-#include "support/QualifiedNames.h"
+#include "support/Conversions.h"
+#include "support/LookupIndex.h"
 
 #include <clang-tidy/ClangTidyCheck.h>
 #include <clang-tidy/ClangTidyDiagnosticConsumer.h>
 #include <clang-tidy/ClangTidyOptions.h>
 #include <clang/AST/ASTTypeTraits.h>
 #include <clang/AST/Decl.h>
-#include <clang/AST/DeclBase.h>
 #include <clang/AST/DeclCXX.h>
-#include <clang/AST/DeclTemplate.h>
-#include <clang/AST/DeclarationName.h>
 #include <clang/AST/Expr.h>
 #include <clang/AST/ExprCXX.h>
 #include <clang/AST/OperationKinds.h>
 #include <clang/AST/ParentMapContext.h>
 #include <clang/AST/Stmt.h>
-#include <clang/AST/TemplateBase.h>
 #include <clang/AST/Type.h>
 #include <clang/ASTMatchers/ASTMatchFinder.h>
 #include <clang/ASTMatchers/ASTMatchers.h>
@@ -29,10 +25,10 @@
 #include <clang/Basic/OperatorKinds.h>
 #include <clang/Basic/SourceLocation.h>
 #include <llvm/ADT/STLExtras.h>
-#include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/StringRef.h>
 #include <llvm/Support/Casting.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 
@@ -81,6 +77,7 @@ namespace
     // The operator that needs the bool, or none for a condition.
     clang::OverloadedOperatorKind operation = clang::OO_None;
     clang::Expr const* otherOperand = nullptr;
+    bool isUserDefined = false;
   };
 
   // std::optional's explicit operator bool works in `if (opt)` but not in
@@ -111,6 +108,13 @@ namespace
         {
           current = parentExpr;
           continue;
+        }
+
+        if (auto const* call = llvm::dyn_cast<clang::CXXOperatorCallExpr>(parentExpr);
+            call != nullptr &&
+            llvm::is_contained({clang::OO_Exclaim, clang::OO_AmpAmp, clang::OO_PipePipe}, call->getOperator()))
+        {
+          return BooleanContext{.operation = call->getOperator(), .isUserDefined = true};
         }
 
         if (auto const* unary = llvm::dyn_cast<clang::UnaryOperator>(parentExpr);
@@ -146,81 +150,13 @@ namespace
     return std::nullopt;
   }
 
-  // Whether a parameter is a template parameter or an optional, by value or by reference.
-  bool acceptsOptional(clang::NamedDecl const* declaration)
-  {
-    auto const* function = declaration->getUnderlyingDecl()->getAsFunction();
-    return function != nullptr &&
-           llvm::any_of(function->parameters(),
-                        [](clang::ParmVarDecl const* parameter)
-                        {
-                          auto const type = parameter->getType().getNonReferenceType().getCanonicalType();
-                          return type->isTemplateTypeParmType() ||
-                                 !clang::tidy::aobus::function_naming::matchedTypeName(type, {"std::optional"}).empty();
-                        });
-  }
-
-  // An operator in the namespace of the value type can also accept the optional.
-  bool hasAssociatedOperator(clang::QualType type,
-                             clang::DeclarationName name,
-                             llvm::SmallPtrSetImpl<clang::Type const*>& visited)
-  {
-    type = type.getNonReferenceType().getCanonicalType();
-
-    while (type->isAnyPointerType() || type->isArrayType())
-    {
-      type = clang::QualType{type->getPointeeOrArrayElementType(), 0};
-    }
-
-    if (!visited.insert(type.getTypePtr()).second)
-    {
-      return false;
-    }
-
-    auto const* tag = type->getAsTagDecl();
-
-    if (tag == nullptr)
-    {
-      return false;
-    }
-
-    auto const* context = tag->getEnclosingNamespaceContext();
-
-    while (context->isInlineNamespace())
-    {
-      context = context->getParent();
-    }
-
-    if (llvm::any_of(context->lookup(name), acceptsOptional))
-    {
-      return true;
-    }
-
-    auto const* record = llvm::dyn_cast<clang::CXXRecordDecl>(tag);
-
-    if (record == nullptr || !record->hasDefinition())
-    {
-      return false;
-    }
-
-    auto const* specialization = llvm::dyn_cast<clang::ClassTemplateSpecializationDecl>(record);
-    auto const isAssociated = [&](clang::TemplateArgument const& argument)
-    {
-      return argument.getKind() == clang::TemplateArgument::Type &&
-             hasAssociatedOperator(argument.getAsType(), name, visited);
-    };
-    return llvm::any_of(record->bases(),
-                        [&](clang::CXXBaseSpecifier const& base)
-                        { return hasAssociatedOperator(base.getType(), name, visited); }) ||
-           (specialization != nullptr && llvm::any_of(specialization->getTemplateArgs().asArray(), isAssociated));
-  }
-
   // The optional that the use tests, or null if a template does not show it.
   clang::Expr const* optionalObject(clang::Expr const& use)
   {
     if (auto const* call = llvm::dyn_cast<clang::CXXMemberCallExpr>(&use); call != nullptr)
     {
-      return call->getImplicitObjectArgument();
+      // has_value() can belong to a base class.
+      return call->getImplicitObjectArgument()->IgnoreParenImpCasts();
     }
 
     if (auto const* cast = llvm::dyn_cast<clang::ExplicitCastExpr>(&use); cast != nullptr)
@@ -234,61 +170,52 @@ namespace
     return inner != nullptr ? inner->getSubExpr()->IgnoreParenImpCasts() : nullptr;
   }
 
-  // The namespaces around the expression also supply operators.
-  clang::DeclContext const* enclosingContext(clang::Expr const& expr, clang::ASTContext& context)
-  {
-    auto node = clang::DynTypedNode::create(expr);
-
-    while (true)
-    {
-      auto const parents = context.getParents(node);
-
-      if (parents.empty())
-      {
-        return context.getTranslationUnitDecl();
-      }
-
-      node = parents[0];
-
-      if (auto const* declaration = node.get<clang::Decl>(); declaration != nullptr)
-      {
-        auto const* inner = llvm::dyn_cast<clang::DeclContext>(declaration);
-        return inner != nullptr ? inner : declaration->getDeclContext();
-      }
-    }
-  }
-
   // Whether a user-defined operator could take the optional or the other operand of the operator instead of a bool.
-  bool canOperatorAccept(clang::Expr const& use, BooleanContext const& context, clang::ASTContext& ast)
+  // Scopes, using directives and associated namespaces decide which operators it finds, so consider all of them.
+  bool canOperatorAccept(clang::Expr const& use,
+                         BooleanContext const& context,
+                         clang::ASTContext& ast,
+                         clang::tidy::aobus::LookupIndex& index)
   {
-    if (context.operation == clang::OO_None)
+    if (context.operation == clang::OO_None || context.isUserDefined)
     {
-      return false;
+      return context.isUserDefined;
     }
 
-    auto const name = ast.DeclarationNames.getCXXOperatorName(context.operation);
     auto const* object = optionalObject(use);
-
-    // The instantiation decides which namespaces are associated.
-    if (object == nullptr || object->isTypeDependent() ||
-        (context.otherOperand != nullptr && context.otherOperand->isTypeDependent()))
+    auto const optional = object != nullptr ? object->getType() : ast.DependentTy;
+    auto const other = context.otherOperand != nullptr ? context.otherOperand->IgnoreUnlessSpelledInSource()->getType()
+                                                       : clang::QualType{};
+    auto const accepts = [&](clang::NamedDecl const& declaration)
     {
-      return clang::tidy::aobus::hasNamespaceMember(
-        ast, name, [](clang::NamedDecl const& found) { return acceptsOptional(&found); });
-    }
+      auto const* function = declaration.getUnderlyingDecl()->getAsFunction();
 
-    for (auto const* scope = enclosingContext(use, ast); scope != nullptr; scope = scope->getParent())
-    {
-      if (scope->isFileContext() && llvm::any_of(scope->lookup(name), acceptsOptional))
+      if (function == nullptr)
       {
-        return true;
+        return false;
       }
-    }
 
-    auto visited = llvm::SmallPtrSet<clang::Type const*, 8>{};
-    return hasAssociatedOperator(object->getType(), name, visited) ||
-           (context.otherOperand != nullptr &&
-            hasAssociatedOperator(context.otherOperand->IgnoreUnlessSpelledInSource()->getType(), name, visited));
+      auto const parameters = function->parameters();
+      auto const canTake = [&](std::size_t index, clang::QualType type)
+      { return clang::tidy::aobus::canPassArgument(type, parameters[index]->getType()); };
+
+      if (auto const* method = llvm::dyn_cast<clang::CXXMethodDecl>(function); method != nullptr)
+      {
+        auto const object = clang::QualType{ast.getCanonicalTagType(method->getParent())};
+        return !other.isNull() && parameters.size() == 1 && canTake(0, optional) &&
+               clang::tidy::aobus::canPassArgument(other, object);
+      }
+
+      if (other.isNull() || parameters.size() != 2)
+      {
+        return parameters.size() == 1 && canTake(0, optional);
+      }
+
+      return (canTake(0, optional) && canTake(1, other)) || (canTake(0, other) && canTake(1, optional));
+    };
+    auto const name = ast.DeclarationNames.getCXXOperatorName(context.operation);
+    return index.hasNamespaceMember(ast, name, accepts) || index.hasTemplateFriend(ast, name, accepts) ||
+           index.hasMemberOperator(ast, name, accepts);
   }
 
   // The prefix must be a whole word: opt, optKey, opt_key and OPT_KEY, but not options.
@@ -307,10 +234,10 @@ namespace
       return true;
     }
 
-    // OPTIONS is one word.
+    // OPTIONS is one word, but OPTLevel has two.
     return clang::isUppercase(static_cast<unsigned char>(rest.front())) &&
-           (clang::isUppercase(static_cast<unsigned char>(prefix.back())) ||
-            !clang::isUppercase(static_cast<unsigned char>(name[prefix.size() - 1])));
+           (!clang::isUppercase(static_cast<unsigned char>(name[prefix.size() - 1])) ||
+            (rest.size() > 1 && clang::isLowercase(static_cast<unsigned char>(rest[1]))));
   }
 } // namespace
 
@@ -376,7 +303,8 @@ namespace clang::tidy::aobus
 
   void OptionalNamingAndUsageCheck::checkName(DeclaratorDecl const& decl)
   {
-    if (decl.getASTContext().getSourceManager().isInSystemHeader(decl.getLocation()) || decl.getLocation().isMacroID())
+    if (decl.isPlaceholderVar(getLangOpts()) ||
+        decl.getASTContext().getSourceManager().isInSystemHeader(decl.getLocation()) || decl.getLocation().isMacroID())
     {
       return;
     }
@@ -429,13 +357,13 @@ namespace clang::tidy::aobus
 
     auto const loc = sm.getSpellingLoc(use->getExprLoc());
     auto const optContext = findBooleanContext(use, *result.Context);
-    bool const isReplaceable = optContext && !canOperatorAccept(*use, *optContext, *result.Context);
+    bool const isReplaceable = optContext && !canOperatorAccept(*use, *optContext, *result.Context, _lookupIndex);
 
     if (!llvm::isa<CallExpr>(use))
     {
       // In a template, !!opt can call a user-defined operator.
       if (llvm::isa<UnaryOperator>(use) && use->isInstantiationDependent() &&
-          canOperatorAccept(*use, {.operation = OO_Exclaim}, *result.Context))
+          canOperatorAccept(*use, {.operation = OO_Exclaim}, *result.Context, _lookupIndex))
       {
         return;
       }

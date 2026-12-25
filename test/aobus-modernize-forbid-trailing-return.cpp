@@ -97,3 +97,59 @@ auto Sized::count() -> decltype(kCount) { return kCount; }
 auto Sized::qualified() -> decltype(Sized::kBytes) { return 2; }
 // warn: use traditional return type syntax and qualify the names of class members
 template <class T> auto Sized::measure() -> decltype(size(T{})) { return {}; }
+
+// A call of a member function needs this, even if a template has not selected the function yet.
+struct Caller
+{
+  int get(int);
+  double get(double);
+  template <class U> U generic(U);
+  static int count(int);
+  static double count(double);
+  template <class T> auto overloaded() -> decltype(get(T{}));
+  template <class T> auto qualified() -> decltype(Caller::get(T{}));
+  template <class T> auto specialized() -> decltype(generic<T>(T{}));
+  // warn: use traditional return type syntax$
+  template <class T> auto fixed() -> decltype(count(T{}));
+};
+template <class T> struct GenericCaller
+{
+  template <class U> U get(U);
+  auto call() -> decltype(get(T{}));
+};
+
+// A name from a using-declaration is a member too. A written qualifier is enough.
+template <class T> struct Inherited : List<T>
+{
+  using typename List<T>::Node;
+  // warn: use traditional return type syntax$
+  auto first() -> Node;
+};
+// warn: use traditional return type syntax and qualify the names of class members
+template <class T> auto Inherited<T>::first() -> Node { return {}; }
+struct Importing : Outer
+{
+  using Outer::Nested;
+  // warn: use traditional return type syntax$
+  auto imported() -> Nested;
+  // warn: use traditional return type syntax$
+  auto written() -> Outer::Nested;
+  // warn: use traditional return type syntax$
+  auto alias() -> Outer::Alias;
+  struct Inner
+  {
+    struct Deep
+    {
+    };
+  };
+  // warn: use traditional return type syntax$
+  auto deep() -> Inner::Deep;
+};
+// warn: use traditional return type syntax and qualify the names of class members
+auto Importing::imported() -> Nested { return {}; }
+// warn: use traditional return type syntax$
+auto Importing::written() -> Outer::Nested { return {}; }
+// warn: use traditional return type syntax$
+auto Importing::alias() -> Outer::Alias { return 1; }
+// warn: use traditional return type syntax and qualify the names of class members
+auto Importing::deep() -> Inner::Deep { return {}; }

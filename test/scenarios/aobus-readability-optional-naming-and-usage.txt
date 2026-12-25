@@ -53,8 +53,158 @@ namespace level
   constexpr bool missing(std::optional<int> const& optLevel) { return !optLevel.has_value(); }
   static_assert(!missing(0));
 } // namespace level
+
+=== operators_of_another_namespace
+--- main.cpp
+#include <optional>
+struct NoBool
+{
+};
+namespace level
+{
+  NoBool operator!(std::optional<int> const& level);
+}
+bool directive(std::optional<int> const& optLevel)
+{
+  using namespace level;
+  return !optLevel.has_value();
+}
+bool declaration(std::optional<int> const& optLevel)
+{
+  using level::operator!;
+  return !optLevel.has_value();
+}
+bool conjunction(std::optional<int> const& optLevel, bool flag)
+{
+  // warn: prefer concise boolean conversion for named optional variables and fields
+  return flag && optLevel.has_value();
+}
+
+=== operators_for_any_type
+--- main.cpp
+#include <optional>
+namespace query
+{
+  struct Term
+  {
+  };
+  template <class T, class U> Term operator&&(T const&, U const&);
+  template <class T> Term operator!(T const&);
+} // namespace query
+bool both(std::optional<query::Term> const& optTerm, bool ready) { return ready && optTerm.has_value(); }
+bool missing(std::optional<query::Term> const& optTerm) { return !optTerm.has_value(); }
+template <class T> bool selected(std::optional<T> const& optTerm) { return !!optTerm; }
 // warn: prefer concise boolean conversion for named optional variables and fields
-constexpr bool missing(std::optional<int> const& optLevel) { return !optLevel.has_value(); }
+bool either(std::optional<query::Term> const& optTerm, bool ready) { return optTerm.has_value() || ready; }
+void condition(std::optional<query::Term> const& optTerm)
+{
+  // warn: prefer concise boolean conversion for named optional variables and fields
+  if (optTerm.has_value())
+  {
+  }
+}
+
+=== operators_for_any_optional
+--- main.cpp
+#include <optional>
+namespace wrapped
+{
+  struct Term
+  {
+  };
+  template <class T> Term operator!(std::optional<T> const&);
+} // namespace wrapped
+bool missing(std::optional<wrapped::Term> const& optTerm) { return !optTerm.has_value(); }
+// warn: prefer concise boolean conversion for named optional variables and fields
+bool both(std::optional<wrapped::Term> const& optTerm, bool ready) { return ready && optTerm.has_value(); }
+
+=== operators_for_other_types
+--- main.cpp
+#include <optional>
+namespace unrelated
+{
+  struct Term
+  {
+  };
+  template <class T> struct Mask
+  {
+  };
+  Term operator!(Term);
+  template <class T> Mask<T> operator!(Mask<T>);
+  template <class T> Mask<T> operator&&(Mask<T>, T const&);
+} // namespace unrelated
+// warn: prefer concise boolean conversion for named optional variables and fields
+bool missing(std::optional<unrelated::Term> const& optTerm) { return !optTerm.has_value(); }
+// warn: prefer concise boolean conversion for named optional variables and fields
+bool both(std::optional<unrelated::Term> const& optTerm, bool ready) { return ready && optTerm.has_value(); }
+
+=== operator_with_a_conversion
+--- main.cpp
+#include <optional>
+namespace wrap
+{
+  struct Item
+  {
+  };
+  struct Box
+  {
+    Box(std::optional<Item> const&);
+  };
+  struct Exact
+  {
+    explicit Exact(std::optional<int> const&);
+  };
+  void operator!(Box);
+  void operator!(Exact);
+} // namespace wrap
+bool missing(std::optional<wrap::Item> const& optItem) { return !optItem.has_value(); }
+// warn: prefer concise boolean conversion for named optional variables and fields
+bool missing(std::optional<int> const& optLevel) { return !optLevel.has_value(); }
+
+=== operators_for_function_and_member_pointers
+--- main.cpp
+#include <optional>
+namespace query
+{
+  struct Argument
+  {
+  };
+  void operator!(std::optional<void (*)(Argument)> const&);
+  void operator!(std::optional<int Argument::*> const&);
+} // namespace query
+bool missing(std::optional<void (*)(query::Argument)> const& optFunction) { return !optFunction.has_value(); }
+bool missing(std::optional<int query::Argument::*> const& optMember) { return !optMember.has_value(); }
+
+=== member_operators
+--- main.cpp
+#include <optional>
+struct NoBool
+{
+};
+struct Flag
+{
+  NoBool operator&&(std::optional<int> const&) const;
+  bool operator&&(bool value) const;
+};
+struct Plain
+{
+  explicit operator bool() const;
+};
+bool both(Flag flag, std::optional<int> const& optLevel) { return flag && optLevel.has_value(); }
+// warn: use .has_value(), because a user-defined operator could accept the optional
+bool cast(Flag flag, std::optional<int> const& optLevel) { return flag && static_cast<bool>(optLevel); }
+// warn: prefer concise boolean conversion for named optional variables and fields
+bool both(Plain plain, std::optional<int> const& optLevel) { return plain && optLevel.has_value(); }
+template <class T> bool both(T flag, std::optional<int> const& optLevel) { return flag && optLevel.has_value(); }
+
+=== friend_of_a_template
+--- main.cpp
+#include <optional>
+template <class T> struct Tag
+{
+  friend void operator!(std::optional<Tag> const&) {}
+};
+template <class T> bool missing(std::optional<T> const& optValue) { return !optValue.has_value(); }
 
 === operators_for_a_template_argument
 --- main.cpp
@@ -83,3 +233,28 @@ template <class T> constexpr bool both(std::optional<T> const& optValue, bool fl
 template <class T> constexpr bool missing(std::optional<T> const& optValue) { return !optValue.has_value(); }
 // warn: .has_value() when materializing bool
 template <class T> constexpr bool selected(std::optional<T> const& optValue) { return !!optValue; }
+
+=== uppercase_prefix
+option: OptionalPrefix=OPT
+--- main.cpp
+#include <optional>
+// warn: std::optional variable 'OPTIONS' should start with 'OPT'
+std::optional<int> OPTIONS;
+// warn: std::optional variable 'options' should start with 'OPT'
+std::optional<int> options;
+std::optional<int> OPT_LEVEL;
+std::optional<int> OPTLevel;
+std::optional<int> optLevel;
+
+=== placeholders
+flags: -std=c++26
+option: IgnoredPrefix=m_
+--- main.cpp
+#include <optional>
+void ignored()
+{
+  std::optional<int> _ = 1;
+  std::optional<int> _ = 2;
+  // warn: std::optional variable '_level' should start with 'opt'
+  std::optional<int> _level;
+}

@@ -372,3 +372,51 @@ constexpr int version = 2;
 // warn: project include 'net/config.h' should use angle brackets
 #include "net/config.h"
 static_assert(version == 2);
+
+=== include_inside_a_declaration
+--- defs.h
+inline int defined = 1;
+--- first.h
+struct First { };
+--- second.h
+struct Second { };
+--- values.inc
+First,
+Second,
+--- fields.inc
+int width;
+int height;
+--- main.cpp
+namespace third_party
+{
+#include "defs.h"
+}
+enum class Value
+{
+#include "values.inc"
+};
+struct Shape
+{
+#include "fields.inc"
+};
+enum
+{
+#include "values.inc"
+};
+int const table[] = {
+#include "values.inc"
+};
+int sum()
+{
+  int total = 0;
+#include "fields.inc"
+  return total;
+}
+extern "C"
+{
+// warn: #include directive appears after a declaration
+#include "first.h"
+}
+// warn: #include directive appears after a declaration
+#include "second.h"
+int const value = third_party::defined;

@@ -12,6 +12,8 @@ struct Handle
 
 #define IDENTITY(x) x
 #define TEST_VALUE(x) if (auto value = x; value) {}
+#define TEST_NAMED(name, x) if (auto name = x; name) {}
+#define TEST_CONDITION(...) if (__VA_ARGS__) {}
 
 void test(int* input, int size, double ratio, bool active)
 {
@@ -38,6 +40,10 @@ void test(int* input, int size, double ratio, bool active)
 
   TEST_VALUE(input)
   TEST_VALUE(Handle{})
+  // The macro names the variable and tests it with the same argument.
+  TEST_NAMED(named, input)
+  // warn: use an explicit '!= nullptr' comparison instead
+  TEST_CONDITION(auto ptr = input; ptr)
   if (auto ptr = input; ptr != nullptr)
   {
   }

@@ -7,6 +7,7 @@
 #include <clang/AST/Decl.h>
 #include <clang/AST/DeclBase.h>
 #include <clang/AST/DeclCXX.h>
+#include <clang/AST/DeclFriend.h>
 #include <clang/AST/DeclTemplate.h>
 #include <clang/AST/Expr.h>
 #include <clang/AST/ExprCXX.h>
@@ -49,7 +50,9 @@ namespace clang::tidy::aobus
       {
         for (auto const* member : section.members)
         {
-          _members.insert(member->getCanonicalDecl());
+          auto const* friendship = dyn_cast<FriendDecl>(member);
+          auto const* function = friendship != nullptr ? friendship->getFriendDecl() : nullptr;
+          _members.insert((function != nullptr ? function : member)->getCanonicalDecl());
         }
       }
 

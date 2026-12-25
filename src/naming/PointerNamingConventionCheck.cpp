@@ -90,9 +90,9 @@ namespace clang::tidy::aobus
       auto const managed = qualType(hasCanonicalType(managedType));
       addMatcher(qualType(anyOf(managed, references(managed))), "managed");
 
-      // In a template, the type of auto is not known, but the called function can fix it.
-      finder->addMatcher(varDecl(hasType(autoType()),
-                                 hasInitializer(ignoringParenImpCasts(callExpr(isTypeDependent()).bind("factory"))),
+      // In a template, the type of auto is not known, but the initializer or the called function can fix it.
+      finder->addMatcher(varDecl(hasType(qualType(anyOf(autoType(), references(autoType())))),
+                                 hasInitializer(ignoringParenImpCasts(expr(isTypeDependent()).bind("initializer"))),
                                  unless(isInstantiated()))
                            .bind("created"),
                          this);
@@ -102,9 +102,16 @@ namespace clang::tidy::aobus
     addMatcher(qualType(anyOf(raw, references(raw))), "raw");
   }
 
-  bool PointerNamingConventionCheck::hasManagedPointerResult(CallExpr const& call) const
+  bool PointerNamingConventionCheck::isManagedPointer(Expr const& initializer) const
   {
-    auto const candidates = function_naming::callCandidates(call);
+    if (!function_naming::matchedTypeName(initializer.getType(), _managedPointerTypes).empty())
+    {
+      return true;
+    }
+
+    auto const* call = dyn_cast<CallExpr>(&initializer);
+    auto const candidates =
+      call != nullptr ? function_naming::callCandidates(*call) : function_naming::CallCandidates{};
     return !candidates.hasOpenCandidates && !candidates.functions.empty() &&
            llvm::all_of(
              candidates.functions,
@@ -121,8 +128,8 @@ namespace clang::tidy::aobus
   {
     auto const* managed = result.Nodes.getNodeAs<ValueDecl>("managed");
 
-    if (auto const* factory = result.Nodes.getNodeAs<CallExpr>("factory");
-        factory != nullptr && hasManagedPointerResult(*factory))
+    if (auto const* initializer = result.Nodes.getNodeAs<Expr>("initializer");
+        initializer != nullptr && isManagedPointer(*initializer))
     {
       managed = result.Nodes.getNodeAs<ValueDecl>("created");
     }

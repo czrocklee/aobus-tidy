@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <deque>
 #include <initializer_list>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -176,9 +177,14 @@ template <class T> struct Wrapped
 };
 
 template <class T> Wrapped(Wrapped<T>) -> Wrapped<Wrapped<T>>;
-Box(Box<SpecialItem> const&) -> Box<Box<SpecialItem>>;
 
-void nestedBoxes(Box<Item> const& inner, net::Box<Item> other, Wrapped<Item> wrapped, Box<SpecialItem> special)
+template <class T> struct Marked
+{
+  explicit Marked(T) {}
+};
+Marked(Marked<SpecialItem> const&) -> Marked<Marked<SpecialItem>>;
+
+void nestedBoxes(Box<Item> const& inner, net::Box<Item> other, Wrapped<Item> wrapped, Marked<SpecialItem> special)
 {
   Box<Box<Item>> nested{
     // warn: consider using CTAD
@@ -194,26 +200,35 @@ void nestedBoxes(Box<Item> const& inner, net::Box<Item> other, Wrapped<Item> wra
   Wrapped<Wrapped<Item>> guided{wrapped};
   static_assert(std::is_same_v<decltype(Wrapped{wrapped}), decltype(guided)>);
   // warn: consider using CTAD
-  Box<Box<SpecialItem>> specific{special};
-  static_assert(std::is_same_v<decltype(Box{special}), decltype(specific)>);
+  Marked<Marked<SpecialItem>> specific{special};
+  static_assert(std::is_same_v<decltype(Marked{special}), decltype(specific)>);
 }
 
-explicit Value(Value<Item>) -> Value<Value<Item>>;
-
-void explicitGuide(Value<Item> inner)
+template <class T> struct Held
 {
-  Value<Value<Item>> copy = {inner};
+  Held(T) {}
+};
+explicit Held(Held<Item>) -> Held<Held<Item>>;
+
+void explicitGuide(Held<Item> inner)
+{
+  Held<Held<Item>> copy = {inner};
   // warn: consider using CTAD
-  Value<Value<Item>> direct{inner};
-  static_assert(std::is_same_v<decltype(Value{inner}), decltype(direct)>);
+  Held<Held<Item>> direct{inner};
+  static_assert(std::is_same_v<decltype(Held{inner}), decltype(direct)>);
 }
 
-Wrapped(Wrapped<SpecialItem>) -> Wrapped<SpecialItem>;
-
-void competingGuides(Wrapped<SpecialItem> inner)
+template <class T> struct Rewrapped
 {
-  Wrapped<Wrapped<SpecialItem>> nested{inner};
-  static_assert(std::is_same_v<decltype(Wrapped{inner}), decltype(inner)>);
+  Rewrapped(T) {}
+};
+template <class T> Rewrapped(Rewrapped<T>) -> Rewrapped<Rewrapped<T>>;
+Rewrapped(Rewrapped<SpecialItem>) -> Rewrapped<SpecialItem>;
+
+void competingGuides(Rewrapped<SpecialItem> inner)
+{
+  Rewrapped<Rewrapped<SpecialItem>> nested{inner};
+  static_assert(std::is_same_v<decltype(Rewrapped{inner}), decltype(inner)>);
 }
 
 template <class T> struct RefBox
@@ -807,6 +822,14 @@ namespace guides
   Later<Item> later{Item{}, Item{}};
   template <class T> Later(std::initializer_list<T>) -> Later<T>;
 
+  // Clang would also consider the guide that is not declared yet, so the check does not ask.
+  template <class T> struct Early
+  {
+    Early(T) {}
+  };
+  Early<Item> early{Item{}};
+  Early(SpecialItem) -> Early<Item>;
+
   template <class T> struct Element
   {
     Element(std::initializer_list<Item>) {}
@@ -895,3 +918,131 @@ namespace guides
   static_assert(!CanDeduceConverting<Item, Special>);
   static_assert(CanDeduceConverting<Item, FromItem>);
 } // namespace guides
+
+template <class T> struct Shell
+{
+  Shell(T) {}
+};
+// The parameter supplies a qualifier or a reference that the explicit argument also spells.
+template <class T> struct ConstElement
+{
+  ConstElement(Shell<T const> const&) {}
+};
+template <class T> struct ReferenceElement
+{
+  ReferenceElement(Shell<T&> const&) {}
+};
+template <class T> struct ArrayElement
+{
+  ArrayElement(T const (&)[2]) {}
+};
+void suppliedQualifiers(Shell<Item const> const& constant, Shell<Item&> const& reference, Item const (&items)[2])
+{
+  ConstElement<Item const> doubled{constant};
+  ReferenceElement<Item&> collapsed{reference};
+  ArrayElement<Item const> elements{items};
+  static_assert(std::is_same_v<decltype(ConstElement{constant}), ConstElement<Item>>);
+  static_assert(std::is_same_v<decltype(ReferenceElement{reference}), ReferenceElement<Item>>);
+  static_assert(std::is_same_v<decltype(ArrayElement{items}), ArrayElement<Item>>);
+  // warn: consider using CTAD
+  ConstElement<Item> plain{constant};
+  // warn: consider using CTAD
+  ReferenceElement<Item> bare{reference};
+  // warn: consider using CTAD
+  ArrayElement<Item> array{items};
+}
+
+// Deduction through an alias ignores no qualifiers.
+template <class T> using ConstShell = Shell<T> const;
+void qualifiedAlias(Item item)
+{
+  ConstShell<Item> shell{item};
+}
+
+// Only the constructor from two elements has a deduction guide.
+void pairs(Item item, std::array<Item, 2> const& items)
+{
+  std::pair<Item, Item> piecewise{std::piecewise_construct, std::forward_as_tuple(item), std::forward_as_tuple(item)};
+#ifdef __cpp_lib_tuple_like
+  std::pair<Item, Item> converted{items};
+#endif
+}
+
+void unnamedTypes()
+{
+  // warn at std::array: CTAD deduces primitive template arguments for 'std::array<int, 2>'; spell the template arguments
+  auto* allocated = new std::array{1, 2};
+  struct
+  {
+    int value;
+  } unnamed{1};
+  auto withUnnamed = std::pair{unnamed, 1};
+  auto withPointer = std::pair{&unnamed, 1};
+  typedef struct
+  {
+    int value;
+  } Named;
+  // warn: CTAD deduces primitive template arguments
+  auto withNamed = std::pair{Named{1}, 1};
+}
+
+// The guides of the library, for example from iterators, can deduce what a constructor alone does not.
+void libraryGuides(std::vector<Item> const& items, std::optional<Item> const& maybe, Item* first, std::size_t size)
+{
+  // warn: consider using CTAD
+  std::vector<Item> range(items.begin(), items.end());
+  static_assert(std::is_same_v<decltype(std::vector(items.begin(), items.end())), decltype(range)>);
+  // warn: consider using CTAD
+  std::span<Item> view(first, size);
+  static_assert(std::is_same_v<decltype(std::span(first, size)), decltype(view)>);
+  // warn: consider using CTAD
+  std::optional<Item> wrapped(items[0]);
+  static_assert(std::is_same_v<decltype(std::optional(items[0])), decltype(wrapped)>);
+  // Deduction would copy the optional.
+  std::optional<std::optional<Item>> twice(maybe);
+  static_assert(std::is_same_v<decltype(std::optional(maybe)), std::optional<Item>>);
+  // It would add const to the elements.
+  std::span<Item const> read(first, size);
+  static_assert(std::is_same_v<decltype(std::span(first, size)), std::span<Item>>);
+  // The library does not tell a pointer to an array from a pointer to an object.
+  std::unique_ptr<Item> owner(first);
+}
+
+template <class T, std::size_t Size> struct Fixed
+{
+  Fixed(T const (&)[Size]) {}
+  Fixed(T const&) {}
+};
+template <class T> struct Traced
+{
+  Traced(T) {}
+};
+template <class T> struct Traced<T*>
+{
+  Traced(T*) {}
+  Traced(T*, int) {}
+};
+template <> struct Traced<SpecialItem>
+{
+  Traced(SpecialItem) {}
+};
+template <class T> using FixedPair = Fixed<T, 2>;
+
+void otherArguments(Item (&two)[2], SpecialItem special)
+{
+  // warn: consider using CTAD
+  Fixed<Item, 2> fixed(two);
+  static_assert(std::is_same_v<decltype(Fixed(two)), decltype(fixed)>);
+  Fixed<Item, 2> single(two[0]);
+  // The guides come from the primary template, the constructor from the specialization.
+  // warn: consider using CTAD
+  Traced<Item*> partial(two + 0);
+  static_assert(std::is_same_v<decltype(Traced(two + 0)), decltype(partial)>);
+  Traced<Item*> numbered(two, 1);
+  // warn: consider using CTAD
+  Traced<SpecialItem> complete(special);
+  static_assert(std::is_same_v<decltype(Traced(special)), decltype(complete)>);
+  // warn: consider using CTAD
+  FixedPair<Item> alias(two);
+  static_assert(std::is_same_v<decltype(FixedPair(two)), decltype(alias)>);
+}

@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include "support/LookupIndex.h"
+
 #include <clang-tidy/ClangTidyCheck.h>
 #include <clang-tidy/ClangTidyDiagnosticConsumer.h>
 #include <clang-tidy/ClangTidyOptions.h>
@@ -38,5 +40,6 @@ namespace clang::tidy::aobus
     llvm::MapVector<SourceLocation, MacroUse> _macroArguments;
     StringRef _optionalPrefix;
     StringRef _ignoredPrefix;
+    LookupIndex _lookupIndex;
   };
 } // namespace clang::tidy::aobus

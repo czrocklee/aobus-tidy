@@ -6,6 +6,8 @@ The old and the new form must select the same constructor and end the lifetime o
 temporaries at the same time.
 """
 
+import re
+
 from harness import Rewrite, RewriteBatch
 
 VALUE_TYPES = [
@@ -44,6 +46,8 @@ MEMBERS = {
     "T": ["{nullptr}"],
     "T const&": [" = none", " = T{nullptr}"],
     "int const&": [" = none.id"],
+    "Leaf": ["{}", " = source.leaf"],
+    "W": ["{}", " = source", "{source}"],
 }
 PARAMETERS = "long l, X x, Y y, Z z, int n"
 LOCALS = 'int d = 0; T t{nullptr}; int* p = nullptr; std::string_view sv = "v";'
@@ -72,6 +76,12 @@ enum E { A }; enum class F { B };
 struct T { int* d; int id = 5; constexpr ~T() { if (d) ++*d; } };
 inline constexpr T none{nullptr};
 struct R { T const& t = none; };
+struct Leaf { int value; constexpr Leaf() : value{42} {} constexpr Leaf(Leaf const&) {} };
+struct W { Leaf leaf; };
+inline constexpr W source{};
+constexpr int read(int value) { return value; }
+constexpr int read(Leaf const& leaf) { return leaf.value; }
+constexpr int read(W const& w) { return w.leaf.value; }
 """
 
     def aggregate(self) -> str:
@@ -116,6 +126,11 @@ struct R { T const& t = none; };
         written, edits = self.forms(arguments)
         other = "C other{}; " if "other" in arguments or "C{}" in arguments else ""
         value = "d" if is_aggregate else "v.selected"
+        # Zero-initialization sets even a member that its constructor leaves unset. The
+        # compiler rejects a constant that reads an unset one.
+        if is_aggregate and rng.random() < 0.5:
+            readable = re.findall(r"\b(?:int|Leaf|W) (f\d)", declaration)
+            value = " + ".join([value, *(f"read(v.{name})" for name in readable)])
 
         def function(name: str, statements: str) -> str:
             return (

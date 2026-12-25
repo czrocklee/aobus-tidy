@@ -9,6 +9,7 @@
 #include <clang/ASTMatchers/ASTMatchFinder.h>
 #include <clang/ASTMatchers/ASTMatchers.h>
 #include <clang/ASTMatchers/ASTMatchersMacros.h>
+#include <clang/Basic/LLVM.h>
 #include <clang/Basic/LangOptions.h>
 #include <clang/Basic/SourceLocation.h>
 #include <clang/Basic/SourceManager.h>
@@ -18,6 +19,7 @@
 #include <llvm/ADT/STLExtras.h>
 
 #include <cstdint>
+#include <optional>
 
 using namespace clang::ast_matchers;
 
@@ -64,6 +66,33 @@ namespace clang::tidy::aobus
 
       return true;
     }
+
+    // The text between the parentheses: nothing or void. Anything else depends on the configuration.
+    std::optional<StringRef> writtenParameters(SourceRange parens, SourceManager const& sm, LangOptions const& language)
+    {
+      auto text = StringRef{"()"};
+
+      for (auto loc = parens.getBegin(); auto const optToken = Lexer::findNextToken(loc, sm, language);)
+      {
+        loc = optToken->getLocation();
+
+        if (loc == parens.getEnd())
+        {
+          // A directive hides its tokens from the lexer.
+          auto const between = Lexer::getSourceText(CharSourceRange::getTokenRange(parens), sm, language);
+          return between.contains('#') ? std::nullopt : std::optional{text};
+        }
+
+        if (!optToken->is(tok::raw_identifier) || optToken->getRawIdentifier() != "void")
+        {
+          return std::nullopt;
+        }
+
+        text = "(void)";
+      }
+
+      return std::nullopt;
+    }
   } // namespace
 
   void LambdaParamsCheck::registerMatchers(MatchFinder* finder)
@@ -99,7 +128,11 @@ namespace clang::tidy::aobus
         parens.isValid() && parens.getBegin().isFileID() && parens.getEnd().isFileID() &&
         !isFollowedByAttribute(parens.getEnd(), *result.SourceManager, result.Context->getLangOpts()))
     {
-      diag(parens.getBegin(), "omit empty parameter list '()' in lambda");
+      if (auto const optParameters = writtenParameters(parens, *result.SourceManager, result.Context->getLangOpts());
+          optParameters)
+      {
+        diag(parens.getBegin(), "omit empty parameter list '%0' in lambda") << *optParameters;
+      }
     }
   }
 } // namespace clang::tidy::aobus

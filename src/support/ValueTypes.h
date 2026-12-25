@@ -6,10 +6,17 @@
 #include <clang/AST/Decl.h>
 #include <clang/AST/DeclCXX.h>
 #include <clang/AST/TemplateBase.h>
+#include <clang/AST/Type.h>
 #include <clang/Basic/LLVM.h>
+#include <llvm/ADT/STLFunctionalExtras.h>
 
 namespace clang::tidy::aobus
 {
   bool isFlatValueAggregate(CXXRecordDecl const& record);
   ArrayRef<TemplateArgument> standardValueArguments(NamedDecl const* decl, ArrayRef<TemplateArgument> arguments);
+  /// The types among the arguments, including those in packs, such as the arguments of std::tuple.
+  SmallVector<QualType, 4> typeArguments(ArrayRef<TemplateArgument> arguments);
+  /// Whether an object of the type is, or contains, an object of a wanted class. This looks into bases, members and
+  /// arrays, but not behind pointers, and also finds what only one member of a union is.
+  bool containsClass(QualType type, llvm::function_ref<bool(CXXRecordDecl const&)> isWanted);
 } // namespace clang::tidy::aobus

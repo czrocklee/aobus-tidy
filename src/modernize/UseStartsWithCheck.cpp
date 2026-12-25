@@ -4,6 +4,7 @@
 #include "UseStartsWithCheck.h"
 
 #include "AlgorithmHelpers.h"
+#include "support/Instantiations.h"
 
 #include <clang/AST/ASTContext.h>
 #include <clang/AST/DeclCXX.h>
@@ -106,9 +107,23 @@ namespace clang::tidy::aobus
       return;
     }
 
-    auto const* message = root->getOpcode() == BO_NE ? "use !starts_with() member instead of find != 0"
-                                                     : "use starts_with() member instead of find == 0";
+    _context = result.Context;
+    _findings.push_back({
+      .expression = root,
+      .message = root->getOpcode() == BO_NE ? "use !starts_with() member instead of find != 0"
+                                            : "use starts_with() member instead of find == 0",
+    });
+  }
 
-    diag(root->getBeginLoc(), message);
+  void UseStartsWithCheck::onEndOfTranslationUnit()
+  {
+    if (_context != nullptr)
+    {
+      reportUnanimous(_findings,
+                      *_context,
+                      [this](Finding const& finding) { diag(finding.expression->getBeginLoc(), finding.message); });
+    }
+
+    _findings.clear();
   }
 } // namespace clang::tidy::aobus

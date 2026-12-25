@@ -149,9 +149,18 @@ struct promise_type
 template <class T> struct Stage : T
 {
   Pending run() override;
+  // Any function can be one of the base class.
+  Pending close();
+};
+struct Source
+{
+};
+template <class T> struct Instantiated : T
+{
   // warn: 'close' must end with 'Later'
   Pending close();
 };
+Instantiated<Source> instantiated;
 template <class T> struct Loader
 {
   static T load();
@@ -162,3 +171,25 @@ template <> struct Loader<Pending>
   // warn: 'reset' must end with 'Later'
   static Pending reset();
 };
+
+// The arguments choose between a task and another result.
+Pending dispatchLater(int);
+int dispatchLater(double);
+Pending startLater(int);
+net::Job startLater(double);
+int startLater(int, int);
+template <class T> auto relayAll(T value)
+{
+  return dispatchLater(value);
+}
+// warn: 'forward' must end with 'Later'
+template <class T> auto forward(T value)
+{
+  return startLater(value);
+}
+void relays()
+{
+  relayAll(1);
+  relayAll(1.0);
+  forward(1);
+}

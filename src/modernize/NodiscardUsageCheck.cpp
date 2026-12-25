@@ -96,8 +96,15 @@ namespace clang::tidy::aobus
       return;
     }
 
-    if (isa<FunctionDecl>(decl))
+    if (auto const* function = dyn_cast<FunctionDecl>(decl); function != nullptr)
     {
+      // Discarding the object that a constructor creates releases its resource at once.
+      if (auto const* constructor = dyn_cast<CXXConstructorDecl>(function);
+          constructor != nullptr && _raii.isRaiiOwner(*constructor->getParent()))
+      {
+        return;
+      }
+
       diag(loc, "remove %0 from function %1") << written(*attribute) << decl;
       return;
     }

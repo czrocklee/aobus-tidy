@@ -63,5 +63,9 @@ volatile std::sig_atomic_t interrupted;
 volatile sig_atomic_t stopped;
 using Flag = std::sig_atomic_t;
 Flag volatile flagged;
+volatile std::sig_atomic_t signals[2];
+volatile std::atomic<int> atomics[2][2];
+// warn: is volatile; use std::atomic<>
+volatile bool flags[2];
 // warn: is volatile; use std::atomic<>
 volatile std::uint32_t registerCopy;

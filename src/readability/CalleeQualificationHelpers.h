@@ -19,6 +19,8 @@ namespace clang
 
 namespace clang::tidy::aobus
 {
+  class LookupIndex;
+
   // CheckedFunctions narrows diagnostics, not the set of names reserved for std::.
   bool isCStandardLibraryFunction(llvm::StringRef name);
 
@@ -36,8 +38,9 @@ namespace clang::tidy::aobus
   // A direct call to a global function declared outside the main file, which is
   // our proxy for an external API, including declarations in project headers.
   // Template definitions qualify if substitution cannot select another function.
-  std::optional<ExternalCall> externalCall(CallExpr const& call, ASTContext const& context);
+  std::optional<ExternalCall> externalCall(CallExpr const& call, ASTContext const& context, LookupIndex& index);
 
-  // Whether std::name can select another overload for these arguments.
+  // Whether std::name could select another overload for these arguments. Only for calls that compareWithStdCall cannot
+  // answer: those that depend on a template parameter or lack the C++ header.
   bool canStdOverloadDiffer(CallExpr const& call, FunctionDecl const& function, ASTContext const& context);
 } // namespace clang::tidy::aobus

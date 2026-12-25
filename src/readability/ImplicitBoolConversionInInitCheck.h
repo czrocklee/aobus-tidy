@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include "support/LookupIndex.h"
+
 #include <clang-tidy/ClangTidyCheck.h>
 #include <clang-tidy/ClangTidyDiagnosticConsumer.h>
 #include <clang/ASTMatchers/ASTMatchFinder.h>
@@ -25,5 +27,8 @@ namespace clang::tidy::aobus
     bool isLanguageVersionSupported(LangOptions const& langOpts) const override { return langOpts.CPlusPlus17; }
     void registerMatchers(ast_matchers::MatchFinder* finder) override;
     void check(ast_matchers::MatchFinder::MatchResult const& result) override;
+
+  private:
+    LookupIndex _lookupIndex;
   };
 } // namespace clang::tidy::aobus

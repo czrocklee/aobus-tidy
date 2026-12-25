@@ -6,3 +6,42 @@ option: RequiredLicense=MIT
 --- main.cpp
 // SPDX-License-Identifier: MIT
 int value;
+
+=== longer_identifier
+option: RequiredLicense=MIT
+first: file must start with '// SPDX-License-Identifier: MIT'$
+--- main.cpp
+// SPDX-License-Identifier: MIT-0
+int value;
+
+=== any_identifier
+--- main.cpp
+// SPDX-License-Identifier: MIT-0
+int value;
+
+=== empty_identifier
+first: file must start with an SPDX license identifier$
+--- main.cpp
+// SPDX-License-Identifier:   
+int value;
+
+=== block_comment
+first: file must start with an SPDX license identifier$
+--- main.cpp
+/* SPDX-License-Identifier: MIT */
+int value;
+
+=== second_line
+first: file must start with an SPDX license identifier$
+--- main.cpp
+
+// SPDX-License-Identifier: MIT
+int value;
+
+=== only_whitespace
+first: file must start with an SPDX license identifier$
+--- main.cpp
+
+=== empty_file
+unterminated: main.cpp
+--- main.cpp

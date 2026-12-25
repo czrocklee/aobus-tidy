@@ -1971,3 +1971,2262 @@ template <class T> struct Traits { static constexpr int size = 0; };
 template <class T> struct Traits<T*> { static constexpr int size = sizeof(T); };
 template <class T> struct Slot { T value; unsigned char padding[Traits<T>::size]; };
 struct Pool { Slot<X*> slot; };
+
+=== size_in_a_partial_specialization
+# In the partial specialization, T is the class.
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+template <class T> struct Slot { T value; };
+template <class T> struct Slot<T*> { T* value; char buffer[sizeof(T)]; };
+struct Pool { Slot<X*> slot; };
+
+=== alignment_in_a_partial_specialization
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+template <class T> struct Slot { T value; };
+template <class T> struct Slot<T*> { T* value; alignas(T) char byte; };
+struct Pool { Slot<X*> slot; };
+
+=== pointer_in_a_partial_specialization
+forward: struct X;
+after: compiles
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+template <class T> struct Slot { T value; };
+template <class T> struct Slot<T*> { T* value; char buffer[sizeof(T*)]; };
+// warn: use forward declaration instead of including the header for struct 'X'
+struct Pool { Slot<X*> slot; };
+
+=== constrained_member
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+template <class T> inline constexpr int sizeOf = 0;
+template <class T> inline constexpr int sizeOf<T*> = sizeof(T);
+template <class T> struct Slot { T value; ~Slot() requires (sizeOf<T> > 0) = default; };
+struct Pool { Slot<X*> slot; };
+
+=== conditionally_explicit_member
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+template <class T> inline constexpr int sizeOf = 0;
+template <class T> inline constexpr int sizeOf<T*> = sizeof(T);
+template <class T> struct Slot { T value; explicit(sizeOf<T> > 0) Slot(T initial) : value{initial} {} };
+struct Pool { Slot<X*> slot; };
+
+=== parameter_of_a_member_template
+forward: struct X;
+after: breaks
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+template <bool Condition> struct Enable { };
+template <> struct Enable<true> { using type = int; };
+template <class T> inline constexpr int sizeOf = 0;
+template <class T> inline constexpr int sizeOf<T*> = sizeof(T);
+template <class T> struct Slot { T value; template <typename Enable<(sizeOf<T> > 0)>::type = 0> void clear(); };
+struct Pool { Slot<X*> slot; };
+
+=== deduction_guide_provider
+forward: struct X;
+after: breaks
+--- box.h
+#pragma once
+template <class T> struct Box { Box(T); Box(void*); };
+--- x.h
+#pragma once
+#include "box.h"
+struct X { int value; }; Box(X*) -> Box<long>;
+--- main.h
+#include "box.h"
+#include "x.h"
+template <class T, class U> inline constexpr bool isSame = false;
+template <class T> inline constexpr bool isSame<T, T> = true;
+struct Interface { X* active; void show() { Box box{active}; static_assert(isSame<decltype(box), Box<long>>); } };
+
+=== deduction_guide_through_an_alias
+forward: struct X;
+after: breaks
+--- box.h
+#pragma once
+template <class T> struct Box { Box(T); Box(void*); };
+template <class T> using Case = Box<T>;
+--- x.h
+#pragma once
+#include "box.h"
+struct X { int value; }; Box(X*) -> Box<long>;
+--- main.h
+#include "box.h"
+#include "x.h"
+template <class T, class U> inline constexpr bool isSame = false;
+template <class T> inline constexpr bool isSame<T, T> = true;
+struct Interface { X* active; void show() { Case box{active}; static_assert(isSame<decltype(box), Box<long>>); } };
+
+=== directive_in_a_nested_namespace
+forward: struct X; namespace lib { struct Entry; }
+after: breaks
+--- x.h
+namespace lib { struct Entry { int value; }; }
+namespace outer { namespace inner { using namespace lib; } }
+struct X { int value; };
+--- main.h
+#include "x.h"
+namespace outer::inner { struct Interface { X* active; Entry* entry; }; }
+
+=== class_in_an_unnamed_namespace
+# A forward declaration cannot name it.
+--- x.h
+namespace { struct X { int value; }; }
+--- main.h
+#include "x.h"
+struct Interface { X* active; };
+
+=== address_of_template
+forward: struct X;
+after: breaks
+--- x.h
+struct X { void reset(); };
+--- main.h
+#include "x.h"
+template <class T> constexpr bool can_reset(T* p) { return requires { p->reset(); }; }
+inline constexpr bool (*probe)(X*) = can_reset;
+static_assert(probe(nullptr));
+
+=== address_of_template_returned
+forward: struct X;
+after: breaks
+--- x.h
+struct X { void reset(); };
+--- main.h
+#include "x.h"
+template <class T> constexpr bool can_reset(T* p) { return requires { p->reset(); }; }
+constexpr auto get() -> bool (*)(X*) { return can_reset; }
+static_assert(get()(nullptr));
+
+=== address_of_template_argument
+forward: struct X;
+after: breaks
+--- x.h
+struct X { void reset(); };
+--- main.h
+#include "x.h"
+template <class T> constexpr bool can_reset(T* p) { return requires { p->reset(); }; }
+constexpr bool apply(bool (*f)(X*)) { return f(nullptr); }
+static_assert(apply(can_reset));
+
+=== atomic_step_unevaluated_branch
+forward: struct X;
+after: breaks
+--- x.h
+struct X {};
+--- main.h
+#include "x.h"
+#include <atomic>
+inline X* step(std::atomic<X*>* p, X* fallback) { return p ? p->fetch_add(1) : fallback; }
+
+=== default_argument_of_member_template
+forward: struct X;
+after: breaks
+--- x.h
+struct X { using value_type = int; };
+--- main.h
+#include "x.h"
+template <class T> struct Adapter { template <class U = typename T::value_type> void f(); };
+struct Client { Adapter<X> adapter; X* x; };
+
+=== member_class_of_template
+forward: struct X;
+after: breaks
+--- x.h
+struct X { using value_type = int; };
+--- main.h
+#include "x.h"
+template <class T> struct Adapter { template <class U = typename T::value_type> struct Inner; };
+struct Client { Adapter<X> adapter; X* x; };
+
+=== variable_template_default
+forward: struct X;
+after: breaks
+--- x.h
+struct X { using value_type = int; };
+--- main.h
+#include "x.h"
+template <class T, class U = typename T::value_type> inline constexpr bool isSame = true;
+struct Client { X* x; bool same = isSame<X>; };
+
+=== address_of_template_without_assertion
+forward: struct X;
+after: compiles
+--- x.h
+struct X { void reset(); };
+--- main.h
+#include "x.h"
+template <class T> constexpr bool can_reset(T* p) { return requires { p->reset(); }; }
+inline constexpr bool (*probe)(X*) = can_reset;
+
+=== macro_that_another_header_tests
+# Without the macro, the other header silently declares another layout.
+forward: struct X;
+after: compiles
+--- x.h
+#define WITH_CACHE
+struct X { int a; };
+--- other.h
+#pragma once
+#ifdef WITH_CACHE
+struct Other { int a; int cache; };
+#else
+struct Other { int a; };
+#endif
+--- main.h
+#include "x.h"
+#include "other.h"
+struct S { X* x; };
+Other* find();
+
+=== macro_for_a_list_of_names
+# The provider defines the macro only for its own use of the list.
+forward: struct X;
+after: compiles
+--- names.def
+#ifndef NAME
+#define NAME(ID)
+#endif
+NAME(First)
+NAME(Second)
+#undef NAME
+--- x.h
+struct X {
+#define NAME(ID) int ID;
+#include "names.def"
+};
+--- main.h
+#include "x.h"
+enum class Name {
+#define NAME(ID) ID,
+#include "names.def"
+};
+struct S {
+  Name name;
+  // warn: use forward declaration instead of including the header for struct 'X'
+  X* x;
+};
+
+=== header_that_the_main_file_no_longer_reaches
+# Only the header supplies Size, too.
+forward: struct X;
+after: breaks
+--- size.h
+#pragma once
+using Size = unsigned long;
+--- x.h
+#include "size.h"
+struct X { Size a; };
+--- main.h
+#include "x.h"
+struct S { X* x; Size size; };
+
+=== header_that_another_include_still_supplies
+forward: struct X;
+after: compiles
+--- size.h
+#pragma once
+using Size = unsigned long;
+--- x.h
+#include "size.h"
+struct X { Size a; };
+--- main.h
+#include "x.h"
+#include "size.h"
+// warn at x: use forward declaration instead of including the header for struct 'X'
+struct S { X* x; Size size; };
+
+=== class_that_another_header_also_includes
+# The other header still supplies the definition, but the main file does not need it.
+forward: struct X;
+after: compiles
+--- x.h
+#pragma once
+struct X { int a; };
+--- other.h
+#include "x.h"
+struct Other { X* x; };
+--- main.h
+#include "x.h"
+#include "other.h"
+struct S {
+  // warn: use forward declaration instead of including the header for struct 'X'
+  X* x;
+  Other other;
+};
+
+=== hidden_need_for_a_class_that_another_header_also_includes
+# The other header hides that the main file needs the definition itself.
+forward: struct X;
+after: compiles
+--- x.h
+#pragma once
+struct X { int a; };
+--- other.h
+#include "x.h"
+struct Other { X* x; };
+--- main.h
+#include "x.h"
+#include "other.h"
+inline int get(X const& x) { return x.a; }
+Other* find();
+
+=== dependent_variable
+# Another instantiation can need the definition.
+forward: struct X;
+after: compiles
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+template <class T> void convert(X* object) { T value(object); }
+
+=== dependent_variable_in_braces
+forward: struct X;
+after: compiles
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+template <class T> void convert(X* object) { T value{object}; }
+
+=== dependent_return
+forward: struct X;
+after: compiles
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+template <class T> T convert(X* object) { return object; }
+
+=== dependent_allocation
+forward: struct X;
+after: compiles
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+template <class T> void convert(X* object, T*& result) { result = new T(object); }
+
+=== dependent_member_initializer
+forward: struct X;
+after: compiles
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+template <class T> struct Holder { explicit Holder(X* object) : value(object) {} T value; };
+
+=== dependent_base_initializer
+forward: struct X;
+after: compiles
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+template <class T> struct Holder : T { explicit Holder(X* object) : T(object) {} };
+
+=== dependent_default_initializer
+forward: struct X;
+after: compiles
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+X* find();
+template <class T> struct Holder { T value = find(); X* object; };
+
+=== independent_code_in_a_template
+# A template can store and return the pointer without the definition.
+forward: struct X;
+after: compiles
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+template <class T> struct Holder {
+  // warn: use forward declaration instead of including the header for struct 'X'
+  X* object;
+  T value;
+  X* get() const { return object; }
+  // warn: use forward declaration instead of including the header for struct 'X'
+  void set(X* next) { object = next; }
+};
+
+=== conversion_in_a_template
+# Without the base class, the call silently selects the other function.
+forward: struct X;
+after: compiles
+--- base.h
+#pragma once
+struct Base { };
+--- x.h
+#include "base.h"
+struct X : Base { };
+--- main.h
+#include "x.h"
+#include "base.h"
+struct Client { Base base; };
+void take(Base const*);
+void take(void const*);
+template <class T> void pass(X* object, T) { take(object); }
+
+=== conversion_in_a_class_template
+forward: struct X;
+after: compiles
+--- base.h
+#pragma once
+struct Base { };
+--- x.h
+#include "base.h"
+struct X : Base { };
+--- main.h
+#include "x.h"
+#include "base.h"
+struct Client { Base base; };
+void take(Base const*);
+void take(void const*);
+template <class T> struct Pass { T value; void operator()(X* object) const { take(object); } };
+
+=== conversion_in_a_partial_specialization
+forward: struct X;
+after: compiles
+--- base.h
+#pragma once
+struct Base { };
+template <class T> struct Pass;
+--- x.h
+#include "base.h"
+struct X : Base { };
+--- main.h
+#include "x.h"
+#include "base.h"
+struct Client { Base base; };
+void take(Base const*);
+void take(void const*);
+template <class T> struct Pass<T*> { void operator()(X* object) const { take(object); } };
+
+=== requirement_in_a_template
+forward: struct X;
+after: breaks
+--- x.h
+struct X { void reset(); };
+--- main.h
+#include "x.h"
+template <class T> bool clear(X* object, T) { if constexpr (requires { object->reset(); }) { return true; } return false; }
+
+=== conversion_in_an_explicit_specialization
+forward: struct X;
+after: compiles
+--- base.h
+#pragma once
+struct Base { };
+template <class T> struct Pass;
+--- x.h
+#include "base.h"
+struct X : Base { };
+--- main.h
+#include "x.h"
+#include "base.h"
+struct Client { Base base; };
+void take(Base const*);
+void take(void const*);
+template <> struct Pass<int> { void operator()(X* object) const { take(object); } };
+
+=== delegating_constructor
+forward: struct X;
+after: compiles
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+struct Holder {
+  // warn: use forward declaration instead of including the header for struct 'X'
+  explicit Holder(X* next) : object(next) {}
+  Holder() : Holder(nullptr) {}
+  // warn: use forward declaration instead of including the header for struct 'X'
+  X* object;
+};
+
+=== dependent_delegating_constructor
+# Another instantiation can need the definition.
+forward: struct X;
+after: compiles
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+template <class T> struct Holder {
+  explicit Holder(T const&) {}
+  Holder(X* object, int) : Holder(object) {}
+};
+
+=== quiet_offset
+# With an incomplete class, this header and those below still compile, but mean something else.
+forward: struct X;
+after: changes __builtin_offsetof(Client, data) == 12
+--- x.h
+struct X { void reset(); };
+--- main.h
+#include "x.h"
+template <class T> concept Resettable = requires(T& value) { value.reset(); };
+struct Client { X* object; char tag; alignas(Resettable<X> ? 4 : 1) char data; };
+
+=== quiet_bit_field
+forward: struct X;
+after: changes [] { unsigned number = 7; Client client{}; client.tag = number; return client.tag; }() == 7
+--- x.h
+struct X { void reset(); };
+--- main.h
+#include "x.h"
+template <class T> concept Resettable = requires(T& value) { value.reset(); };
+struct Client { X* object; unsigned tag : (Resettable<X> ? 8 : 1); };
+
+=== quiet_conditional_explicit
+forward: struct X;
+after: changes !__is_convertible(X*, Client)
+--- x.h
+struct X { void reset(); };
+--- main.h
+#include "x.h"
+template <class T> concept Resettable = requires(T& value) { value.reset(); };
+struct Client { explicit(Resettable<X>) Client(X*) {} };
+
+=== quiet_constraint
+forward: struct X;
+after: changes sizeof(Client{}.rank(0)) == 1
+--- x.h
+struct X { void reset(); };
+--- main.h
+#include "x.h"
+template <class T> concept Resettable = requires(T& value) { value.reset(); };
+struct Client {
+  X* object;
+  template <class T> char rank(T) requires Resettable<X>;
+  long rank(...);
+};
+
+=== quiet_constraint_with_the_parameter
+forward: struct X;
+after: changes sizeof(Client{}.rank(0)) == 1
+--- x.h
+struct X { void reset(); };
+--- main.h
+#include "x.h"
+template <class T> inline constexpr bool resettable = requires(T& value) { value.reset(); };
+struct Client {
+  X* object;
+  template <class T> char rank(T) requires (resettable<X> && sizeof(T) > 1);
+  long rank(...);
+};
+
+=== quiet_constraint_on_both
+# Clang checks the concept only when a caller chooses the parameter.
+forward: struct X;
+after: changes sizeof(Client{}.rank(0)) == 1
+--- x.h
+struct X { void reset(); };
+--- main.h
+#include "x.h"
+template <class T, class U> concept Fits = requires(T, U& other) { other.reset(); };
+struct Client {
+  X* object;
+  template <class T> char rank(T) requires Fits<T, X>;
+  long rank(...);
+};
+
+=== quiet_constrained_auto
+forward: struct X;
+after: changes sizeof(Client{}.rank(0)) == 1
+--- x.h
+struct X { void reset(); };
+--- main.h
+#include "x.h"
+template <class T, class U> concept Fits = requires(T, U& other) { other.reset(); };
+struct Client {
+  X* object;
+  char rank(Fits<X> auto);
+  long rank(...);
+};
+
+=== quiet_constrained_type_parameter
+forward: struct X;
+after: changes sizeof(Client{}.rank(0)) == 1
+--- x.h
+struct X { void reset(); };
+--- main.h
+#include "x.h"
+template <class T, class U> concept Fits = requires(T, U& other) { other.reset(); };
+struct Client {
+  X* object;
+  template <Fits<X> T> char rank(T);
+  long rank(...);
+};
+
+=== quiet_exception_specification
+forward: struct X;
+after: changes noexcept(use(nullptr))
+--- x.h
+struct X { void reset(); };
+--- main.h
+#include "x.h"
+template <class T> concept Resettable = requires(T& value) { value.reset(); };
+void use(X* object) noexcept(Resettable<X>);
+
+=== quiet_enumerator
+forward: struct X;
+after: changes Client::value == 3
+--- x.h
+struct X { void reset(); };
+--- main.h
+#include "x.h"
+template <class T> concept Resettable = requires(T& value) { value.reset(); };
+struct Client { X* object; enum { value = Resettable<X> ? 3 : 4 }; };
+
+=== quiet_array_size_by_overload
+forward: struct X;
+after: changes sizeof(Client::data) == 8
+--- base.h
+#pragma once
+struct Base { };
+constexpr int pick(Base const*) { return 8; }
+constexpr int pick(...) { return 1; }
+--- x.h
+#include "base.h"
+struct X : Base { };
+--- main.h
+#include "x.h"
+#include "base.h"
+struct Client { X* object; char data[pick(static_cast<X*>(nullptr))]; };
+
+=== quiet_type_by_overload
+forward: struct X;
+after: changes sizeof(Client::data) == 1
+--- base.h
+#pragma once
+struct Base { };
+constexpr int pick(Base const*) { return 8; }
+constexpr int pick(...) { return 1; }
+--- x.h
+#include "base.h"
+struct X : Base { };
+--- main.h
+#include "x.h"
+#include "base.h"
+char deduce(Base*);
+long deduce(...);
+struct Client { X* object; decltype(deduce(static_cast<X*>(nullptr))) data; };
+
+=== quiet_conversion_trait
+forward: struct X;
+after: changes Client::value
+--- base.h
+#pragma once
+struct Base { };
+constexpr int pick(Base const*) { return 8; }
+constexpr int pick(...) { return 1; }
+--- x.h
+#include "base.h"
+struct X : Base { };
+--- main.h
+#include "x.h"
+#include "base.h"
+struct Client { X* object; static constexpr bool value = __is_convertible(X*, Base*); };
+
+=== quiet_default_argument
+forward: struct X;
+after: changes use(nullptr) == 1
+--- x.h
+struct X { void reset(); };
+--- main.h
+#include "x.h"
+template <class T> constexpr bool canReset(T* object) { return requires { object->reset(); }; }
+constexpr int use(X*, int number = canReset(static_cast<X*>(nullptr)) ? 1 : 2) { return number; }
+
+=== quiet_default_template_argument
+forward: struct X;
+after: changes Client::use(0)
+--- x.h
+struct X { void reset(); };
+--- main.h
+#include "x.h"
+template <class T> inline constexpr bool resettable = requires(T& value) { value.reset(); };
+struct Client {
+  X* object;
+  template <class T, bool B = resettable<X>> static constexpr bool use(T) { return B; }
+};
+
+=== quiet_call_in_a_template
+# Only a caller instantiates the function that asks.
+forward: struct X;
+after: changes use(nullptr, 0)
+--- x.h
+struct X { void reset(); };
+--- main.h
+#include "x.h"
+template <class T> constexpr bool canReset(T* object) { return requires { object->reset(); }; }
+template <class T> constexpr bool use(X* object, T) { return canReset(object); }
+
+=== quiet_variable_in_a_template
+forward: struct X;
+after: changes use(nullptr, 0)
+--- x.h
+struct X { void reset(); };
+--- main.h
+#include "x.h"
+template <class T> inline constexpr bool resettable = requires(T& value) { value.reset(); };
+template <class T> constexpr bool use(X*, T) { return resettable<X>; }
+
+=== quiet_variable_in_a_fold
+forward: struct X;
+after: changes use<int>()
+--- x.h
+struct X { void reset(); };
+--- main.h
+#include "x.h"
+template <class T> inline constexpr bool resettable = requires(T& value) { value.reset(); };
+struct Client { X* object; };
+template <class... T> constexpr bool use() { return ((resettable<T> || resettable<X>) || ...); }
+
+=== quiet_trait_in_a_template
+forward: struct X;
+after: changes Client::use(0) == 1
+--- x.h
+struct X { void reset(); };
+--- main.h
+#include "x.h"
+template <class T, class U, class = void> struct Trait { static constexpr int value = 2; };
+template <class T, class U> struct Trait<T, U, decltype((void)static_cast<U*>(nullptr)->reset())> { static constexpr int value = 1; };
+struct Client {
+  X* object;
+  template <class T> static constexpr int use(T) { return Trait<T, X>::value; }
+};
+
+=== quiet_base_of_a_template
+forward: struct X;
+after: changes Client<int>::value == 1
+--- x.h
+struct X { void reset(); };
+--- main.h
+#include "x.h"
+template <class T, class U, class = void> struct Trait { static constexpr int value = 2; };
+template <class T, class U> struct Trait<T, U, decltype((void)static_cast<U*>(nullptr)->reset())> { static constexpr int value = 1; };
+template <class T> struct Client : Trait<T, X> { X* object; };
+
+=== quiet_member_of_a_template
+forward: struct X;
+after: changes decltype(Client<int>::trait)::value == 1
+--- x.h
+struct X { void reset(); };
+--- main.h
+#include "x.h"
+template <class T, class U, class = void> struct Trait { static constexpr int value = 2; };
+template <class T, class U> struct Trait<T, U, decltype((void)static_cast<U*>(nullptr)->reset())> { static constexpr int value = 1; };
+template <class T> struct Client { Trait<T, X> trait; X* object; };
+
+=== quiet_alias_template
+forward: struct X;
+after: changes Use<int>::value == 1
+--- x.h
+struct X { void reset(); };
+--- main.h
+#include "x.h"
+template <class T, class U, class = void> struct Trait { static constexpr int value = 2; };
+template <class T, class U> struct Trait<T, U, decltype((void)static_cast<U*>(nullptr)->reset())> { static constexpr int value = 1; };
+struct Client { X* object; };
+template <class T> using Use = Trait<T, X>;
+
+=== quiet_static_member_of_a_template
+forward: struct X;
+after: changes Client<int>::value == 8
+--- base.h
+#pragma once
+struct Base { };
+constexpr int pick(Base const*) { return 8; }
+constexpr int pick(...) { return 1; }
+--- x.h
+#include "base.h"
+struct X : Base { };
+--- main.h
+#include "x.h"
+#include "base.h"
+template <class T> struct Client { static constexpr int value = pick(static_cast<X*>(nullptr)); X* object; };
+
+=== quiet_generic_lambda
+forward: struct X;
+after: changes use(nullptr) == 8
+--- base.h
+#pragma once
+struct Base { };
+constexpr int pick(Base const*) { return 8; }
+constexpr int pick(...) { return 1; }
+--- x.h
+#include "base.h"
+struct X : Base { };
+--- main.h
+#include "x.h"
+#include "base.h"
+constexpr int use(X* object) { return [](auto* argument) { return pick(argument); }(object); }
+
+=== quiet_class_specialization_in_the_header
+# The primary template takes the place of a specialization that only x.h has.
+forward: struct X;
+after: changes Client::value == 8
+--- base.h
+#pragma once
+template <class T> struct Width { static constexpr int value = 1; };
+template <class T> inline constexpr int width = 1;
+template <class T> constexpr int widthOf() { return 1; }
+--- x.h
+#include "base.h"
+struct X { };
+template <> struct Width<X> { static constexpr int value = 8; };
+--- main.h
+#include "x.h"
+#include "base.h"
+struct Client : Width<X> { X* object; };
+
+=== quiet_variable_specialization_in_the_header
+forward: struct X;
+after: changes sizeof(Client::data) == 8
+--- base.h
+#pragma once
+template <class T> struct Width { static constexpr int value = 1; };
+template <class T> inline constexpr int width = 1;
+template <class T> constexpr int widthOf() { return 1; }
+--- x.h
+#include "base.h"
+struct X { };
+template <> inline constexpr int width<X> = 8;
+--- main.h
+#include "x.h"
+#include "base.h"
+struct Client { X* object; char data[width<X>]; };
+
+=== quiet_function_specialization_in_the_header
+forward: struct X;
+after: changes sizeof(Client::data) == 8
+--- base.h
+#pragma once
+template <class T> struct Width { static constexpr int value = 1; };
+template <class T> inline constexpr int width = 1;
+template <class T> constexpr int widthOf() { return 1; }
+--- x.h
+#include "base.h"
+struct X { };
+template <> constexpr int widthOf<X>() { return 8; }
+--- main.h
+#include "x.h"
+#include "base.h"
+struct Client { X* object; char data[widthOf<X>()]; };
+
+=== quiet_partial_specialization_in_the_header
+forward: struct X;
+after: changes sizeof(Client::data) == 8
+--- base.h
+#pragma once
+template <class T> struct Width { static constexpr int value = 1; };
+template <class T> inline constexpr int width = 1;
+template <class T> constexpr int widthOf() { return 1; }
+--- x.h
+#include "base.h"
+struct X { };
+template <class T> struct Width<T*> { static constexpr int value = 8; };
+--- main.h
+#include "x.h"
+#include "base.h"
+struct Client { X* object; char data[Width<X*>::value]; };
+
+=== quiet_overload_in_the_header
+forward: struct X;
+after: changes sizeof(Client::data) == 5
+--- base.h
+#pragma once
+struct Base { };
+constexpr int pick(Base const*) { return 8; }
+constexpr int pick(...) { return 1; }
+--- x.h
+#include "base.h"
+struct X { };
+constexpr int pick(X*) { return 5; }
+--- main.h
+#include "x.h"
+#include "base.h"
+struct Client { X* object; char data[pick(static_cast<X*>(nullptr))]; };
+
+=== quiet_friend_in_the_header
+forward: struct X;
+after: changes sizeof(Client::data) == 5
+--- base.h
+#pragma once
+struct Base { };
+constexpr int pick(Base const*) { return 8; }
+constexpr int pick(...) { return 1; }
+--- x.h
+#include "base.h"
+struct X { friend constexpr int pick(X const*) { return 5; } };
+--- main.h
+#include "x.h"
+#include "base.h"
+struct Client { X* object; char data[pick(static_cast<X const*>(nullptr))]; };
+
+=== quiet_overload_in_alignas
+# Each of these picks an overload in a place that only decides about a declaration.
+forward: struct X;
+after: changes __builtin_offsetof(Client, data) == 12
+--- base.h
+#pragma once
+struct Base { };
+constexpr int pick(Base const*) { return 8; }
+constexpr int pick(...) { return 1; }
+char deduce(Base const*);
+long deduce(...);
+--- x.h
+#include "base.h"
+struct X : Base { };
+--- main.h
+#include "x.h"
+#include "base.h"
+struct Client { X* object; char tag; alignas(pick(static_cast<X*>(nullptr)) == 8 ? 4 : 1) char data; };
+
+=== quiet_overload_in_a_bit_field
+forward: struct X;
+after: changes [] { unsigned number = 7; Client client{}; client.tag = number; return client.tag; }() == 7
+--- base.h
+#pragma once
+struct Base { };
+constexpr int pick(Base const*) { return 8; }
+constexpr int pick(...) { return 1; }
+char deduce(Base const*);
+long deduce(...);
+--- x.h
+#include "base.h"
+struct X : Base { };
+--- main.h
+#include "x.h"
+#include "base.h"
+struct Client { X* object; unsigned tag : pick(static_cast<X*>(nullptr)); };
+
+=== quiet_overload_in_explicit
+forward: struct X;
+after: changes !__is_convertible(X*, Client)
+--- base.h
+#pragma once
+struct Base { };
+constexpr int pick(Base const*) { return 8; }
+constexpr int pick(...) { return 1; }
+char deduce(Base const*);
+long deduce(...);
+--- x.h
+#include "base.h"
+struct X : Base { };
+--- main.h
+#include "x.h"
+#include "base.h"
+struct Client { explicit(pick(static_cast<X*>(nullptr)) == 8) Client(X*) { } };
+
+=== quiet_overload_in_an_explicit_conversion
+forward: struct X;
+after: changes !__is_convertible(Client, int)
+--- base.h
+#pragma once
+struct Base { };
+constexpr int pick(Base const*) { return 8; }
+constexpr int pick(...) { return 1; }
+char deduce(Base const*);
+long deduce(...);
+--- x.h
+#include "base.h"
+struct X : Base { };
+--- main.h
+#include "x.h"
+#include "base.h"
+struct Client { X* object; explicit(pick(static_cast<X*>(nullptr)) == 8) operator int() const; };
+
+=== quiet_overload_in_noexcept
+forward: struct X;
+after: changes noexcept(use(nullptr))
+--- base.h
+#pragma once
+struct Base { };
+constexpr int pick(Base const*) { return 8; }
+constexpr int pick(...) { return 1; }
+char deduce(Base const*);
+long deduce(...);
+--- x.h
+#include "base.h"
+struct X : Base { };
+--- main.h
+#include "x.h"
+#include "base.h"
+void use(X*) noexcept(pick(static_cast<X*>(nullptr)) == 8);
+
+=== quiet_overload_in_an_enumerator
+forward: struct X;
+after: changes Client::value == 8
+--- base.h
+#pragma once
+struct Base { };
+constexpr int pick(Base const*) { return 8; }
+constexpr int pick(...) { return 1; }
+char deduce(Base const*);
+long deduce(...);
+--- x.h
+#include "base.h"
+struct X : Base { };
+--- main.h
+#include "x.h"
+#include "base.h"
+struct Client { X* object; enum { value = pick(static_cast<X*>(nullptr)) }; };
+
+=== quiet_overload_in_an_underlying_type
+forward: struct X;
+after: changes sizeof(Client::Kind) == 1
+--- base.h
+#pragma once
+struct Base { };
+constexpr int pick(Base const*) { return 8; }
+constexpr int pick(...) { return 1; }
+char deduce(Base const*);
+long deduce(...);
+--- x.h
+#include "base.h"
+struct X : Base { };
+--- main.h
+#include "x.h"
+#include "base.h"
+struct Client { X* object; enum Kind : decltype(deduce(static_cast<X*>(nullptr))) { }; };
+
+=== quiet_overload_in_a_template_argument
+forward: struct X;
+after: changes Client::value == 8
+--- base.h
+#pragma once
+struct Base { };
+constexpr int pick(Base const*) { return 8; }
+constexpr int pick(...) { return 1; }
+char deduce(Base const*);
+long deduce(...);
+--- x.h
+#include "base.h"
+struct X : Base { };
+--- main.h
+#include "x.h"
+#include "base.h"
+template <int N> struct Constant { static constexpr int value = N; };
+struct Client : Constant<pick(static_cast<X*>(nullptr))> { X* object; };
+
+=== quiet_overload_in_a_constraint
+forward: struct X;
+after: changes sizeof(Client{}.rank(0)) == 1
+--- base.h
+#pragma once
+struct Base { };
+constexpr int pick(Base const*) { return 8; }
+constexpr int pick(...) { return 1; }
+char deduce(Base const*);
+long deduce(...);
+--- x.h
+#include "base.h"
+struct X : Base { };
+--- main.h
+#include "x.h"
+#include "base.h"
+struct Client {
+  X* object;
+  template <class T> char rank(T) requires (pick(static_cast<X*>(nullptr)) == 8);
+  long rank(...);
+};
+
+=== quiet_overload_in_a_constraint_of_a_member
+forward: struct X;
+after: changes sizeof(Client<int>{}.rank(0)) == 1
+--- base.h
+#pragma once
+struct Base { };
+constexpr int pick(Base const*) { return 8; }
+constexpr int pick(...) { return 1; }
+char deduce(Base const*);
+long deduce(...);
+--- x.h
+#include "base.h"
+struct X : Base { };
+--- main.h
+#include "x.h"
+#include "base.h"
+template <class T> struct Client {
+  X* object;
+  char rank(int) requires (pick(static_cast<X*>(nullptr)) == 8);
+  long rank(...);
+};
+
+=== quiet_overload_in_a_return_type
+forward: struct X;
+after: changes sizeof(use(nullptr)) == 1
+--- base.h
+#pragma once
+struct Base { };
+constexpr int pick(Base const*) { return 8; }
+constexpr int pick(...) { return 1; }
+char deduce(Base const*);
+long deduce(...);
+--- x.h
+#include "base.h"
+struct X : Base { };
+--- main.h
+#include "x.h"
+#include "base.h"
+auto use(X* object) -> decltype(deduce(object));
+
+=== quiet_overload_in_a_condition
+forward: struct X;
+after: changes use(nullptr) == 1
+--- base.h
+#pragma once
+struct Base { };
+constexpr int pick(Base const*) { return 8; }
+constexpr int pick(...) { return 1; }
+char deduce(Base const*);
+long deduce(...);
+--- x.h
+#include "base.h"
+struct X : Base { };
+--- main.h
+#include "x.h"
+#include "base.h"
+constexpr int use(X*) { if constexpr (pick(static_cast<X*>(nullptr)) == 8) { return 1; } else { return 2; } }
+
+=== quiet_overload_in_a_local_class
+forward: struct X;
+after: changes use(nullptr) == 7
+--- base.h
+#pragma once
+struct Base { };
+constexpr int pick(Base const*) { return 8; }
+constexpr int pick(...) { return 1; }
+char deduce(Base const*);
+long deduce(...);
+--- x.h
+#include "base.h"
+struct X : Base { };
+--- main.h
+#include "x.h"
+#include "base.h"
+constexpr unsigned use(X*) {
+  struct Local { unsigned tag : pick(static_cast<X*>(nullptr)); };
+  unsigned number = 7;
+  Local local{};
+  local.tag = number;
+  return local.tag;
+}
+
+=== quiet_overload_in_a_call
+forward: struct X;
+after: changes use(nullptr) == 8
+--- base.h
+#pragma once
+struct Base { };
+constexpr int pick(Base const*) { return 8; }
+constexpr int pick(...) { return 1; }
+char deduce(Base const*);
+long deduce(...);
+--- x.h
+#include "base.h"
+struct X : Base { };
+--- main.h
+#include "x.h"
+#include "base.h"
+constexpr int use(X* object) { return pick(object); }
+
+=== quiet_overload_in_an_initializer
+forward: struct X;
+after: changes Client{}.number == 8
+--- base.h
+#pragma once
+struct Base { };
+constexpr int pick(Base const*) { return 8; }
+constexpr int pick(...) { return 1; }
+char deduce(Base const*);
+long deduce(...);
+--- x.h
+#include "base.h"
+struct X : Base { };
+--- main.h
+#include "x.h"
+#include "base.h"
+struct Client {
+  X* object = nullptr;
+  int number = pick(object);
+};
+
+=== quiet_overload_in_a_constructor
+forward: struct X;
+after: changes Client(nullptr).number == 8
+--- base.h
+#pragma once
+struct Base { };
+constexpr int pick(Base const*) { return 8; }
+constexpr int pick(...) { return 1; }
+char deduce(Base const*);
+long deduce(...);
+--- x.h
+#include "base.h"
+struct X : Base { };
+--- main.h
+#include "x.h"
+#include "base.h"
+struct Client {
+  constexpr explicit Client(X* object) : number(pick(object)) { }
+  int number;
+};
+
+=== quiet_explicit_in_a_template
+forward: struct X;
+after: changes !__is_convertible(int, Client<int>)
+--- x.h
+struct X { void reset(); };
+--- main.h
+#include "x.h"
+template <class T, class U> concept Fits = requires(T, U& other) { other.reset(); };
+template <class T> struct Client {
+  X* object;
+  explicit(Fits<T, X>) Client(T) { }
+};
+
+=== quiet_overload_of_another_class
+# The overloaded calls do not depend on X, or give the same result.
+forward: struct X;
+after: compiles
+--- base.h
+#pragma once
+struct Base { };
+constexpr int pick(Base const*) { return 8; }
+constexpr int pick(...) { return 1; }
+char deduce(Base const*);
+long deduce(...);
+--- x.h
+#include "base.h"
+struct X { int value; };
+--- main.h
+#include "x.h"
+#include "base.h"
+struct Known : Base { };
+struct Client {
+  // warn: use forward declaration instead of including the header for struct 'X'
+  X* object = nullptr;
+  int number = pick(object);
+  unsigned tag : pick(static_cast<Known*>(nullptr));
+  decltype(deduce(static_cast<X*>(nullptr))) data;
+};
+
+=== span_of_pointers
+# The concepts of the library look for functions that belong to X, but find none either way.
+std: 20
+forward: struct X;
+after: compiles
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+#include <algorithm>
+#include <span>
+#include <vector>
+struct Client {
+  // warn: use forward declaration instead of including the header for struct 'X'
+  std::span<X* const> objects;
+  // warn: use forward declaration instead of including the header for struct 'X'
+  bool contains(std::vector<X*> const& others) const {
+    return std::ranges::find(others, nullptr) != others.end();
+  }
+};
+
+=== type_id_of_a_pointer
+# The type_info of a pointer to an incomplete class is private to the object file.
+# Some platforms compare its address.
+forward: struct X;
+after: compiles
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+#include <typeinfo>
+inline bool match(X* object, std::type_info const& other) { return typeid(object) == other; }
+
+=== type_id_of_a_pointer_type
+forward: struct X;
+after: compiles
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+#include <typeinfo>
+inline std::type_info const& info(X*) { return typeid(X const* const*); }
+
+=== type_id_of_a_member_pointer
+forward: struct X;
+after: compiles
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+#include <typeinfo>
+inline std::type_info const& info(X*) { return typeid(int X::*); }
+struct Y { };
+inline std::type_info const& infoOfPointer(X*) { return typeid(X* Y::*); }
+
+=== type_id_in_a_template
+forward: struct X;
+after: compiles
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+#include <typeinfo>
+template <class T> std::type_info const& info(X*, T) { return typeid(X*); }
+
+=== type_id_in_another_template
+forward: struct X;
+after: compiles
+--- base.h
+#pragma once
+#include <typeinfo>
+template <class T> std::type_info const& info(T const&) { return typeid(T); }
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+#include "base.h"
+inline bool match(X* object, std::type_info const& other) { return info(object) == other; }
+
+=== type_id_of_another_type
+forward: struct X;
+after: compiles
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+#include <typeinfo>
+// warn: use forward declaration instead of including the header for struct 'X'
+inline bool match(X* object, std::type_info const& other) { return object != nullptr && typeid(int) == other; }
+
+=== quiet_question_about_another_class
+forward: struct X;
+after: compiles
+--- x.h
+struct X { void reset(); };
+--- main.h
+#include "x.h"
+template <class T> concept Resettable = requires(T& value) { value.reset(); };
+struct Known { void reset(); };
+struct Client {
+  // warn: use forward declaration instead of including the header for struct 'X'
+  X* object;
+  unsigned tag : (Resettable<Known> ? 8 : 1);
+};
+
+=== quiet_question_about_the_pointer
+forward: struct X;
+after: compiles
+--- x.h
+struct X { void reset(); };
+--- main.h
+#include "x.h"
+#include <type_traits>
+struct Client {
+  // warn: use forward declaration instead of including the header for struct 'X'
+  X* object;
+  static constexpr bool value = std::is_trivially_copyable_v<X*>;
+};
+
+=== quiet_library_with_pointers
+# The library asks about X* in many places, but gets the same answers.
+forward: struct X;
+after: compiles
+--- x.h
+struct X { void reset(); };
+--- main.h
+#include "x.h"
+#include <optional>
+#include <vector>
+struct Client {
+  // warn: use forward declaration instead of including the header for struct 'X'
+  std::vector<X*> objects;
+  // warn: use forward declaration instead of including the header for struct 'X'
+  std::optional<X*> selected;
+  // warn: use forward declaration instead of including the header for struct 'X'
+  void add(X* object) { objects.push_back(object); selected = object; }
+};
+
+=== quiet_concept_for_the_parameter_only
+forward: struct X;
+after: compiles
+--- x.h
+struct X { void reset(); };
+--- main.h
+#include "x.h"
+template <class T> concept Resettable = requires(T& value) { value.reset(); };
+struct Client {
+  // warn: use forward declaration instead of including the header for struct 'X'
+  X* object;
+  template <Resettable T> void use(T& value) { value.reset(); }
+};
+
+=== long_type_names
+# Each alias doubles the length of the name. The check does not compare such code.
+forward: struct X;
+after: compiles
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+template <class T, class U> struct Pair;
+using Level0 = X;
+using Level1 = Pair<Level0, Level0>;
+using Level2 = Pair<Level1, Level1>;
+using Level3 = Pair<Level2, Level2>;
+using Level4 = Pair<Level3, Level3>;
+using Level5 = Pair<Level4, Level4>;
+using Level6 = Pair<Level5, Level5>;
+using Level7 = Pair<Level6, Level6>;
+using Level8 = Pair<Level7, Level7>;
+using Level9 = Pair<Level8, Level8>;
+using Level10 = Pair<Level9, Level9>;
+using Level11 = Pair<Level10, Level10>;
+using Level12 = Pair<Level11, Level11>;
+using Level13 = Pair<Level12, Level12>;
+using Level14 = Pair<Level13, Level13>;
+using Level15 = Pair<Level14, Level14>;
+using Level16 = Pair<Level15, Level15>;
+using Level17 = Pair<Level16, Level16>;
+using Level18 = Pair<Level17, Level17>;
+using Level19 = Pair<Level18, Level18>;
+using Level20 = Pair<Level19, Level19>;
+using Level21 = Pair<Level20, Level20>;
+using Level22 = Pair<Level21, Level21>;
+using Level23 = Pair<Level22, Level22>;
+using Level24 = Pair<Level23, Level23>;
+using Level25 = Pair<Level24, Level24>;
+using Level26 = Pair<Level25, Level25>;
+using Level27 = Pair<Level26, Level26>;
+using Level28 = Pair<Level27, Level27>;
+using Level29 = Pair<Level28, Level28>;
+using Level30 = Pair<Level29, Level29>;
+using Level31 = Pair<Level30, Level30>;
+using Level32 = Pair<Level31, Level31>;
+using Level33 = Pair<Level32, Level32>;
+using Level34 = Pair<Level33, Level33>;
+using Level35 = Pair<Level34, Level34>;
+using Level36 = Pair<Level35, Level35>;
+using Level37 = Pair<Level36, Level36>;
+using Level38 = Pair<Level37, Level37>;
+using Level39 = Pair<Level38, Level38>;
+using Level40 = Pair<Level39, Level39>;
+struct Client { X* object; Level40* nested; };
+
+=== repeated_type_names
+forward: struct X;
+after: compiles
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+template <class T, class U> struct Pair;
+using Level0 = X;
+using Level1 = Pair<Level0, Level0>;
+using Level2 = Pair<Level1, Level1>;
+using Level3 = Pair<Level2, Level2>;
+using Level4 = Pair<Level3, Level3>;
+using Level5 = Pair<Level4, Level4>;
+struct Client {
+  // warn: use forward declaration instead of including the header for struct 'X'
+  X* object;
+  Level5* nested;
+};
+
+=== template_declared_again
+# The header of X declares the template once more, which changes nothing.
+forward: struct X;
+after: compiles
+--- info.h
+#pragma once
+template <class T> struct Info { static constexpr int size = 1; };
+template <class T> struct Info<T*> { static constexpr int size = 8; };
+template <class T> constexpr int sizeOf(T const&) { return Info<T>::size; }
+--- x.h
+#include "info.h"
+template <class T> struct Info;
+template <class T> constexpr int sizeOf(T const&);
+struct X { int value; };
+--- main.h
+#include "x.h"
+#include "info.h"
+struct Client {
+  // warn: use forward declaration instead of including the header for struct 'X'
+  X* object = nullptr;
+  int size = Info<X*>::size + sizeOf(object);
+};
+
+=== template_named_and_declared_again
+# Nothing instantiates the template yet, so Clang only knows its latest declaration.
+forward: struct X;
+after: compiles
+--- info.h
+#pragma once
+template <class T> struct Info { static constexpr int size = 1; };
+template <class T> struct Info<T*> { static constexpr int size = 8; };
+template <class T> int sizeOf(T const&) { return Info<T>::size; }
+--- x.h
+#include "info.h"
+template <class T> struct Info;
+template <class T> int sizeOf(T const&);
+struct X { int value; };
+--- main.h
+#include "x.h"
+#include "info.h"
+struct Client {
+  // warn: use forward declaration instead of including the header for struct 'X'
+  X* object = nullptr;
+  // warn: use forward declaration instead of including the header for struct 'X'
+  Info<X*>* info = nullptr;
+  int size = sizeOf(object);
+};
+
+=== template_instantiated_by_the_provider
+# Only the header of X instantiates the template, but both would select the same.
+forward: struct X;
+after: compiles
+--- info.h
+#pragma once
+template <class T> struct Info { static constexpr int size = 1; };
+template <class T> struct Info<T*> { static constexpr int size = 8; };
+--- x.h
+#include "info.h"
+struct X { int value; };
+inline constexpr int sizeOfX = Info<X*>::size;
+--- main.h
+#include "x.h"
+#include "info.h"
+struct Client {
+  // warn: use forward declaration instead of including the header for struct 'X'
+  X* object;
+  // warn: use forward declaration instead of including the header for struct 'X'
+  Info<X*>* info;
+};
+
+=== quiet_named_explicit_specialization
+# Nothing uses the class here, but others would get another one.
+forward: struct X;
+after: changes [] { Client client{}; return client.info->size; }() == 8
+--- info.h
+#pragma once
+template <class T> struct Info { static constexpr int size = 1; };
+--- x.h
+#include "info.h"
+struct X { int value; };
+template <> struct Info<X*> { static constexpr int size = 8; };
+--- main.h
+#include "x.h"
+#include "info.h"
+struct Client {
+  X* object;
+  Info<X*>* info;
+};
+
+=== quiet_named_partial_specialization
+forward: struct X;
+after: changes [] { Client client{}; return client.info->size; }() == 8
+--- info.h
+#pragma once
+template <class T> struct Info { static constexpr int size = 1; };
+--- x.h
+#include "info.h"
+struct X { int value; };
+template <class T> struct Info<T*> { static constexpr int size = 8; };
+--- main.h
+#include "x.h"
+#include "info.h"
+struct Client {
+  X* object;
+  Info<X*>* info;
+};
+
+=== quiet_named_specialization_for_another_type
+# The specialization does not even mention X.
+forward: struct X;
+after: changes [] { Client client{}; return client.info->size; }() == 8
+--- info.h
+#pragma once
+template <class T> struct Info { static constexpr int size = 1; };
+--- x.h
+#include "info.h"
+struct X { int value; };
+template <> struct Info<int> { static constexpr int size = 8; };
+--- main.h
+#include "x.h"
+#include "info.h"
+struct Client {
+  X* object;
+  Info<int>* info;
+};
+
+=== quiet_function_of_another_header
+# The code of another header can also change its meaning.
+forward: struct X;
+after: changes get(nullptr) == 1
+--- x.h
+struct X { int value; };
+inline constexpr int pick(X*) { return 1; }
+--- more.h
+struct X;
+inline constexpr int pick(void*) { return 2; }
+inline constexpr int mode(X* object) { return pick(object); }
+--- main.h
+#include "x.h"
+#include "more.h"
+inline constexpr int get(X* object) { return mode(object); }
+
+=== quiet_qualified_call_in_another_header
+forward: struct X;
+after: changes mode() == 1
+--- x.h
+struct X { int value; };
+inline constexpr int pick(X*) { return 1; }
+--- more.h
+struct X;
+inline constexpr int pick(void*) { return 2; }
+inline constexpr int mode() { return ::pick(static_cast<X*>(nullptr)); }
+--- main.h
+#include "x.h"
+#include "more.h"
+struct Client { X* object; };
+
+=== quiet_overload_without_the_class_in_another_header
+forward: struct X;
+after: changes mode() == 1
+--- x.h
+struct X { int value; };
+inline constexpr int pick(int) { return 1; }
+--- more.h
+inline constexpr int pick(long) { return 2; }
+inline constexpr int mode() { return pick(0); }
+--- main.h
+#include "x.h"
+#include "more.h"
+struct Client { X* object; };
+
+=== quiet_template_of_another_header
+forward: struct X;
+after: changes get(nullptr) == 1
+--- x.h
+struct X { int value; };
+inline constexpr int pick(X*) { return 1; }
+--- more.h
+struct X;
+inline constexpr int pick(void*) { return 2; }
+template <class T> constexpr int mode(T* object) { return pick(object); }
+--- main.h
+#include "x.h"
+#include "more.h"
+inline constexpr int get(X* object) { return mode(object); }
+
+=== quiet_template_without_the_class_in_another_header
+forward: struct X;
+after: changes get() == 1
+--- x.h
+struct X { int value; };
+inline constexpr int pick(int) { return 1; }
+--- more.h
+inline constexpr int pick(long) { return 2; }
+template <class T> constexpr int mode(T value) { return pick(value); }
+--- main.h
+#include "x.h"
+#include "more.h"
+struct Client { X* object; };
+inline constexpr int get() { return mode(0); }
+
+=== quiet_member_function_of_another_header
+forward: struct X;
+after: changes Mode{}.get() == 1
+--- x.h
+struct X { int value; };
+inline constexpr int pick(X*) { return 1; }
+--- more.h
+struct X;
+inline constexpr int pick(void*) { return 2; }
+namespace detail { struct Mode { constexpr int get() const { return pick(static_cast<X*>(nullptr)); } }; }
+using detail::Mode;
+--- main.h
+#include "x.h"
+#include "more.h"
+struct Client { X* object; };
+
+=== quiet_constant_of_another_header
+forward: struct X;
+after: changes mode == 1
+--- x.h
+struct X { int value; };
+inline constexpr int pick(X*) { return 1; }
+--- more.h
+struct X;
+inline constexpr int pick(void*) { return 2; }
+inline constexpr int mode = pick(static_cast<X*>(nullptr));
+--- main.h
+#include "x.h"
+#include "more.h"
+struct Client { X* object; };
+
+=== quiet_layout_of_another_header
+forward: struct X;
+after: changes sizeof(Mode) == 1
+--- x.h
+struct X { int value; };
+inline constexpr int pick(X*) { return 1; }
+--- more.h
+struct X;
+inline constexpr int pick(void*) { return 2; }
+struct Mode { char data[pick(static_cast<X*>(nullptr))]; };
+--- main.h
+#include "x.h"
+#include "more.h"
+struct Client { X* object; };
+
+=== quiet_enumerator_of_another_header
+forward: struct X;
+after: changes mode == 1
+--- x.h
+struct X { int value; };
+inline constexpr int pick(X*) { return 1; }
+--- more.h
+struct X;
+inline constexpr int pick(void*) { return 2; }
+enum { mode = pick(static_cast<X*>(nullptr)) };
+--- main.h
+#include "x.h"
+#include "more.h"
+struct Client { X* object; };
+
+=== quiet_noexcept_of_another_header
+forward: struct X;
+after: changes noexcept(mode())
+--- x.h
+struct X { int value; };
+inline constexpr int pick(X*) { return 1; }
+--- more.h
+struct X;
+inline constexpr int pick(void*) { return 2; }
+void mode() noexcept(pick(static_cast<X*>(nullptr)) == 1);
+--- main.h
+#include "x.h"
+#include "more.h"
+struct Client { X* object; };
+
+=== quiet_alias_of_another_header
+forward: struct X;
+after: changes sizeof(Mode) == 1
+--- x.h
+struct X { int value; };
+char deduce(X*);
+--- more.h
+struct X;
+long deduce(void*);
+using Mode = decltype(deduce(static_cast<X*>(nullptr)));
+--- main.h
+#include "x.h"
+#include "more.h"
+struct Client { X* object; };
+
+=== quiet_conversion_in_another_header
+forward: struct X;
+after: changes mode(nullptr) == 1
+--- x.h
+struct Base;
+#include "base.h"
+struct X : Base { };
+--- base.h
+#pragma once
+struct Base { };
+--- more.h
+struct X;
+#include "base.h"
+inline constexpr int select(Base*) { return 1; }
+inline constexpr int select(void*) { return 2; }
+inline constexpr int mode(X* object) { return select(object); }
+--- main.h
+#include "x.h"
+#include "more.h"
+struct Client { X* object; };
+
+=== quiet_macro_value_in_another_header
+# A macro that is undefined later is a parameter of the header.
+forward: struct X;
+after: changes mode() == 1
+--- x.h
+struct X { int value; };
+#define SCALE 1
+--- more.h
+#ifndef SCALE
+#define SCALE 2
+#endif
+inline constexpr int mode() { return SCALE; }
+#undef SCALE
+--- main.h
+#include "x.h"
+#include "more.h"
+struct Client { X* object; };
+
+=== quiet_macro_branch_in_another_header
+forward: struct X;
+after: changes mode() == 1
+--- x.h
+struct X { int value; };
+#define SCALE 1
+--- more.h
+#ifdef SCALE
+inline constexpr int mode() { return 1; }
+#else
+inline constexpr int mode() { return 2; }
+#endif
+#undef SCALE
+--- main.h
+#include "x.h"
+#include "more.h"
+struct Client { X* object; };
+
+=== quiet_specialization_for_another_header
+forward: struct X;
+after: changes [] { Mode mode{}; return mode.info->size; }() == 8
+--- x.h
+#include "info.h"
+struct X { int value; };
+template <> struct Info<int> { static constexpr int size = 8; };
+--- info.h
+#pragma once
+template <class T> struct Info { static constexpr int size = 1; };
+--- more.h
+#include "info.h"
+struct Mode { Info<int>* info; };
+--- main.h
+#include "x.h"
+#include "more.h"
+struct Client { X* object; };
+
+=== other_headers_stay_the_same
+# Both programs contain the same code.
+forward: struct X;
+after: compiles
+--- x.h
+struct X { int value; };
+inline constexpr int pick(X*) { return 1; }
+--- more.h
+struct X;
+inline constexpr int choose(void*) { return 2; }
+inline constexpr int mode(X* object) { return choose(object); }
+template <class T> constexpr int size(T const&) { return sizeof(T); }
+template <class T> struct Holder { T* object; int size = sizeof(T*); };
+struct Other { X* object; Holder<X>* holder; Holder<int> number; explicit(sizeof(X*) == 8) Other(X* other) : object(other) { } };
+#ifndef SCALE
+#define SCALE 2
+#endif
+enum { scale = SCALE };
+#undef SCALE
+--- main.h
+#include "x.h"
+#include "more.h"
+struct Client {
+  // warn: use forward declaration instead of including the header for struct 'X'
+  X* object;
+  Other* other;
+};
+inline int get(int number) { return size(number); }
+
+=== dependent_type_info
+# Nothing instantiates these. The check must survive an owner that is not known yet.
+forward: struct X;
+after: compiles
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+#include <typeinfo>
+struct Client {
+  // warn: use forward declaration instead of including the header for struct 'X'
+  X* object;
+};
+template <class T> auto& member() { return typeid(int T::*); }
+template <class T> auto& value(T thing) { return typeid(thing); }
+template <class T> auto& function() { return typeid(void (T::* const&)()); }
+template <class T> auto& nested() { return typeid(typename T::type*); }
+
+=== dependent_delete
+# The operand can be a pointer or convert to one.
+forward: struct X;
+after: compiles
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+struct Client {
+  // warn: use forward declaration instead of including the header for struct 'X'
+  X* object;
+};
+template <class T> void dispose(T thing) { delete thing; }
+template <class T> void disposeArray(T thing) { ::delete[] thing; }
+template <class T> void disposeMember(T thing) { delete thing.pointer; }
+inline void disposeGeneric() { auto dispose = [](auto thing) { delete thing; }; }
+
+=== long_member_pointers
+# Every kind of type can contain others.
+forward: struct X;
+after: compiles
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+struct Owner { };
+template <class T, class U> struct Pair { };
+using Level0 = Owner;
+using Level1 = Pair<int Level0::*, int Level0::*>;
+using Level2 = Pair<int Level1::*, int Level1::*>;
+using Level3 = Pair<int Level2::*, int Level2::*>;
+using Level4 = Pair<int Level3::*, int Level3::*>;
+using Level5 = Pair<int Level4::*, int Level4::*>;
+using Level6 = Pair<int Level5::*, int Level5::*>;
+using Level7 = Pair<int Level6::*, int Level6::*>;
+using Level8 = Pair<int Level7::*, int Level7::*>;
+using Level9 = Pair<int Level8::*, int Level8::*>;
+using Level10 = Pair<int Level9::*, int Level9::*>;
+using Level11 = Pair<int Level10::*, int Level10::*>;
+using Level12 = Pair<int Level11::*, int Level11::*>;
+using Level13 = Pair<int Level12::*, int Level12::*>;
+using Level14 = Pair<int Level13::*, int Level13::*>;
+using Level15 = Pair<int Level14::*, int Level14::*>;
+using Level16 = Pair<int Level15::*, int Level15::*>;
+using Level17 = Pair<int Level16::*, int Level16::*>;
+using Level18 = Pair<int Level17::*, int Level17::*>;
+using Level19 = Pair<int Level18::*, int Level18::*>;
+using Level20 = Pair<int Level19::*, int Level19::*>;
+using Level21 = Pair<int Level20::*, int Level20::*>;
+using Level22 = Pair<int Level21::*, int Level21::*>;
+using Level23 = Pair<int Level22::*, int Level22::*>;
+using Level24 = Pair<int Level23::*, int Level23::*>;
+using Level25 = Pair<int Level24::*, int Level24::*>;
+using Level26 = Pair<int Level25::*, int Level25::*>;
+using Level27 = Pair<int Level26::*, int Level26::*>;
+using Level28 = Pair<int Level27::*, int Level27::*>;
+using Level29 = Pair<int Level28::*, int Level28::*>;
+using Level30 = Pair<int Level29::*, int Level29::*>;
+using Level31 = Pair<int Level30::*, int Level30::*>;
+using Level32 = Pair<int Level31::*, int Level31::*>;
+using Level33 = Pair<int Level32::*, int Level32::*>;
+using Level34 = Pair<int Level33::*, int Level33::*>;
+using Level35 = Pair<int Level34::*, int Level34::*>;
+using Level36 = Pair<int Level35::*, int Level35::*>;
+using Level37 = Pair<int Level36::*, int Level36::*>;
+using Level38 = Pair<int Level37::*, int Level37::*>;
+using Level39 = Pair<int Level38::*, int Level38::*>;
+using Level40 = Pair<int Level39::*, int Level39::*>;
+struct Client { X* object; Level40* nested; };
+
+=== long_nested_classes
+forward: struct X;
+after: compiles
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+template <class T, class U> struct Pair { struct Inner { }; };
+using Level0 = X;
+using Level1 = Pair<Level0, Level0>::Inner;
+using Level2 = Pair<Level1, Level1>::Inner;
+using Level3 = Pair<Level2, Level2>::Inner;
+using Level4 = Pair<Level3, Level3>::Inner;
+using Level5 = Pair<Level4, Level4>::Inner;
+using Level6 = Pair<Level5, Level5>::Inner;
+using Level7 = Pair<Level6, Level6>::Inner;
+using Level8 = Pair<Level7, Level7>::Inner;
+using Level9 = Pair<Level8, Level8>::Inner;
+using Level10 = Pair<Level9, Level9>::Inner;
+using Level11 = Pair<Level10, Level10>::Inner;
+using Level12 = Pair<Level11, Level11>::Inner;
+using Level13 = Pair<Level12, Level12>::Inner;
+using Level14 = Pair<Level13, Level13>::Inner;
+using Level15 = Pair<Level14, Level14>::Inner;
+using Level16 = Pair<Level15, Level15>::Inner;
+using Level17 = Pair<Level16, Level16>::Inner;
+using Level18 = Pair<Level17, Level17>::Inner;
+using Level19 = Pair<Level18, Level18>::Inner;
+using Level20 = Pair<Level19, Level19>::Inner;
+using Level21 = Pair<Level20, Level20>::Inner;
+using Level22 = Pair<Level21, Level21>::Inner;
+using Level23 = Pair<Level22, Level22>::Inner;
+using Level24 = Pair<Level23, Level23>::Inner;
+using Level25 = Pair<Level24, Level24>::Inner;
+using Level26 = Pair<Level25, Level25>::Inner;
+using Level27 = Pair<Level26, Level26>::Inner;
+using Level28 = Pair<Level27, Level27>::Inner;
+using Level29 = Pair<Level28, Level28>::Inner;
+using Level30 = Pair<Level29, Level29>::Inner;
+using Level31 = Pair<Level30, Level30>::Inner;
+using Level32 = Pair<Level31, Level31>::Inner;
+using Level33 = Pair<Level32, Level32>::Inner;
+using Level34 = Pair<Level33, Level33>::Inner;
+using Level35 = Pair<Level34, Level34>::Inner;
+using Level36 = Pair<Level35, Level35>::Inner;
+using Level37 = Pair<Level36, Level36>::Inner;
+using Level38 = Pair<Level37, Level37>::Inner;
+using Level39 = Pair<Level38, Level38>::Inner;
+using Level40 = Pair<Level39, Level39>::Inner;
+struct Client { X* object; Level40* nested; };
+
+=== long_template_arguments
+forward: struct X;
+after: compiles
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+template <template <class> class T> struct Pair { };
+template <class T, class U> struct Outer { template <class V> struct Inner { }; };
+using Level0 = X;
+using Level1 = Pair<Outer<Level0, Level0>::template Inner>;
+using Level2 = Pair<Outer<Level1, Level1>::template Inner>;
+using Level3 = Pair<Outer<Level2, Level2>::template Inner>;
+using Level4 = Pair<Outer<Level3, Level3>::template Inner>;
+using Level5 = Pair<Outer<Level4, Level4>::template Inner>;
+using Level6 = Pair<Outer<Level5, Level5>::template Inner>;
+using Level7 = Pair<Outer<Level6, Level6>::template Inner>;
+using Level8 = Pair<Outer<Level7, Level7>::template Inner>;
+using Level9 = Pair<Outer<Level8, Level8>::template Inner>;
+using Level10 = Pair<Outer<Level9, Level9>::template Inner>;
+using Level11 = Pair<Outer<Level10, Level10>::template Inner>;
+using Level12 = Pair<Outer<Level11, Level11>::template Inner>;
+using Level13 = Pair<Outer<Level12, Level12>::template Inner>;
+using Level14 = Pair<Outer<Level13, Level13>::template Inner>;
+using Level15 = Pair<Outer<Level14, Level14>::template Inner>;
+using Level16 = Pair<Outer<Level15, Level15>::template Inner>;
+using Level17 = Pair<Outer<Level16, Level16>::template Inner>;
+using Level18 = Pair<Outer<Level17, Level17>::template Inner>;
+using Level19 = Pair<Outer<Level18, Level18>::template Inner>;
+using Level20 = Pair<Outer<Level19, Level19>::template Inner>;
+using Level21 = Pair<Outer<Level20, Level20>::template Inner>;
+using Level22 = Pair<Outer<Level21, Level21>::template Inner>;
+using Level23 = Pair<Outer<Level22, Level22>::template Inner>;
+using Level24 = Pair<Outer<Level23, Level23>::template Inner>;
+using Level25 = Pair<Outer<Level24, Level24>::template Inner>;
+using Level26 = Pair<Outer<Level25, Level25>::template Inner>;
+using Level27 = Pair<Outer<Level26, Level26>::template Inner>;
+using Level28 = Pair<Outer<Level27, Level27>::template Inner>;
+using Level29 = Pair<Outer<Level28, Level28>::template Inner>;
+using Level30 = Pair<Outer<Level29, Level29>::template Inner>;
+using Level31 = Pair<Outer<Level30, Level30>::template Inner>;
+using Level32 = Pair<Outer<Level31, Level31>::template Inner>;
+using Level33 = Pair<Outer<Level32, Level32>::template Inner>;
+using Level34 = Pair<Outer<Level33, Level33>::template Inner>;
+using Level35 = Pair<Outer<Level34, Level34>::template Inner>;
+using Level36 = Pair<Outer<Level35, Level35>::template Inner>;
+using Level37 = Pair<Outer<Level36, Level36>::template Inner>;
+using Level38 = Pair<Outer<Level37, Level37>::template Inner>;
+using Level39 = Pair<Outer<Level38, Level38>::template Inner>;
+using Level40 = Pair<Outer<Level39, Level39>::template Inner>;
+struct Client { X* object; Level40* nested; };
+
+=== long_variable_arguments
+forward: struct X;
+after: compiles
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+template <class T, class U> inline int value = 0;
+template <int* P> struct Pair { };
+using Level0 = X;
+using Level1 = Pair<&value<Level0, Level0>>;
+using Level2 = Pair<&value<Level1, Level1>>;
+using Level3 = Pair<&value<Level2, Level2>>;
+using Level4 = Pair<&value<Level3, Level3>>;
+using Level5 = Pair<&value<Level4, Level4>>;
+using Level6 = Pair<&value<Level5, Level5>>;
+using Level7 = Pair<&value<Level6, Level6>>;
+using Level8 = Pair<&value<Level7, Level7>>;
+using Level9 = Pair<&value<Level8, Level8>>;
+using Level10 = Pair<&value<Level9, Level9>>;
+using Level11 = Pair<&value<Level10, Level10>>;
+using Level12 = Pair<&value<Level11, Level11>>;
+using Level13 = Pair<&value<Level12, Level12>>;
+using Level14 = Pair<&value<Level13, Level13>>;
+using Level15 = Pair<&value<Level14, Level14>>;
+using Level16 = Pair<&value<Level15, Level15>>;
+using Level17 = Pair<&value<Level16, Level16>>;
+using Level18 = Pair<&value<Level17, Level17>>;
+using Level19 = Pair<&value<Level18, Level18>>;
+using Level20 = Pair<&value<Level19, Level19>>;
+using Level21 = Pair<&value<Level20, Level20>>;
+using Level22 = Pair<&value<Level21, Level21>>;
+using Level23 = Pair<&value<Level22, Level22>>;
+using Level24 = Pair<&value<Level23, Level23>>;
+using Level25 = Pair<&value<Level24, Level24>>;
+using Level26 = Pair<&value<Level25, Level25>>;
+using Level27 = Pair<&value<Level26, Level26>>;
+using Level28 = Pair<&value<Level27, Level27>>;
+using Level29 = Pair<&value<Level28, Level28>>;
+using Level30 = Pair<&value<Level29, Level29>>;
+using Level31 = Pair<&value<Level30, Level30>>;
+using Level32 = Pair<&value<Level31, Level31>>;
+using Level33 = Pair<&value<Level32, Level32>>;
+using Level34 = Pair<&value<Level33, Level33>>;
+using Level35 = Pair<&value<Level34, Level34>>;
+using Level36 = Pair<&value<Level35, Level35>>;
+using Level37 = Pair<&value<Level36, Level36>>;
+using Level38 = Pair<&value<Level37, Level37>>;
+using Level39 = Pair<&value<Level38, Level38>>;
+using Level40 = Pair<&value<Level39, Level39>>;
+struct Client { X* object; Level40* nested; };
+
+=== long_enumerations
+forward: struct X;
+after: compiles
+--- x.h
+struct X { int value; };
+--- main.h
+#include "x.h"
+template <class T, class U> struct Pair { enum class Kind { None }; };
+using Level0 = X;
+using Level1 = Pair<Level0, Level0>::Kind;
+using Level2 = Pair<Level1, Level1>::Kind;
+using Level3 = Pair<Level2, Level2>::Kind;
+using Level4 = Pair<Level3, Level3>::Kind;
+using Level5 = Pair<Level4, Level4>::Kind;
+using Level6 = Pair<Level5, Level5>::Kind;
+using Level7 = Pair<Level6, Level6>::Kind;
+using Level8 = Pair<Level7, Level7>::Kind;
+using Level9 = Pair<Level8, Level8>::Kind;
+using Level10 = Pair<Level9, Level9>::Kind;
+using Level11 = Pair<Level10, Level10>::Kind;
+using Level12 = Pair<Level11, Level11>::Kind;
+using Level13 = Pair<Level12, Level12>::Kind;
+using Level14 = Pair<Level13, Level13>::Kind;
+using Level15 = Pair<Level14, Level14>::Kind;
+using Level16 = Pair<Level15, Level15>::Kind;
+using Level17 = Pair<Level16, Level16>::Kind;
+using Level18 = Pair<Level17, Level17>::Kind;
+using Level19 = Pair<Level18, Level18>::Kind;
+using Level20 = Pair<Level19, Level19>::Kind;
+using Level21 = Pair<Level20, Level20>::Kind;
+using Level22 = Pair<Level21, Level21>::Kind;
+using Level23 = Pair<Level22, Level22>::Kind;
+using Level24 = Pair<Level23, Level23>::Kind;
+using Level25 = Pair<Level24, Level24>::Kind;
+using Level26 = Pair<Level25, Level25>::Kind;
+using Level27 = Pair<Level26, Level26>::Kind;
+using Level28 = Pair<Level27, Level27>::Kind;
+using Level29 = Pair<Level28, Level28>::Kind;
+using Level30 = Pair<Level29, Level29>::Kind;
+using Level31 = Pair<Level30, Level30>::Kind;
+using Level32 = Pair<Level31, Level31>::Kind;
+using Level33 = Pair<Level32, Level32>::Kind;
+using Level34 = Pair<Level33, Level33>::Kind;
+using Level35 = Pair<Level34, Level34>::Kind;
+using Level36 = Pair<Level35, Level35>::Kind;
+using Level37 = Pair<Level36, Level36>::Kind;
+using Level38 = Pair<Level37, Level37>::Kind;
+using Level39 = Pair<Level38, Level38>::Kind;
+using Level40 = Pair<Level39, Level39>::Kind;
+struct Client { X* object; Level40* nested; };
+
+=== quiet_std_specialization_in_another_header
+forward: struct X;
+after: changes std::hash<Y>{}(Y{}) == 1
+--- x.h
+struct X { int value; };
+constexpr int pick(X*) { return 1; }
+--- more.h
+#include <functional>
+struct X;
+struct Y { };
+constexpr int pick(void*) { return 2; }
+template <> struct std::hash<Y>
+{
+  constexpr int operator()(Y) const { return pick(static_cast<X*>(nullptr)); }
+};
+--- main.h
+#include "x.h"
+#include "more.h"
+struct Client { X* object; };
+
+=== quiet_std_template_for_another_header
+# The algorithm finds the operator by the class of its argument.
+forward: struct X;
+after: changes find() == 0
+--- y.h
+#pragma once
+struct Base { int value; };
+struct Y : Base { };
+constexpr bool operator==(Base const&, Base const&) { return false; }
+--- x.h
+#include "y.h"
+struct X { int value; };
+constexpr bool operator==(Y const&, Y const&) { return true; }
+--- more.h
+#include "y.h"
+#include <algorithm>
+constexpr int find()
+{
+  Y const items[] = {Y{}};
+  return static_cast<int>(std::find(items, items + 1, Y{}) - items);
+}
+--- main.h
+#include "x.h"
+#include "more.h"
+struct Client { X* object; };
+
+=== header_that_only_the_class_includes
+forward: struct X;
+after: compiles
+--- detail.h
+#pragma once
+struct Registration { Registration(); };
+inline Registration registration;
+--- entries.inc
+inline int ENTRY = 1;
+--- x.h
+#include "detail.h"
+#define ENTRY first
+#include "entries.inc"
+#undef ENTRY
+struct X { int value; };
+--- more.h
+#pragma once
+#include "detail.h"
+#define ENTRY second
+#include "entries.inc"
+#undef ENTRY
+--- main.h
+#include "x.h"
+#include "more.h"
+struct Client
+{
+  X* object; // warn: struct 'X'
+};

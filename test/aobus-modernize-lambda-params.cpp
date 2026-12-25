@@ -21,3 +21,18 @@ auto called = [] [[gnu::noinline]] () { return 1; };
 auto specified = []() mutable noexcept(noexcept(1 + 1)) -> int { return 1; };
 #define NOINLINE [[gnu::noinline]]
 auto hidden = []() NOINLINE { return 1; };
+
+// Another configuration can define the parameter.
+#define DEBUG_PARAMETER
+#define VOID void
+auto conditional = [](DEBUG_PARAMETER) {};
+auto generatedVoid = [](VOID) {};
+// warn: omit empty parameter list '(void)'
+auto cStyle = [](void) {};
+// warn: omit empty parameter list '()'
+auto commented = [](/* none */) {};
+auto configured = [](
+#ifdef CONFIGURED
+                    int value
+#endif
+                  ) {};

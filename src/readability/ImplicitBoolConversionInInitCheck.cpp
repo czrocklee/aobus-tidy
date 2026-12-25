@@ -3,7 +3,7 @@
 
 #include "ImplicitBoolConversionInInitCheck.h"
 
-#include "support/QualifiedNames.h"
+#include "support/LookupIndex.h"
 
 #include <clang-tidy/ClangTidyCheck.h>
 #include <clang-tidy/ClangTidyDiagnosticConsumer.h>
@@ -29,7 +29,7 @@ namespace clang::tidy::aobus
   namespace
   {
     // An operator for the enumeration would replace the built-in comparison. An operator == also provides !=.
-    bool hasComparisonOperator(QualType type, ASTContext const& context)
+    bool hasComparisonOperator(QualType type, ASTContext const& context, LookupIndex& index)
     {
       auto const accepts = [type](NamedDecl const& declaration)
       {
@@ -45,7 +45,7 @@ namespace clang::tidy::aobus
       return llvm::any_of(
         std::array{OO_ExclaimEqual, OO_EqualEqual},
         [&](OverloadedOperatorKind kind)
-        { return hasNamespaceMember(context, context.DeclarationNames.getCXXOperatorName(kind), accepts); });
+        { return index.hasNamespaceMember(context, context.DeclarationNames.getCXXOperatorName(kind), accepts); });
     }
   } // namespace
 
@@ -79,7 +79,9 @@ namespace clang::tidy::aobus
     auto const loc = bareVar->getBeginLoc();
     auto const& sm = *result.SourceManager;
 
-    if (sm.isMacroBodyExpansion(loc) || sm.isInSystemHeader(loc))
+    // A macro can also use one argument both to name the variable and to test it.
+    if (sm.isMacroBodyExpansion(loc) || sm.isInSystemHeader(loc) ||
+        sm.getSpellingLoc(loc) == sm.getSpellingLoc(bareVar->getDecl()->getLocation()))
     {
       return;
     }
@@ -97,7 +99,7 @@ namespace clang::tidy::aobus
     }
 
     if (auto const type = cast->getSubExpr()->getType();
-        type->isEnumeralType() && hasComparisonOperator(type, *result.Context))
+        type->isEnumeralType() && hasComparisonOperator(type, *result.Context, _lookupIndex))
     {
       return;
     }

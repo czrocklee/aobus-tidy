@@ -192,3 +192,26 @@ void proxies(char const* text, char8_t const* utf8)
   (void)File{DerivedIterator{text}, DerivedIterator{text}};
   (void)File{ProxyIterator<char8_t>{utf8}, ProxyIterator<char8_t>{utf8}};
 }
+
+// The template decides which text it handles, so no replacement fits each instantiation.
+template <class Char> std::basic_string<Char> toText(std::filesystem::path const& input) { return input.string<Char>(); }
+template <class Text> std::filesystem::path toPath(Text const& text) { return std::filesystem::path{text}; }
+template <class Text> std::filesystem::path convertToPath(Text const& text) { return text; }
+template <class T> void fixedInTemplate(T value, std::string const& text, std::filesystem::path const& input)
+{
+  // warn: construction from narrow text
+  auto constructed = std::filesystem::path{text};
+  // warn: construction from narrow text
+  std::filesystem::path copied = text;
+  // warn: narrow string conversion
+  auto name = input.string();
+}
+void instantiatePaths(std::filesystem::path const& input)
+{
+  toText<char>(input);
+  toText<wchar_t>(input);
+  toPath(std::string{"a"} + input.c_str());
+  toPath(std::u8string{});
+  convertToPath(std::string(1, 'a'));
+  fixedInTemplate(1, "a", input);
+}

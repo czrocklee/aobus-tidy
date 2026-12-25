@@ -172,6 +172,11 @@ namespace clang::tidy::aobus
     {
       _firstMainFileDeclarationLoc = loc;
     }
+
+    // An include inside a declaration, such as a namespace or a list of enumerators, belongs to it.
+    auto const range = result.SourceManager->getExpansionRange(decl->getSourceRange());
+    llvm::erase_if(_mainFileIncludeLocs,
+                   [range](SourceLocation include) { return range.getBegin() < include && include < range.getEnd(); });
   }
 
   void IncludeConventionCheck::onEndOfTranslationUnit()

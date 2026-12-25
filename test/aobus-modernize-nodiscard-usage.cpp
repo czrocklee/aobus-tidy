@@ -350,3 +350,22 @@ template <class T> struct [[nodiscard]] DeducedView
   decltype((resource)) view;
 };
 static_assert(!std::is_copy_constructible_v<DeducedOwner<int>>);
+
+// A constructor of an owner can be [[nodiscard]] too.
+class [[nodiscard]] ConstructedOwner
+{
+public:
+  [[nodiscard]] explicit ConstructedOwner(int* value);
+  ConstructedOwner(ConstructedOwner const&) = delete;
+  ~ConstructedOwner();
+  // warn: remove [[nodiscard]] from function 'read'
+  [[nodiscard]] int read() const;
+
+private:
+  std::unique_ptr<int> _value;
+};
+struct ConstructedValue
+{
+  // warn: remove [[nodiscard]] from function 'ConstructedValue'
+  [[nodiscard]] explicit ConstructedValue(int value);
+};

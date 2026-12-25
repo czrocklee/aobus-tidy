@@ -20,8 +20,6 @@
 #include <clang/Basic/SourceManager.h>
 #include <llvm/ADT/STLExtras.h>
 
-#include <cstdint>
-
 using clang::ast_matchers::MatchFinder;
 
 namespace clang::tidy::aobus
@@ -41,10 +39,19 @@ namespace clang::tidy::aobus
       return record == nullptr || (isFlatValueAggregate(*record) && record->hasSimpleMoveConstructor());
     }
 
-    bool hasWrittenCount(InitListExpr const& list, std::uint32_t count)
+    // Whether the list writes each element of the array. In std::array<T, 1>{1}, the braces of T{1} can be missing,
+    // but to_array needs them.
+    bool containsWrittenElements(InitListExpr const& list, InitListExpr const& elements)
     {
-      auto const* syntax = list.getSyntacticForm();
-      return list.isExplicit() && (syntax != nullptr ? syntax : &list)->getNumInits() == count;
+      auto const* syntax = list.getSyntacticForm() != nullptr ? list.getSyntacticForm() : &list;
+      return list.isExplicit() && syntax->getNumInits() == elements.getNumInits() &&
+             llvm::all_of(llvm::zip(syntax->inits(), elements.inits()),
+                          [](auto const& pair)
+                          {
+                            auto const& [written, element] = pair;
+                            auto const* fields = dyn_cast<InitListExpr>(element);
+                            return fields == nullptr || fields->isExplicit() || isa<InitListExpr>(written);
+                          });
     }
 
     bool hasExplicitTemplateArgs(TypeLoc const cleanTypeLoc)
@@ -135,7 +142,7 @@ namespace clang::tidy::aobus
     }
 
     // A flattened sequence of fields cannot deduce the bound of T[N] in to_array<T>.
-    if (!hasWrittenCount(*list, elements->getNumInits()) && !hasWrittenCount(*elements, elements->getNumInits()))
+    if (!containsWrittenElements(*list, *elements) && !containsWrittenElements(*elements, *elements))
     {
       return;
     }
@@ -147,7 +154,7 @@ namespace clang::tidy::aobus
     }
 
     // to_array creates the elements before the variable.
-    if (!canTransferElement(args[0].getAsType()) || containsReferenceTo(*variable, *init))
+    if (!canTransferElement(args[0].getAsType()) || containsReferenceTo(*variable, *init) || containsOwnName(*variable))
     {
       return;
     }

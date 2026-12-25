@@ -100,7 +100,8 @@ struct Proxy
 
 Store const& nextStore();
 
-template <class T> bool all(std::vector<T> const& v)
+template<class T>
+bool all(std::vector<T> const& v)
 {
   // warn: use std::ranges::all_of instead of std::ranges::find_if_not == end()
   return std::ranges::find_if_not(v, nonzero) == v.end();
@@ -174,3 +175,150 @@ constexpr Prefix prefix;
 constexpr auto isTwo = [](int value) { return value == 2; };
 static_assert(std::ranges::find_if(prefix, isTwo) == prefix.end());
 static_assert(std::ranges::any_of(prefix, isTwo));
+
+// The free end() can also take an object that the range converts to.
+struct View
+{
+  int const* last;
+};
+constexpr int const* end(View view)
+{
+  return view.last;
+}
+struct Convertible
+{
+  int data[3]{1, 2, 3};
+  constexpr int const* begin() const { return data; }
+  constexpr Prefix::Point end() const { return data + 1; }
+  constexpr operator View() const { return {data + 3}; }
+};
+struct Sentinel
+{
+  int const* last;
+  constexpr Sentinel(struct Wrapped const& range);
+};
+struct Wrapped
+{
+  int data[3]{1, 2, 3};
+  constexpr int const* begin() const { return data; }
+  constexpr Prefix::Point end() const { return data + 1; }
+};
+constexpr Sentinel::Sentinel(Wrapped const& wrapped)
+  : last{wrapped.data + 3}
+{
+}
+constexpr int const* end(Sentinel sentinel)
+{
+  return sentinel.last;
+}
+constexpr Convertible convertible;
+constexpr Wrapped wrapped;
+static_assert(std::ranges::find_if(convertible, isTwo) == convertible.end());
+static_assert(std::ranges::any_of(convertible, isTwo));
+static_assert(std::ranges::find_if(wrapped, isTwo) == wrapped.end());
+static_assert(std::ranges::any_of(wrapped, isTwo));
+
+// Only one of the functions called end() returns the end that the search uses.
+struct Overlaid
+{
+  int data[3]{1, 2, 3};
+  constexpr int const* begin() const { return data; }
+  constexpr int const* end() const { return data + 3; }
+  template<int Size>
+  constexpr int const* end() const
+  {
+    return data + Size;
+  }
+};
+struct Dispatching
+{
+  int data[3]{1, 2, 3};
+  constexpr int const* begin() const { return data; }
+  virtual constexpr int const* end() const { return data + 3; }
+};
+struct Shortened : Dispatching
+{
+  constexpr int const* end() const override { return data + 1; }
+};
+constexpr Overlaid overlaid;
+constexpr Shortened shortened;
+constexpr Dispatching const& dispatching = shortened;
+static_assert(std::ranges::find_if(overlaid, isTwo) == overlaid.end<1>());
+static_assert(!std::ranges::none_of(overlaid, isTwo));
+static_assert(std::ranges::find_if(dispatching, isTwo) != dispatching.Dispatching::end());
+static_assert(!std::ranges::any_of(dispatching, isTwo));
+// warn: use std::ranges::any_of instead of std::ranges::find_if != end()
+static_assert(std::ranges::find_if(overlaid, isTwo) != overlaid.end());
+// warn: use std::ranges::any_of instead of std::ranges::find_if != end()
+static_assert(std::ranges::find_if(overlaid, isTwo) != std::end(overlaid));
+// warn: use std::ranges::none_of instead of std::ranges::find_if == end()
+static_assert(std::ranges::find_if(dispatching, isTwo) == dispatching.end());
+
+// Both forms read the volatile elements up to the first match.
+bool pollStatus(std::vector<int>& registers)
+{
+  auto status = std::views::transform(registers, [](int& value)->int volatile& { return value; });
+  // warn: use std::ranges::any_of instead of std::ranges::find_if != end()
+  return std::ranges::find_if(status, nonzero) != status.end();
+}
+
+// The search prefers a member that returns a sentinel to any free end().
+struct Preferred
+{
+  int data[3]{1, 2, 3};
+  constexpr int const* begin() const { return data; }
+  constexpr int const* end() const { return data + 3; }
+  friend constexpr int const* end(Preferred const& range) { return range.data + 1; }
+};
+struct Mutable
+{
+  int data[3]{1, 2, 3};
+  constexpr int* begin() { return data; }
+  constexpr int* end() { return data + 3; }
+  constexpr int const* begin() const { return data; }
+  constexpr int const* end() const { return data + 1; }
+};
+constexpr Preferred preferred;
+constexpr bool findsInMutable()
+{
+  Mutable range;
+  return std::ranges::find_if(range, isTwo) != std::cend(range);
+}
+static_assert(!findsInMutable());
+
+// An advice for a template must hold for each of its instantiations.
+template<class Range>
+constexpr bool isMissing(Range const& range)
+{
+  return std::ranges::find_if(range, isTwo) == range.end();
+}
+template<class Range>
+constexpr bool isAbsent(Range const& range)
+{
+  // warn: use std::ranges::none_of instead of std::ranges::find_if == end()
+  return std::ranges::find_if(range, isTwo) == range.end();
+}
+static_assert(isMissing(prefix) && !isMissing(preferred) && !isMissing(overlaid));
+static_assert(!isAbsent(preferred) && !isAbsent(overlaid));
+// warn: use std::ranges::any_of instead of std::ranges::find_if != end()
+static_assert(std::ranges::find_if(preferred, isTwo) != preferred.end());
+// warn: use std::ranges::any_of instead of std::ranges::find_if != end()
+static_assert(std::ranges::find_if(preferred, isTwo) != std::cend(preferred));
+
+struct Finder
+{
+  template<class Range, class Predicate>
+  auto operator()(Range const& range, Predicate const&) const
+  {
+    return range.begin();
+  }
+};
+template<class Search>
+bool searches(Values const& values, Search const& search)
+{
+  return search(values, isTwo) == values.end();
+}
+bool searchWithBoth(Values const& values)
+{
+  return searches(values, std::ranges::find_if) || searches(values, Finder{});
+}

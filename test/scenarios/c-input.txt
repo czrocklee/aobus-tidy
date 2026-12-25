@@ -38,5 +38,5 @@ bool ready(int count) {
   return result && list.values[0];
 }
 int main(void) { return read_all(0, 0); }
-// warn at #include: #include directive appears after a declaration
+// warn at #include: #include directive appears after a declaration; keep all includes before declarations [aobus-include-convention]
 #include <stddef.h>

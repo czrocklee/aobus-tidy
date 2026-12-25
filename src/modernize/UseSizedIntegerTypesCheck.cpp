@@ -3,6 +3,8 @@
 
 #include "UseSizedIntegerTypesCheck.h"
 
+#include "support/Declarations.h"
+
 #include <clang-tidy/ClangTidyCheck.h>
 #include <clang/AST/ASTContext.h>
 #include <clang/AST/Attr.h>
@@ -14,6 +16,7 @@
 #include <clang/AST/ExprObjC.h>
 #include <clang/AST/OperationKinds.h>
 #include <clang/AST/RecursiveASTVisitor.h>
+#include <clang/AST/Stmt.h>
 #include <clang/AST/Type.h>
 #include <clang/AST/TypeLoc.h>
 #include <clang/ASTMatchers/ASTMatchFinder.h>
@@ -24,8 +27,10 @@
 #include <clang/Basic/SourceLocation.h>
 #include <clang/Basic/SourceManager.h>
 #include <clang/Basic/TargetInfo.h>
+#include <llvm/ADT/ArrayRef.h>
+#include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/EquivalenceClasses.h>
 #include <llvm/ADT/STLExtras.h>
-#include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/Support/Casting.h>
 
 #include <cstdint>
@@ -69,15 +74,10 @@ namespace clang::tidy::aobus
       if (auto const* parameter = llvm::dyn_cast<ParmVarDecl>(decl); parameter != nullptr)
       {
         auto const* context = parameter->getDeclContext();
-
-        if (llvm::isa<ObjCMethodDecl>(context))
-        {
-          return true;
-        }
-
         function = llvm::dyn_cast<FunctionDecl>(context);
 
-        if (function != nullptr && isFixedOperatorParameter(*function, *parameter))
+        if (llvm::isa<ObjCMethodDecl>(context) || isInFunctionType(*parameter) ||
+            (function != nullptr && isFixedOperatorParameter(*function, *parameter)))
         {
           return true;
         }
@@ -88,157 +88,13 @@ namespace clang::tidy::aobus
         auto const* method = llvm::dyn_cast<CXXMethodDecl>(function);
         // The overridden function is unknown while a base class depends on a template argument.
         return function->isMain() || function->isExternC() ||
-               (method != nullptr && (method->size_overridden_methods() > 0 || method->hasAttr<OverrideAttr>()));
+               (method != nullptr && (method->size_overridden_methods() > 0 || method->hasAttr<OverrideAttr>() ||
+                                      method->hasAttr<FinalAttr>()));
       }
 
       auto const* variable = llvm::dyn_cast<VarDecl>(decl);
       return variable != nullptr && variable->isExternC();
     }
-
-    // RecursiveASTVisitor customization points intentionally shadow its CRTP defaults.
-    struct ExternCUsageVisitor : public RecursiveASTVisitor<ExternCUsageVisitor>
-    {
-      llvm::SmallPtrSetImpl<ValueDecl const*>& arguments;
-
-      explicit ExternCUsageVisitor(llvm::SmallPtrSetImpl<ValueDecl const*>& args)
-        : arguments{args}
-      {
-      }
-
-      bool VisitCallExpr(CallExpr* call)
-      {
-        if (isExternCCall(*call))
-        {
-          for (auto const* argument : call->arguments())
-          {
-            if (auto const* decl = referencedDecl(argument); decl != nullptr)
-            {
-              arguments.insert(decl);
-            }
-          }
-        }
-
-        return true;
-      }
-
-      // The pointer or reference that a C function returns also fixes the type.
-      bool VisitVarDecl(VarDecl* variable)
-      {
-        recordResult(variable, variable->getInit());
-        return true;
-      }
-
-      bool VisitFieldDecl(FieldDecl* field)
-      {
-        recordResult(field, field->getInClassInitializer());
-        return true;
-      }
-
-      bool VisitCXXConstructorDecl(CXXConstructorDecl* constructor)
-      {
-        for (auto const* initializer : constructor->inits())
-        {
-          recordResult(initializer->getAnyMember(), initializer->getInit());
-        }
-
-        return true;
-      }
-
-      bool VisitBinaryOperator(BinaryOperator* binary)
-      {
-        if (binary->getOpcode() == BO_Assign)
-        {
-          recordResult(referencedDecl(binary->getLHS()), binary->getRHS());
-        }
-
-        return true;
-      }
-
-      void recordResult(ValueDecl const* target, Expr const* value)
-      {
-        if (target == nullptr || value == nullptr ||
-            !(target->getType()->isPointerType() || target->getType()->isReferenceType()))
-        {
-          return;
-        }
-
-        value = value->IgnoreParenImpCasts();
-
-        if (auto const* list = llvm::dyn_cast<InitListExpr>(value); list != nullptr && list->getNumInits() == 1)
-        {
-          value = list->getInit(0)->IgnoreParenImpCasts();
-        }
-
-        if (auto const* call = llvm::dyn_cast<CallExpr>(value); call != nullptr && isExternCCall(*call))
-        {
-          arguments.insert(llvm::isa<ParmVarDecl>(target) ? target : llvm::cast<ValueDecl>(target->getCanonicalDecl()));
-        }
-      }
-
-      static bool isExternCCall(CallExpr const& call)
-      {
-        if (auto const* callee = call.getDirectCallee(); callee != nullptr)
-        {
-          return callee->isExternC();
-        }
-
-        // An argument that depends on a template parameter leaves the call unresolved.
-        auto const* overloads = llvm::dyn_cast<OverloadExpr>(call.getCallee()->IgnoreParenImpCasts());
-        return overloads != nullptr && llvm::any_of(overloads->decls(),
-                                                    [](NamedDecl const* declaration)
-                                                    {
-                                                      auto const* function =
-                                                        declaration->getUnderlyingDecl()->getAsFunction();
-                                                      return function != nullptr && function->isExternC();
-                                                    });
-      }
-
-      static ValueDecl const* referencedDecl(Expr const* expr)
-      {
-        if (expr == nullptr)
-        {
-          return nullptr;
-        }
-
-        expr = expr->IgnoreParenCasts();
-
-        if (auto const* declRef = llvm::dyn_cast<DeclRefExpr>(expr); declRef != nullptr)
-        {
-          // A parameter belongs to one declaration, but a variable can have several.
-          auto const* decl = declRef->getDecl();
-          return llvm::isa<ParmVarDecl>(decl) ? decl : llvm::cast<ValueDecl>(decl->getCanonicalDecl());
-        }
-
-        if (auto const* memberExpr = llvm::dyn_cast<MemberExpr>(expr); memberExpr != nullptr)
-        {
-          return llvm::cast<ValueDecl>(memberExpr->getMemberDecl()->getCanonicalDecl());
-        }
-
-        if (auto const* ivarRef = llvm::dyn_cast<ObjCIvarRefExpr>(expr); ivarRef != nullptr)
-        {
-          return ivarRef->getDecl();
-        }
-
-        if (auto const* unOp = llvm::dyn_cast<UnaryOperator>(expr); unOp != nullptr)
-        {
-          return referencedDecl(unOp->getSubExpr());
-        }
-
-        if (auto const* subscript = llvm::dyn_cast<ArraySubscriptExpr>(expr); subscript != nullptr)
-        {
-          return referencedDecl(subscript->getBase());
-        }
-
-        if (auto const* binary = llvm::dyn_cast<BinaryOperator>(expr);
-            binary != nullptr && binary->isAdditiveOp() && binary->getType()->isPointerType())
-        {
-          auto const* left = binary->getLHS();
-          return referencedDecl(left->IgnoreParenImpCasts()->getType()->isIntegerType() ? binary->getRHS() : left);
-        }
-
-        return nullptr;
-      }
-    };
 
     // Whether code that this translation unit does not contain can pass the ivar to a C function.
     bool hasUnknownUses(ObjCIvarDecl const& ivar)
@@ -306,6 +162,300 @@ namespace clang::tidy::aobus
       return builtin.isNull() ? SourceLocation{} : builtin.getBeginLoc();
     }
 
+    // A parameter belongs to one declaration of a function, and a variable can have several.
+    ValueDecl const* representative(ValueDecl const* decl)
+    {
+      auto const* parameter = llvm::dyn_cast_or_null<ParmVarDecl>(decl);
+      auto const* function = parameter != nullptr ? llvm::dyn_cast<FunctionDecl>(parameter->getDeclContext())
+                                                  : llvm::dyn_cast_or_null<FunctionDecl>(decl);
+
+      if (parameter == nullptr)
+      {
+        auto const* pattern = function != nullptr ? function->getTemplateInstantiationPattern() : nullptr;
+        decl = pattern != nullptr ? pattern : decl;
+        return decl != nullptr ? llvm::cast<ValueDecl>(decl->getCanonicalDecl()) : nullptr;
+      }
+
+      if (function == nullptr || parameter->getFunctionScopeDepth() != 0)
+      {
+        return decl;
+      }
+
+      auto const* pattern = function->getTemplateInstantiationPattern();
+      auto const* definition = pattern != nullptr ? pattern : function->getDefinition();
+      function = definition != nullptr ? definition : function->getCanonicalDecl();
+      auto const index = parameter->getFunctionScopeIndex();
+      return index < function->getNumParams() ? function->getParamDecl(index) : decl;
+    }
+
+    // Connects the declarations that a pointer, a reference or a type specifier ties together.
+    //
+    // RecursiveASTVisitor customization points intentionally shadow its CRTP defaults.
+    class ConnectionVisitor : public RecursiveASTVisitor<ConnectionVisitor>
+    {
+    public:
+      explicit ConnectionVisitor(llvm::EquivalenceClasses<ValueDecl const*>& connections)
+        : _connections{connections}
+      {
+      }
+
+      bool VisitCallExpr(CallExpr* call)
+      {
+        if (isExternCCall(*call))
+        {
+          llvm::for_each(call->arguments(), [this](Expr const* argument) { visitExternCArgument(*argument); });
+        }
+        else if (auto const* callee = call->getDirectCallee(); callee != nullptr)
+        {
+          bool const hasObject = llvm::isa<CXXOperatorCallExpr>(call) && llvm::isa<CXXMethodDecl>(callee);
+          connectArguments(*callee, ArrayRef{call->getArgs(), call->getNumArgs()}.drop_front(hasObject ? 1 : 0));
+        }
+
+        return true;
+      }
+
+      bool VisitCXXConstructExpr(CXXConstructExpr* construct)
+      {
+        connectArguments(*construct->getConstructor(), ArrayRef{construct->getArgs(), construct->getNumArgs()});
+        return true;
+      }
+
+      bool VisitDeclaratorDecl(DeclaratorDecl* decl)
+      {
+        // `long left, *right;` has one type specifier.
+        if (auto const location = integerLocation(*decl); location.isValid())
+        {
+          auto const [specifier, isNew] = _specifiers.try_emplace(location, decl);
+
+          if (!isNew)
+          {
+            connect(specifier->second, decl);
+          }
+        }
+
+        return true;
+      }
+
+      bool VisitFunctionDecl(FunctionDecl* function)
+      {
+        if (function->doesThisDeclarationHaveABody())
+        {
+          connectResults(*function, *function->getBody());
+        }
+
+        return true;
+      }
+
+      bool VisitVarDecl(VarDecl* variable)
+      {
+        connectValue(variable, variable->getType(), variable->getInit());
+        return true;
+      }
+
+      bool VisitFieldDecl(FieldDecl* field)
+      {
+        connectValue(field, field->getType(), field->getInClassInitializer());
+        return true;
+      }
+
+      bool VisitCXXConstructorDecl(CXXConstructorDecl* constructor)
+      {
+        for (auto const* initializer : constructor->inits())
+        {
+          if (auto const* field = initializer->getAnyMember(); field != nullptr)
+          {
+            connectValue(field, field->getType(), initializer->getInit());
+          }
+        }
+
+        return true;
+      }
+
+      bool VisitBinaryOperator(BinaryOperator* binary)
+      {
+        if (auto const* target = binary->getLHS(); binary->getOpcode() == BO_Assign)
+        {
+          connectValue(referencedDecl(target), target->getType(), binary->getRHS());
+        }
+
+        return true;
+      }
+
+    private:
+      void connect(ValueDecl const* left, ValueDecl const* right)
+      {
+        left = representative(left);
+        right = representative(right);
+
+        // The type of a template's parameter or result can differ in each specialization.
+        if (!isDependent(left) && !isDependent(right))
+        {
+          _connections.unionSets(left, right);
+        }
+      }
+
+      static bool isDependent(ValueDecl const* decl)
+      {
+        auto const* function = llvm::dyn_cast_or_null<FunctionDecl>(decl);
+        return decl != nullptr &&
+               (function != nullptr ? function->getReturnType() : decl->getType())->isDependentType();
+      }
+
+      // A value converts, but a pointer or a reference needs the same type.
+      void connectValue(ValueDecl const* target, QualType type, Expr const* value)
+      {
+        if (target == nullptr || value == nullptr || !(type->isPointerType() || type->isReferenceType()))
+        {
+          return;
+        }
+
+        value = value->IgnoreParenImpCasts();
+
+        if (auto const* list = llvm::dyn_cast<InitListExpr>(value); list != nullptr && list->getNumInits() == 1)
+        {
+          value = list->getInit(0)->IgnoreParenImpCasts();
+        }
+
+        if (auto const* call = llvm::dyn_cast<CallExpr>(value); call != nullptr)
+        {
+          if (isExternCCall(*call))
+          {
+            connect(target, nullptr);
+          }
+          else if (auto const* callee = representative(call->getDirectCallee()); callee != nullptr)
+          {
+            connect(target, callee);
+
+            // A template can return one of its arguments.
+            if (isDependent(callee))
+            {
+              llvm::for_each(call->arguments(), [&](Expr const* argument) { connectValue(target, type, argument); });
+            }
+          }
+        }
+        else if (auto const* source = llvm::isa<ExplicitCastExpr>(value) ? nullptr : referencedDecl(value);
+                 source != nullptr)
+        {
+          connect(target, source);
+        }
+      }
+
+      void connectArguments(FunctionDecl const& callee, ArrayRef<Expr const*> arguments)
+      {
+        for (auto const& [parameter, argument] : llvm::zip(callee.parameters(), arguments))
+        {
+          connectValue(parameter, parameter->getType(), argument);
+        }
+      }
+
+      void connectResults(FunctionDecl const& function, Stmt const& statement)
+      {
+        if (auto const* result = llvm::dyn_cast<ReturnStmt>(&statement); result != nullptr)
+        {
+          connectValue(&function, function.getReturnType(), result->getRetValue());
+        }
+
+        for (auto const* child : statement.children())
+        {
+          if (child != nullptr && !llvm::isa<LambdaExpr, BlockExpr>(child))
+          {
+            connectResults(function, *child);
+          }
+        }
+      }
+
+      void visitExternCArgument(Expr const& argument)
+      {
+        auto const* value = argument.IgnoreUnlessSpelledInSource();
+
+        // +[](int value) {} is a function pointer.
+        if (auto const* unary = llvm::dyn_cast<UnaryOperator>(value); unary != nullptr && unary->getOpcode() == UO_Plus)
+        {
+          value = unary->getSubExpr()->IgnoreUnlessSpelledInSource();
+        }
+
+        auto const* lambda = llvm::dyn_cast<LambdaExpr>(value);
+
+        if (auto const* decl = lambda != nullptr ? lambda->getCallOperator() : referencedDecl(&argument);
+            decl != nullptr)
+        {
+          connect(decl, nullptr);
+
+          // The C function also fixes the parameters of a callback.
+          if (auto const* function = llvm::dyn_cast<FunctionDecl>(decl); function != nullptr)
+          {
+            llvm::for_each(
+              function->parameters(), [this](ParmVarDecl const* parameter) { connect(parameter, nullptr); });
+          }
+        }
+      }
+
+      static bool isExternCCall(CallExpr const& call)
+      {
+        if (auto const* callee = call.getDirectCallee(); callee != nullptr)
+        {
+          return callee->isExternC();
+        }
+
+        // An argument that depends on a template parameter leaves the call unresolved.
+        auto const* overloads = llvm::dyn_cast<OverloadExpr>(call.getCallee()->IgnoreParenImpCasts());
+        return overloads != nullptr && llvm::any_of(overloads->decls(),
+                                                    [](NamedDecl const* declaration)
+                                                    {
+                                                      auto const* function =
+                                                        declaration->getUnderlyingDecl()->getAsFunction();
+                                                      return function != nullptr && function->isExternC();
+                                                    });
+      }
+
+      static ValueDecl const* referencedDecl(Expr const* expr)
+      {
+        if (expr == nullptr)
+        {
+          return nullptr;
+        }
+
+        expr = expr->IgnoreParenCasts();
+
+        if (auto const* declRef = llvm::dyn_cast<DeclRefExpr>(expr); declRef != nullptr)
+        {
+          return declRef->getDecl();
+        }
+
+        if (auto const* memberExpr = llvm::dyn_cast<MemberExpr>(expr); memberExpr != nullptr)
+        {
+          return memberExpr->getMemberDecl();
+        }
+
+        if (auto const* ivarRef = llvm::dyn_cast<ObjCIvarRefExpr>(expr); ivarRef != nullptr)
+        {
+          return ivarRef->getDecl();
+        }
+
+        if (auto const* unOp = llvm::dyn_cast<UnaryOperator>(expr); unOp != nullptr)
+        {
+          return referencedDecl(unOp->getSubExpr());
+        }
+
+        if (auto const* subscript = llvm::dyn_cast<ArraySubscriptExpr>(expr); subscript != nullptr)
+        {
+          return referencedDecl(subscript->getBase());
+        }
+
+        if (auto const* binary = llvm::dyn_cast<BinaryOperator>(expr);
+            binary != nullptr && binary->isAdditiveOp() && binary->getType()->isPointerType())
+        {
+          auto const* left = binary->getLHS();
+          return referencedDecl(left->IgnoreParenImpCasts()->getType()->isIntegerType() ? binary->getRHS() : left);
+        }
+
+        return nullptr;
+      }
+
+      llvm::EquivalenceClasses<ValueDecl const*>& _connections;
+      llvm::DenseMap<SourceLocation, ValueDecl const*> _specifiers;
+    };
+
     struct FixedWidthType final
     {
       std::string name;
@@ -347,17 +497,17 @@ namespace clang::tidy::aobus
     }
   } // namespace
 
-  bool UseSizedIntegerTypesCheck::isPassedToExternC(ValueDecl const& decl)
+  bool UseSizedIntegerTypesCheck::isConnectedToExternC(ValueDecl const& decl)
   {
     if (auto const* ivar = llvm::dyn_cast<ObjCIvarDecl>(&decl); ivar != nullptr && hasUnknownUses(*ivar))
     {
       return true;
     }
 
-    if (!_hasExternCArguments)
+    if (!_hasConnections)
     {
-      auto& context = decl.getASTContext();
-      auto visitor = ExternCUsageVisitor{_externCArguments};
+      auto const& context = decl.getASTContext();
+      auto visitor = ConnectionVisitor{_connections};
 
       for (auto* declaration : context.getTranslationUnitDecl()->decls())
       {
@@ -367,46 +517,10 @@ namespace clang::tidy::aobus
         }
       }
 
-      for (auto const* argument : _externCArguments)
-      {
-        if (auto const* declarator = llvm::dyn_cast<DeclaratorDecl>(argument); declarator != nullptr)
-        {
-          _externCTypes.insert(integerLocation(*declarator));
-        }
-      }
-
-      _hasExternCArguments = true;
+      _hasConnections = true;
     }
 
-    auto const* argument = &decl;
-
-    if (auto const* parameter = llvm::dyn_cast<ParmVarDecl>(&decl); parameter != nullptr)
-    {
-      // Redeclarations have distinct parameter nodes; the body references the definition's parameters.
-      auto const* function = llvm::dyn_cast<FunctionDecl>(parameter->getDeclContext());
-      auto const* definition = function != nullptr ? function->getDefinition() : nullptr;
-
-      if (auto const index = parameter->getFunctionScopeIndex();
-          definition != nullptr && parameter->getFunctionScopeDepth() == 0 && index < definition->getNumParams())
-      {
-        argument = definition->getParamDecl(index);
-      }
-    }
-    else
-    {
-      argument = llvm::cast<ValueDecl>(decl.getCanonicalDecl());
-    }
-
-    auto const* declarator = llvm::dyn_cast<DeclaratorDecl>(&decl);
-    auto const location = declarator != nullptr ? integerLocation(*declarator) : SourceLocation{};
-    return _externCArguments.contains(argument) || (location.isValid() && _externCTypes.contains(location));
-  }
-
-  void UseSizedIntegerTypesCheck::onEndOfTranslationUnit()
-  {
-    _externCArguments.clear();
-    _externCTypes.clear();
-    _hasExternCArguments = false;
+    return _connections.isEquivalent(nullptr, representative(&decl));
   }
 
   void UseSizedIntegerTypesCheck::check(MatchFinder::MatchResult const& result)
@@ -444,7 +558,7 @@ namespace clang::tidy::aobus
     }
 
     // The template itself shows how it uses its variables.
-    if (decl != nullptr && (hasFixedInterface(decl) || isPassedToExternC(*decl) ||
+    if (decl != nullptr && (hasFixedInterface(decl) || isConnectedToExternC(*decl) ||
                             !match(isInstantiated(), *decl, *result.Context).empty()))
     {
       return;

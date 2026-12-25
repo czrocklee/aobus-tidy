@@ -64,3 +64,32 @@ inline void skipped(char const* text) { (void)std::filesystem::path{text}; }
 #include <filesystem>
 #include "skip\x.h"
 #include "skip/x.h"
+
+=== source_root_is_a_link
+# The compiler sees the directory itself.
+option: SourceRoots=["@DIR@/link"]
+option: ExcludedPathPattern=excluded/.*
+link: link -> app
+main: app/excluded/main.cpp
+--- app/excluded/main.cpp
+#include <filesystem>
+std::filesystem::path make(char const* text) { return std::filesystem::path{text}; }
+
+=== source_root_contains_the_link
+# The file outside the root is the same file.
+option: SourceRoots=["@DIR@/app"]
+option: ExcludedPathPattern=excluded/.*
+link: link -> app
+main: link/included/main.cpp
+--- app/included/main.cpp
+#include <filesystem>
+// warn at std::filesystem::path{: construction from narrow text
+std::filesystem::path make(char const* text) { return std::filesystem::path{text}; }
+
+=== posix_root_with_two_slashes
+option: SourceRoots=["/@DIR@/App"]
+option: ExcludedPathPattern=Excluded/.*
+main: App/Excluded/main.cpp
+--- App/Excluded/main.cpp
+#include <filesystem>
+std::filesystem::path make(char const* text) { return std::filesystem::path{text}; }

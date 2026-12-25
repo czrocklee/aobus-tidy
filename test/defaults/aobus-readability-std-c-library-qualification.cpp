@@ -72,9 +72,12 @@ std::size_t imported(char const* text)
 void overloads(float narrow, double wide, int whole)
 {
   // The std:: overload returns float, so the replacement can change the type and the value.
+  // libc++ also declares it in the global namespace.
+#ifndef _LIBCPP_VERSION
   static_assert(sizeof(::sqrt(narrow)) >= sizeof(std::sqrt(narrow)) && sizeof(std::sqrt(narrow)) == sizeof(float));
   (void)::sqrt(narrow);
   (void)::abs(-2.5);
+#endif
   // warn: C standard library function 'sqrt' should use 'std::sqrt'
   (void)::sqrt(wide);
   // warn: C standard library function 'abs' should use 'std::abs'

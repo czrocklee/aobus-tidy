@@ -5,12 +5,14 @@
 Each `=== name` case lists settings, then `--- path` files. `// warn:` markers
 work as in verify.py, in every file, and headers are reported too. `forward:`
 replaces the include of x.h in the main file, applying the advice of
-aobus-strict-forward-declaration, and `after:` states whether the result still
-compiles. `invalid:` expects one message about the configuration, given as its
+aobus-strict-forward-declaration, and `after:` states whether the result `compiles`
+or `breaks`. With `after: changes <condition>`, it compiles, but the constant
+expression is no longer true. `invalid:` expects one message about the configuration, given as its
 level and a fragment of its text. Only an `error: ` makes clang-tidy fail. The
 markers apply in either case. `unterminated:` names a file without a final newline,
-and `newline: cr` ends the lines of every file as in classic Mac OS. `@DIR@` stands
-for the directory of the case in flags, options and files.
+and `newline: cr` ends the lines of every file as in classic Mac OS. `first:` expects
+a message at the first line of the main file, which a marker would change. `@DIR@`
+stands for the directory of the case in flags, options and files.
 `checks:` runs other checks than the one that names the file. The markers then
 see each message with its check name, as in `message [aobus-license-header]`.
 """
@@ -40,6 +42,7 @@ SETTINGS = {
     "newline",
     "invalid",
     "checks",
+    "first",
 }
 
 
@@ -82,9 +85,8 @@ def write(case: Case, root: Path) -> Path:
         newline = "\r" if case.get("newline") == "cr" else "\n"
         end = "" if name in case.settings.get("unterminated", []) else newline
         text = newline.join(lines) + end
-        path.write_text(
-            text.replace("@DIR@", root.as_posix()), encoding="utf-8", newline=""
-        )
+        # Path.write_text() can keep the line endings only since Python 3.10.
+        path.write_bytes(text.replace("@DIR@", root.as_posix()).encode("utf-8"))
     for link in case.settings.get("link", []):
         name, _, target = link.partition(" -> ")
         (root / name).parent.mkdir(parents=True, exist_ok=True)
@@ -109,7 +111,10 @@ def tidy_run(
         "-xc++",
         f"-std=c++{case.get('std', '23')}",
         *(f"-isystem{path}" for path in includes),
-        *shlex.split(case.get("flags").replace("@DIR@", root.as_posix())),
+        *(
+            flag.replace("@DIR@", root.as_posix())
+            for flag in shlex.split(case.get("flags"))
+        ),
     ]
     result = subprocess.run(
         command, check=False, text=True, capture_output=True, timeout=120
@@ -117,8 +122,9 @@ def tidy_run(
     return result.returncode, result.stdout + result.stderr
 
 
-def case_markers(case: Case, root: Path) -> dict[tuple[Path, int], Marker]:
-    return {
+def case_markers(case: Case, root: Path, main: Path) -> dict[tuple[Path, int], Marker]:
+    first = case.get("first")
+    return ({(main, 1): Marker(first)} if first else {}) | {
         ((root / name).resolve(), line): marker
         for name, lines in case.files.items()
         for line, marker in expected_warnings(lines).items()
@@ -126,7 +132,8 @@ def case_markers(case: Case, root: Path) -> dict[tuple[Path, int], Marker]:
 
 
 def check(case: Case) -> list[str]:
-    with tempfile.TemporaryDirectory() as directory:
+    # The space shows which part of a check or of this script splits paths.
+    with tempfile.TemporaryDirectory(prefix="aobus tidy ") as directory:
         root = Path(directory).resolve()
         main = write(case, root)
         options = {}
@@ -152,12 +159,17 @@ def check(case: Case) -> list[str]:
                 )
         elif code:
             problems.append(f"did not compile:\n{output}")
-        markers = case_markers(case, root)
+        markers = case_markers(case, root, main)
         for line in lines:
             match = re.fullmatch(
                 r"(?:(.+):(\d+):(\d+): )?warning: (.*) \[([^]]+)\]", line
             )
             if match is None:
+                # Below a message, clang-tidy repeats the source line after its number.
+                if re.search(r"\b(warning|error): ", line) and not re.match(
+                    r"\s*\d+ \|", line
+                ):
+                    problems.append(f"unexpected: {line}")
                 continue
             path = Path(match[1]).resolve() if match[1] else root
             marker = markers.pop((path, int(match[2] or 0)), None)
@@ -184,11 +196,16 @@ def check_forward(case: Case, root: Path, main: Path) -> list[str]:
     include = '#include "x.h"\n'
     if text.count(include) != 1:
         return [f"'forward' needs exactly one {include.strip()}"]
-    if case.get("after") not in {"compiles", "breaks"}:
-        return ["'forward' needs 'after: compiles' or 'after: breaks'"]
+    outcome, _, condition = case.get("after").partition(" ")
+    if outcome not in {"compiles", "breaks", "changes"} or (
+        bool(condition) != (outcome == "changes")
+    ):
+        return ["'forward' needs 'after: compiles', 'breaks' or 'changes <condition>'"]
 
-    def compile_with(replacement: str) -> tuple[bool, str]:
-        main.write_text(text.replace(include, replacement), encoding="utf-8")
+    def compile_with(replacement: str, assertion: str = "") -> tuple[bool, str]:
+        main.write_text(
+            text.replace(include, replacement) + assertion, encoding="utf-8"
+        )
         # Any registered check will do: clang-tidy reports compiler errors regardless.
         code, output = tidy_run(case, root, main, "-*,aobus-license-header", {})
         return code == 0, output
@@ -199,11 +216,23 @@ def check_forward(case: Case, root: Path, main: Path) -> list[str]:
     if not is_same_class:
         return [f"'forward' does not declare the class of x.h:\n{output}"]
     compiles, output = compile_with(forward)
-    if compiles == (case.get("after") == "compiles"):
+    if compiles != (outcome != "breaks"):
+        return [
+            f"the forward declaration {'compiles' if compiles else 'breaks'}:\n{output}"
+        ]
+    if outcome != "changes":
         return []
-    return [
-        f"the forward declaration {'compiles' if compiles else 'breaks'}:\n{output}"
-    ]
+    assertion = f"static_assert({condition});\n"
+    was_true, output = compile_with(include, assertion)
+    if not was_true:
+        return [f"the condition is not true with x.h:\n{output}"]
+    is_true, output = compile_with(forward, assertion)
+    # Another error would not show that the meaning changes.
+    if is_true or output.count("error: ") != output.count(
+        "error: static assertion failed"
+    ):
+        return [f"the forward declaration does not change the condition:\n{output}"]
+    return []
 
 
 tidy, plugin, cases_file, *includes = sys.argv[1:]

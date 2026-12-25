@@ -11,6 +11,7 @@ TYPES = [
     *("T", "T const&", "T&&", "T*", "T const*", "T&"),
     *("std::initializer_list<T>", "std::initializer_list<X>"),
     *("X", "X const&", "Y", "W<T>", "W<T> const&", "..."),
+    *("W<T const>", "W<T&> const&", "W<T*>", "T (&)[2]", "T const (&)[2]"),
 ]
 SECOND_TYPES = ["U", "U const&", "U", "U*"]
 MEMBER_TEMPLATE_TYPES = ["V", "V&&", "V const&", "V*"]
@@ -19,13 +20,18 @@ CONSTRAINTS = ["", "", "", " requires (sizeof(T) > 4)", " requires (sizeof(T) > 
 GUIDE_TYPES = [
     *("X", "X const&", "T", "T const&", "T&&", "T*", "T const*", "T&"),
     *("std::initializer_list<T>", "W<T>"),
+    *("W<T const>", "W<T&> const&", "T const (&)[2]"),
 ]
 PLAIN_GUIDE_TYPES = ["X", "X const&", "Y", "std::initializer_list<X>", "X&&"]
 ARGUMENTS = [
     *("x", "X{}", "cx", "std::move(x)", "&x", "&cx", "{x}"),
     *("y", "Y{}", "z", "wx"),
+    *("xs", "cxs", "wcx", "wrx", "wpx"),
 ]
-SPECIALIZATIONS = ["X", "X", "Y", "X*", "W<X>", "X const*", "Z"]
+SPECIALIZATIONS = [
+    *("X", "X", "X", "Y", "X*", "W<X>", "X const*", "Z"),
+    *("X const", "X&", "X const&", "X&&", "X[2]", "X const[2]"),
+]
 FORMS = [
     *("C{} v{{{}}};", "C{} v{{{}}};", "C{} v({});", "C{} v = {{{}}};"),
     *("auto v = C{}{{{}}};", "auto v = C{}({});"),
@@ -42,6 +48,8 @@ class CtadBatch(RewriteBatch):
 struct X { int v; }; struct Y { Y(X); Y(); }; struct Z : X { };
 template<class T> struct W { W(); W(T); };
 inline X x; inline X const cx{}; inline Y y; inline Z z; inline W<X> wx;
+inline X xs[2]{}; inline X const cxs[2]{};
+inline W<X const> wcx{cx}; inline W<X&> wrx{x}; inline W<X*> wpx;
 """
 
     def join(self, choices: list[str], count: int) -> str:

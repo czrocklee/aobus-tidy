@@ -11,7 +11,6 @@
 #include <clang-tidy/utils/OptionsUtils.h>
 #include <clang/AST/Decl.h>
 #include <clang/AST/Expr.h>
-#include <clang/AST/ExprCXX.h>
 #include <clang/AST/Stmt.h>
 #include <clang/AST/Type.h>
 #include <clang/ASTMatchers/ASTMatchFinder.h>
@@ -72,29 +71,25 @@ namespace clang::tidy::aobus
     bool isTaskFactoryCall(Expr const& source, Expr const& instantiated, ArrayRef<StringRef> taskTypes)
     {
       auto const* call = dyn_cast<CallExpr>(&source);
-      auto const* lookup = call != nullptr ? dyn_cast<OverloadExpr>(call->getCallee()->IgnoreParenImpCasts()) : nullptr;
       auto const* resolved = dyn_cast<CallExpr>(&instantiated);
       auto const* target = resolved != nullptr ? resolved->getDirectCallee() : nullptr;
 
-      if (lookup == nullptr || target == nullptr)
+      if (call == nullptr || target == nullptr)
       {
         return false;
       }
 
-      // A callable parameter or an overload found only by ADL is not a source contract.
+      // A callable parameter, an overload found only by ADL or an overload set that also has functions with other
+      // results is not a source contract.
       auto const& callee = function_naming::sourceFunctionDeclaration(*target);
-
-      if (function_naming::matchedTypeName(callee.getReturnType(), taskTypes).empty())
-      {
-        return false;
-      }
-
-      return std::ranges::any_of(lookup->decls(),
-                                 [&callee](NamedDecl const* candidate)
-                                 {
-                                   auto const* function = candidate->getUnderlyingDecl()->getAsFunction();
-                                   return function != nullptr && function->getCanonicalDecl() == &callee;
-                                 });
+      auto const candidates = function_naming::callCandidates(*call).functions;
+      return std::ranges::any_of(candidates,
+                                 [&callee](FunctionDecl const* function)
+                                 { return function->getCanonicalDecl() == &callee; }) &&
+             std::ranges::all_of(
+               candidates,
+               [taskTypes](FunctionDecl const* function)
+               { return !function_naming::matchedTypeName(function->getReturnType(), taskTypes).empty(); });
     }
 
     bool hasTaskContract(FunctionDecl const& source, FunctionDecl const& function, ArrayRef<StringRef> taskTypes)

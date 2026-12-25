@@ -303,11 +303,15 @@ namespace clang::tidy::aobus
   void ExplicitPathConversionCheck::registerMatchers(MatchFinder* finder)
   {
     auto const path = cxxRecordDecl(hasName("::std::filesystem::path"));
-    finder->addMatcher(cxxMemberCallExpr(callee(cxxMethodDecl(hasAnyName("string", "generic_string"), ofClass(path))))
-                         .bind("pathStringCall"),
-                       this);
+    // A template that depends on the text type serves other types too. What does not depend on it is also in the
+    // template itself.
+    auto const inSource = unless(isInTemplateInstantiation());
     finder->addMatcher(
-      cxxConstructExpr(hasDeclaration(cxxConstructorDecl(ofClass(path)))).bind("pathConstruction"), this);
+      cxxMemberCallExpr(callee(cxxMethodDecl(hasAnyName("string", "generic_string"), ofClass(path))), inSource)
+        .bind("pathStringCall"),
+      this);
+    finder->addMatcher(
+      cxxConstructExpr(hasDeclaration(cxxConstructorDecl(ofClass(path))), inSource).bind("pathConstruction"), this);
   }
 
   void ExplicitPathConversionCheck::check(MatchFinder::MatchResult const& result)

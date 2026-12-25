@@ -215,7 +215,7 @@ namespace clang::tidy::aobus::function_naming
                [&](CXXBaseSpecifier const& base)
                {
                  if (auto const specialization = specializationOf(base.getType());
-                     isNamed(specialization, {"winrt::implements"}) &&
+                     isNamed(specialization, {"winrt::implements"}) && !specialization.arguments.empty() &&
                      llvm::any_of(specialization.arguments.drop_front(),
                                   [&](TemplateArgument const& argument)
                                   { return hasWinrtInterfaceInTemplateArgument(argument, interfaces, elementType); }))
@@ -304,6 +304,34 @@ namespace clang::tidy::aobus::function_naming
                elementType);
     }
 
+    // Whether the type is a coroutine handle or can stand for one in a template.
+    bool isCoroutineHandle(QualType type)
+    {
+      type = type.getNonReferenceType();
+
+      if (auto const* expansion = type->getAs<PackExpansionType>(); expansion != nullptr)
+      {
+        type = expansion->getPattern().getNonReferenceType();
+      }
+
+      return type->isTemplateTypeParmType() || !matchedTypeName(type, {"std::coroutine_handle"}).empty();
+    }
+
+    // Whether the class has a constructor for a coroutine handle.
+    bool canHoldCoroutineHandle(CXXRecordDecl const& record)
+    {
+      return record.hasDefinition() &&
+             llvm::any_of(record.getDefinition()->decls(),
+                          [](Decl const* member)
+                          {
+                            auto const* function = member->getAsFunction();
+                            auto const* constructor = dyn_cast_or_null<CXXConstructorDecl>(function);
+                            return constructor != nullptr && constructor->getNumParams() != 0 &&
+                                   constructor->getMinRequiredArguments() <= 1 &&
+                                   isCoroutineHandle(constructor->getParamDecl(0)->getType());
+                          });
+    }
+
     // Whether a coroutine handle can reach the first parameter. The type can be a template parameter or a pack.
     bool canAcceptCoroutineHandle(CXXMethodDecl const& method)
     {
@@ -312,15 +340,9 @@ namespace clang::tidy::aobus::function_naming
         return method.isVariadic();
       }
 
-      auto type = method.getNonObjectParameter(0)->getType();
-
-      if (auto const* expansion = type->getAs<PackExpansionType>(); expansion != nullptr)
-      {
-        type = expansion->getPattern();
-      }
-
-      return type.getNonReferenceType()->isTemplateTypeParmType() ||
-             !matchedTypeName(type.getNonReferenceType(), {"std::coroutine_handle"}).empty();
+      auto const type = method.getNonObjectParameter(0)->getType();
+      auto const* record = type.getNonReferenceType()->getAsCXXRecordDecl();
+      return isCoroutineHandle(type) || (record != nullptr && canHoldCoroutineHandle(*record));
     }
 
     // The compiler looks for these names in a promise type or an awaiter.
@@ -367,9 +389,10 @@ namespace clang::tidy::aobus::function_naming
     {
       auto const* pattern = function.getPrimaryTemplate();
       pattern = pattern != nullptr ? pattern : function.getDescribedFunctionTemplate();
+      auto const required = isa<CXXMethodDecl>(function) ? 0U : 1U;
       return pattern != nullptr && function.getName() == "get" && !pattern->getTemplateParameters()->empty() &&
              isa<NonTypeTemplateParmDecl>(pattern->getTemplateParameters()->getParam(0)) &&
-             function.getMinRequiredArguments() == (isa<CXXMethodDecl>(function) ? 0U : 1U);
+             function.getMinRequiredExplicitArguments() == required;
     }
 
     bool hasCharacterType(CXXRecordDecl const& record)
@@ -393,11 +416,79 @@ namespace clang::tidy::aobus::function_naming
              hasCharacterType(*method.getParent());
     }
 
-    // The base class exists only after instantiation. It can be a foreign one.
-    bool isOverrideOfDependentBase(CXXMethodDecl const& method)
+    ClassTemplateDecl const* templateOf(CXXRecordDecl const& record)
     {
-      return (method.hasAttr<OverrideAttr>() || method.hasAttr<FinalAttr>()) && method.size_overridden_methods() == 0 &&
-             method.getParent()->hasAnyDependentBases();
+      auto const* partial = dyn_cast<ClassTemplatePartialSpecializationDecl>(&record);
+      return partial != nullptr ? partial->getSpecializedTemplate() : record.getDescribedClassTemplate();
+    }
+
+    // Whether a base class can declare a foreign virtual function of that name. The template arguments of the base
+    // are not known yet, and it can be a template parameter itself.
+    bool canInheritForeign(CXXRecordDecl const& record, DeclarationName name, SourceManager const& sourceManager)
+    {
+      auto const isForeignVirtual = [&](NamedDecl const* member)
+      {
+        auto const* method = dyn_cast<CXXMethodDecl>(member);
+        return method != nullptr && method->isVirtual() && sourceManager.isInSystemHeader(method->getLocation());
+      };
+      return llvm::any_of(
+        record.bases(),
+        [&](CXXBaseSpecifier const& base)
+        {
+          auto const* classTemplate = dyn_cast_or_null<ClassTemplateDecl>(specializationOf(base.getType()).declaration);
+          auto const* known =
+            classTemplate != nullptr ? classTemplate->getTemplatedDecl() : base.getType()->getAsCXXRecordDecl();
+
+          if (known == nullptr || !known->hasDefinition())
+          {
+            return known == nullptr || sourceManager.isInSystemHeader(known->getLocation());
+          }
+
+          known = known->getDefinition();
+          return llvm::any_of(known->lookup(name), isForeignVirtual) || canInheritForeign(*known, name, sourceManager);
+        });
+    }
+
+    // The base class exists only after instantiation. It can be a foreign one.
+    bool canOverrideDependentBase(CXXMethodDecl const& method, SourceManager const& sourceManager)
+    {
+      auto const& record = *method.getParent();
+
+      if (!record.hasAnyDependentBases() || method.size_overridden_methods() != 0 || method.isStatic() ||
+          method.getDescribedFunctionTemplate() != nullptr)
+      {
+        return false;
+      }
+
+      if (method.hasAttr<OverrideAttr>() || method.hasAttr<FinalAttr>())
+      {
+        return true;
+      }
+
+      auto const* classTemplate = templateOf(record);
+      bool isInstantiated = false;
+
+      if (classTemplate != nullptr)
+      {
+        for (auto const* specialization : classTemplate->specializations())
+        {
+          for (auto const* instance : specialization->methods())
+          {
+            if (auto const* pattern = instance->getInstantiatedFromMemberFunction();
+                pattern != nullptr && pattern->getCanonicalDecl() == method.getCanonicalDecl())
+            {
+              isInstantiated = true;
+
+              if (hasForeignOverride(*instance, sourceManager))
+              {
+                return true;
+              }
+            }
+          }
+        }
+      }
+
+      return !isInstantiated && canInheritForeign(record, method.getDeclName(), sourceManager);
     }
 
     // An explicit specialization cannot rename what the primary template declares, and users of
@@ -410,13 +501,33 @@ namespace clang::tidy::aobus::function_naming
       }
 
       auto const* specialization = dyn_cast<ClassTemplateSpecializationDecl>(function.getDeclContext());
-      auto const* primary =
-        specialization != nullptr && specialization->getTemplateSpecializationKind() == TSK_ExplicitSpecialization
-          ? specialization->getSpecializedTemplate()->getTemplatedDecl()->getDefinition()
-          : nullptr;
-      return primary != nullptr &&
-             llvm::any_of(primary->lookup(function.getDeclName()),
+
+      if (specialization == nullptr || specialization->getTemplateSpecializationKind() != TSK_ExplicitSpecialization)
+      {
+        return false;
+      }
+
+      auto const* primary = specialization->getSpecializedTemplate()->getTemplatedDecl()->getDefinition();
+
+      // Without a definition, only the users of the template know its members. A partial specialization often
+      // takes the place of the definition.
+      if (primary == nullptr)
+      {
+        return !isa<ClassTemplatePartialSpecializationDecl>(specialization);
+      }
+
+      return llvm::any_of(primary->lookup(function.getDeclName()),
                           [](NamedDecl const* declaration) { return declaration->getAsFunction() != nullptr; });
+    }
+    bool acceptsArgumentCount(FunctionDecl const& function, CallExpr const& call)
+    {
+      auto const hasPack = [](Expr const* argument) { return isa<PackExpansionExpr>(argument); };
+      auto const isPack = [](ParmVarDecl const* parameter) { return parameter->isParameterPack(); };
+      auto const count = call.getNumArgs();
+      return llvm::any_of(call.arguments(), hasPack) ||
+             (function.getMinRequiredExplicitArguments() <= count &&
+              (count <= function.getNumNonObjectParams() || function.isVariadic() ||
+               llvm::any_of(function.parameters(), isPack)));
     }
   } // namespace
 
@@ -498,9 +609,10 @@ namespace clang::tidy::aobus::function_naming
   {
     auto const* callee = call.getCallee()->IgnoreParenImpCasts();
     auto res = CallCandidates{};
-    auto const append = [&res](NamedDecl const& declaration)
+    auto const append = [&](NamedDecl const& declaration)
     {
-      if (auto const* function = declaration.getUnderlyingDecl()->getAsFunction(); function != nullptr)
+      if (auto const* function = declaration.getUnderlyingDecl()->getAsFunction();
+          function != nullptr && acceptsArgumentCount(*function, call))
       {
         res.functions.push_back(function);
       }
@@ -533,7 +645,7 @@ namespace clang::tidy::aobus::function_naming
     auto const* method = dyn_cast<CXXMethodDecl>(&function);
     return isNamedByPrimaryTemplate(function) || isRangeAccess(function) || isTupleAccess(function) ||
            (method != nullptr &&
-            (hasForeignOverride(*method, sourceManager) || isOverrideOfDependentBase(*method) ||
+            (hasForeignOverride(*method, sourceManager) || canOverrideDependentBase(*method, sourceManager) ||
              isRecursiveAstVisitorCustomization(*method) || isWinrtStandardInterfaceMethod(*method) ||
              isCoroutineCallback(*method) || isCharacterTraitsMethod(*method)));
   }

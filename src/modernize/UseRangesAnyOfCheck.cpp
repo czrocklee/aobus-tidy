@@ -4,11 +4,16 @@
 #include "UseRangesAnyOfCheck.h"
 
 #include "AlgorithmHelpers.h"
+#include "support/Instantiations.h"
 
+#include <clang/AST/ASTContext.h>
 #include <clang/AST/Decl.h>
 #include <clang/AST/Expr.h>
 #include <clang/ASTMatchers/ASTMatchFinder.h>
 #include <clang/ASTMatchers/ASTMatchers.h>
+#include <clang/Basic/LLVM.h>
+
+#include <vector>
 
 using namespace clang::ast_matchers;
 
@@ -30,28 +35,47 @@ namespace clang::tidy::aobus
     algorithm::matchSearchComparisons(*finder, this, operands);
   }
 
+  namespace
+  {
+    StringRef messageFor(BoundNodes const& nodes)
+    {
+      bool const isEqual = nodes.getNodeAs<Expr>("equal") != nullptr;
+
+      if (nodes.getNodeAs<VarDecl>("algorithm")->getName() == "find_if")
+      {
+        return isEqual ? "use std::ranges::none_of instead of std::ranges::find_if == end()"
+                       : "use std::ranges::any_of instead of std::ranges::find_if != end()";
+      }
+
+      return isEqual ? "use std::ranges::all_of instead of std::ranges::find_if_not == end()"
+                     : "use !std::ranges::all_of instead of std::ranges::find_if_not != end()";
+    }
+  } // namespace
+
   void UseRangesAnyOfCheck::check(MatchFinder::MatchResult const& result)
   {
-    auto const* equal = result.Nodes.getNodeAs<Expr>("equal");
-    auto const* comparison = equal != nullptr ? equal : result.Nodes.getNodeAs<Expr>("unequal");
-    auto const source = comparison->getSourceRange();
+    _context = result.Context;
+    _candidates.push_back(result.Nodes);
+  }
 
-    if (!algorithm::isEditable(*comparison, *result.SourceManager) || !algorithm::isEndOfSearchRange(result.Nodes))
+  void UseRangesAnyOfCheck::onEndOfTranslationUnit()
+  {
+    auto findings = std::vector<Finding>{};
+
+    for (auto const& nodes : _candidates)
     {
-      return;
+      auto const& comparison = *algorithm::findComparison(nodes);
+
+      if (algorithm::isEndOfSearchRange(nodes, *_context) &&
+          algorithm::isEditable(comparison, _context->getSourceManager()))
+      {
+        findings.push_back({.expression = &comparison, .message = messageFor(nodes)});
+      }
     }
 
-    if (result.Nodes.getNodeAs<VarDecl>("algorithm")->getName() == "find_if")
-    {
-      diag(source.getBegin(),
-           equal != nullptr ? "use std::ranges::none_of instead of std::ranges::find_if == end()"
-                            : "use std::ranges::any_of instead of std::ranges::find_if != end()");
-    }
-    else
-    {
-      diag(source.getBegin(),
-           equal != nullptr ? "use std::ranges::all_of instead of std::ranges::find_if_not == end()"
-                            : "use !std::ranges::all_of instead of std::ranges::find_if_not != end()");
-    }
+    reportUnanimous(findings,
+                    *_context,
+                    [this](Finding const& finding) { diag(finding.expression->getBeginLoc(), finding.message); });
+    _candidates.clear();
   }
 } // namespace clang::tidy::aobus

@@ -9,6 +9,14 @@
 #include <clang/Basic/LLVM.h>
 #include <clang/Basic/LangOptions.h>
 
+#include <vector>
+
+namespace clang
+{
+  class ASTContext;
+  class VarDecl;
+} // namespace clang
+
 namespace clang::tidy::aobus
 {
   /// Checks initialization style for automatic locals, including redundant wrapping of
@@ -25,5 +33,11 @@ namespace clang::tidy::aobus
     bool isLanguageVersionSupported(LangOptions const& lang) const override { return lang.CPlusPlus17; }
     void registerMatchers(ast_matchers::MatchFinder* finder) override;
     void check(ast_matchers::MatchFinder::MatchResult const& result) override;
+    void onEndOfTranslationUnit() override;
+
+  private:
+    ASTContext* _context = nullptr;
+    // The variables of class types whose declaration could use auto.
+    std::vector<VarDecl const*> _candidates;
   };
 } // namespace clang::tidy::aobus

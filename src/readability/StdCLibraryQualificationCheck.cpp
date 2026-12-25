@@ -4,6 +4,8 @@
 #include "StdCLibraryQualificationCheck.h"
 
 #include "CalleeQualificationHelpers.h"
+#include "semantics/Equivalence.h"
+#include "semantics/QualifiedCall.h"
 
 #include <clang-tidy/ClangTidyCheck.h>
 #include <clang-tidy/ClangTidyDiagnosticConsumer.h>
@@ -51,7 +53,7 @@ namespace clang::tidy::aobus
   void StdCLibraryQualificationCheck::check(MatchFinder::MatchResult const& result)
   {
     auto const* call = result.Nodes.getNodeAs<CallExpr>("call");
-    auto const optCall = externalCall(*call, *result.Context);
+    auto const optCall = externalCall(*call, *result.Context, _lookupIndex);
 
     if (!optCall || optCall->isFoundThroughStd)
     {
@@ -61,14 +63,29 @@ namespace clang::tidy::aobus
     auto const name = optCall->function->getName();
 
     if (!isCStandardLibraryFunction(name) || !isInStandardNamespace(name, getLangOpts()) ||
-        (!_checkedFunctions.empty() && !std::ranges::contains(_checkedFunctions, name)) ||
-        canStdOverloadDiffer(*call, *optCall->function, *result.Context))
+        (!_checkedFunctions.empty() && !std::ranges::contains(_checkedFunctions, name)))
     {
       return;
     }
 
-    diag(optCall->qualifier ? optCall->qualifier.getBeginLoc() : optCall->nameLocation,
-         "C standard library function '%0' should use 'std::%0' via <c...> header")
-      << name;
+    _context = result.Context;
+    _candidates.push_back({.call = call, .callee = *optCall});
+  }
+
+  void StdCLibraryQualificationCheck::onEndOfTranslationUnit()
+  {
+    for (auto const& [call, callee] : _candidates)
+    {
+      if (auto const comparison = compareWithStdCall(*call, *_context);
+          comparison == Equivalence::Same ||
+          (comparison == Equivalence::Unknown && !canStdOverloadDiffer(*call, *callee.function, *_context)))
+      {
+        diag(callee.qualifier ? callee.qualifier.getBeginLoc() : callee.nameLocation,
+             "C standard library function '%0' should use 'std::%0' via <c...> header")
+          << callee.function->getName();
+      }
+    }
+
+    _candidates.clear();
   }
 } // namespace clang::tidy::aobus

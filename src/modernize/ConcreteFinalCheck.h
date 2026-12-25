@@ -15,9 +15,13 @@
 namespace clang
 {
   class CXXRecordDecl;
+  class ConceptSpecializationExpr;
   class Decl;
   class DeclContext;
+  class IdentifierInfo;
   class QualType;
+  class TemplateArgument;
+  class TemplateDecl;
 } // namespace clang
 
 namespace clang::tidy::aobus
@@ -44,11 +48,18 @@ namespace clang::tidy::aobus
 
   private:
     void exempt(QualType type);
+    void exemptConstrained(TemplateDecl const& declaration, ArrayRef<TemplateArgument> arguments);
+    void exemptArguments(ArrayRef<TemplateArgument> arguments);
     void collectBases(CXXRecordDecl const& record);
     void collectNestedBases(DeclContext const& context);
 
     llvm::SmallVector<CXXRecordDecl const*> _candidates;
     llvm::DenseSet<Decl const*> _bases;
+    // The last names of base classes such as Outer<T>::Inner.
+    llvm::DenseSet<IdentifierInfo const*> _dependentNames;
+    llvm::SmallVector<ConceptSpecializationExpr const*> _constraints;
+    // Whether a template asks if its parameter is final.
+    bool _hasDependentQuery = false;
     StringRef const _interfacePrefix;
     StringRef const _baseSuffix;
   };

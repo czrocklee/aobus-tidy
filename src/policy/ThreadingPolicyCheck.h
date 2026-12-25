@@ -3,10 +3,13 @@
 
 #pragma once
 
+#include "support/ConditionalCode.h"
+
 #include <clang-tidy/ClangTidyCheck.h>
 #include <clang-tidy/ClangTidyDiagnosticConsumer.h>
 #include <clang-tidy/ClangTidyOptions.h>
 #include <clang/AST/ASTTypeTraits.h>
+#include <clang/AST/Decl.h>
 #include <clang/ASTMatchers/ASTMatchFinder.h>
 #include <clang/Basic/LLVM.h>
 #include <clang/Basic/LangOptions.h>
@@ -32,8 +35,17 @@ namespace clang::tidy::aobus
     std::optional<TraversalKind> getCheckTraversalKind() const override { return TK_IgnoreUnlessSpelledInSource; }
     void registerMatchers(ast_matchers::MatchFinder* finder) override;
     void check(ast_matchers::MatchFinder::MatchResult const& result) override;
+    void onEndOfTranslationUnit() override;
+
+    void registerPPCallbacks(SourceManager const& sm, Preprocessor* pp, Preprocessor* moduleExpanderPP) override;
 
   private:
+    bool isMentionedLater(VarDecl const& variable);
+    void checkThread(DeclaratorDecl const& declaration, ASTContext const& context);
+
     std::vector<StringRef> const _rules;
+    ConditionalCode _conditionalCode;
+    ASTContext const* _context = nullptr;
+    std::vector<DeclaratorDecl const*> _threads;
   };
 } // namespace clang::tidy::aobus

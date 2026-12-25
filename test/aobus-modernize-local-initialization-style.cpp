@@ -557,3 +557,370 @@ void explicitConstructors()
   // warn: auto exact = Type{...}
   FromPointer exact = 1.5;
 }
+
+// Only direct initialization considers an explicit conversion operator.
+struct Converted;
+struct Converting
+{
+  constexpr explicit operator Converted() &&;
+  constexpr operator long() const { return 1; }
+};
+struct Converted
+{
+  int selected;
+  constexpr Converted(int value) : selected{value} {}
+  constexpr Converted(Converting const&) : selected{1} {}
+};
+constexpr Converting::operator Converted() && { return Converted{2}; }
+constexpr int selectImplicit()
+{
+  Converted converted = Converting{};
+  return converted.selected;
+}
+static_assert(selectImplicit() == 1 && Converted{Converting{}}.selected == 2);
+// A constructor without a template is better than an operator that is one.
+struct GenericSource
+{
+  template <class T> constexpr explicit operator T() const { return T(2); }
+};
+struct Taker
+{
+  int selected;
+  constexpr explicit Taker(int value) : selected{value} {}
+  constexpr Taker(GenericSource const&) : selected{1} {}
+};
+static_assert(Taker{GenericSource{}}.selected == 1);
+void explicitConversions(GenericSource const& source, Converted const& other)
+{
+  Converted converted = Converting{};
+  // warn: auto taker = Type{...}
+  Taker taker = source;
+  // warn: auto copied = Type{...}
+  Converted copied = other;
+}
+
+// A suffix cannot follow a macro at the end of the literal.
+#define SUFFIX "world"
+void joinedLiterals()
+{
+  // warn: auto joined = Type{...}
+  std::string joined("hello " SUFFIX);
+  // warn: prefer standard literals 'auto adjacent = "..."s'
+  std::string adjacent("hello " "world");
+}
+
+// A declaration in any scope can hide the name of a class.
+struct Hidden
+{
+  int value;
+};
+struct HidingMember
+{
+  int Hidden;
+  void method() { struct Hidden hidden{1}; }
+};
+struct HidingBase : HidingMember
+{
+  void inherited() { struct Hidden hidden{1}; }
+};
+void hiddenNames()
+{
+  struct Local
+  {
+    int value;
+  };
+  // warn: auto visible = Type{...}
+  struct Hidden visible{1};
+  {
+    int Local = 0;
+    struct Local local{1};
+  }
+}
+
+struct Wrapped
+{
+  explicit Wrapped(std::string const& name);
+};
+
+// The remaining elements have no initializer in the source.
+void partlyFilled()
+{
+  // warn: auto filled = Type{...}
+  std::array<int, 4> filled = {1, 2};
+}
+
+// Clang does not count reading a constant as a use of it.
+struct Constants
+{
+  static const int first = 1;
+  void use(Constants const& other)
+  {
+    // warn: auto constants = Type{...}
+    std::array<int, 2> constants = {first, 2};
+    // warn: auto members = Type{...}
+    std::array<int, 2> members = {other.first, this->first};
+  }
+};
+
+// Clang does not analyze an argument that depends on the class of 'this'.
+template <class T> struct Holder
+{
+  std::string name;
+  T value;
+  void use()
+  {
+    // warn: auto view = Type{...}
+    Wrapped view(name);
+  }
+};
+template struct Holder<int>;
+
+struct Rounded
+{
+  Rounded(int value);
+};
+struct Rounding
+{
+  Rounded rounded;
+};
+struct Rounds
+{
+  Rounds(Rounded value);
+};
+void narrowingOnTheWay(double number)
+{
+  // Only new braces make a difference to GCC, which rejects narrowing on the way to a class.
+  // warn: auto written = Type{...}
+  Rounding written = {number};
+  // warn: auto added = Type(...)
+  Rounds added(number);
+}
+
+// auto would lose volatile.
+void qualified()
+{
+  volatile Hidden changing{1};
+  // warn: auto fixed = Type{...}
+  const Hidden fixed{1};
+}
+
+// auto cannot name the variable in its own initializer, not even in a type or an unevaluated operand.
+void hiddenSelfReferences()
+{
+  std::array<int, 1> cast{static_cast<decltype(cast)::value_type>(1)};
+  std::array<int, 1> lambda{[] { return static_cast<int>(sizeof(decltype(lambda))); }()};
+  std::array<int, 1> argument{std::integral_constant<int, sizeof(argument)>::value};
+  std::array<int, 1> trait{static_cast<int>(std::is_same_v<decltype(trait), int>)};
+  // warn: use 'auto other = Type{...}'
+  std::array<int, 1> other{1};
+  // warn: use 'auto same = Type{...}'
+  std::array<int, 1> same{static_cast<int>(sizeof(decltype(other)))};
+}
+
+// T() clears the object before the constructors of its members run. T{} leaves that to them.
+struct Unset
+{
+  int value;
+  constexpr Unset() {}
+};
+struct Cleared
+{
+  Unset member;
+};
+static_assert(__builtin_constant_p(Cleared().member.value) && !__builtin_constant_p(Cleared{}.member.value));
+void clearing()
+{
+  // warn: use 'auto cleared = Type(...)'; braces could select another constructor, narrow an argument or leave a member
+  Cleared cleared = Cleared();
+  // warn: use 'auto braced = Type{...}'
+  Cleared braced = Cleared{};
+}
+
+// Braces can deduce another class, and narrow for an inherited constructor.
+template <class T> struct Deduced
+{
+  constexpr Deduced(int) {}
+};
+Deduced(int) -> Deduced<int>;
+Deduced(std::initializer_list<int>) -> Deduced<char>;
+struct Short
+{
+  explicit Short(short);
+};
+struct InheritingShort : Short
+{
+  using Short::Short;
+};
+void otherForms(int count)
+{
+  // warn: use 'auto deduced = Type(...)'
+  Deduced deduced(1);
+  // warn: use 'auto inherited = Type(...)'
+  InheritingShort inherited(count);
+}
+
+// 'auto Value = Value{1}' would refer to the variable instead of the type.
+struct Value
+{
+  using Inner = Value;
+  Value(int);
+};
+template <class T, int N = 1> struct Boxed
+{
+  using Inner = Boxed;
+  Boxed(int);
+};
+namespace space
+{
+  struct Other
+  {
+    Other(int);
+  };
+} // namespace space
+using Alias = Value;
+constexpr int size = 1;
+void sameName()
+{
+  {
+    Value Value{1};
+  }
+  {
+    Alias Alias(1);
+  }
+  {
+    Boxed<int> Boxed{1};
+  }
+  {
+    Boxed<Value> Value{1};
+  }
+  {
+    Boxed<Boxed<Value*>> Value{1};
+  }
+  {
+    Boxed<int, size> size{1};
+  }
+  {
+    Boxed<int, sizeof(Value)> Value{1};
+  }
+  {
+    decltype(Value{1}) Value{1};
+  }
+  {
+    std::vector<Value> Value{1, 2};
+  }
+  {
+    using space::Other;
+    Other Other{1};
+  }
+  {
+    // warn: use 'auto Alias = Type{...}'
+    Value Alias{1};
+  }
+  // A variable cannot stand before '::'.
+  {
+    // warn: use 'auto Value = Type{...}'
+    Value::Inner Value{1};
+  }
+  {
+    // warn: use 'auto Value = Type{...}'
+    ::Value Value{1};
+  }
+  {
+    // warn: use 'auto space = Type{...}'
+    space::Other space{1};
+  }
+  {
+    // warn: use 'auto Other = Type{...}'
+    space::Other Other{1};
+  }
+  {
+    Boxed<Value>::Inner Value{1};
+  }
+}
+
+// Clang replaces such a call by a trap, and declares that function when it first needs it.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wnon-pod-varargs"
+struct Variadic
+{
+  Variadic(...);
+};
+void variadic(std::string const& object)
+{
+  Variadic first(object);
+  Variadic second(1, object);
+  // warn: use 'auto third = Type{...}'
+  Variadic third(1, 2);
+}
+#pragma clang diagnostic pop
+
+struct Leaf
+{
+  int value;
+  constexpr Leaf() : value(42) {}
+  constexpr Leaf(Leaf const&) {}
+};
+struct LeafHolder
+{
+  Leaf leaf;
+};
+constexpr LeafHolder leafSource{};
+struct CopiesLeaf
+{
+  LeafHolder copy = leafSource;
+};
+constexpr bool copiesLeaf()
+{
+  // warn: use 'auto cleared = Type(...)'
+  CopiesLeaf cleared = CopiesLeaf();
+  return cleared.copy.leaf.value == 0;
+}
+static_assert(copiesLeaf());
+
+// Names of templates among the template arguments.
+template<class> struct Element
+{
+};
+template<class Type> constexpr int kSize = sizeof(Type);
+template<class Type> concept Small = sizeof(Type) < 9;
+template<template<class> class Template> struct Applied
+{
+  int count;
+};
+template<auto Value> struct Constant
+{
+  int count;
+};
+template<template<class...> class... Templates> struct Many
+{
+  int count;
+};
+namespace nested
+{
+  template<class> struct Element
+  {
+  };
+} // namespace nested
+void templateNames()
+{
+  {
+    Many<nested::Element, Element> Element{1};
+  }
+  Applied<Element> Element{1};
+  {
+    // warn: auto Element = Type{...}
+    Applied<nested::Element> Element{1};
+  }
+  Constant<kSize<int>> kSize{1};
+  Constant<Small<int>> Small{1};
+  // warn: auto vector = Type{...}
+  Many<std::vector, std::pair> vector{1};
+  // warn: auto applied = Type{...}
+  Applied<nested::Element> applied{1};
+}
+template<class Type>
+void templateNamesInTemplate()
+{
+  Applied<Element> Element{1};
+  Constant<Small<Type>> Small{1};
+}

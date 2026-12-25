@@ -401,3 +401,41 @@ private:
 public:
   inline static int second = next();
 };
+
+// A friend declaration can also introduce the function that the later section names.
+class FriendQueries
+{
+private:
+  friend int helper(FriendQueries const&);
+  int value = 1;
+
+public:
+  using Result = decltype(helper(*static_cast<FriendQueries const*>(nullptr)));
+};
+class DeducedFriend
+{
+private:
+  friend auto secret(DeducedFriend const& object) { return object.value; }
+  int value = 1;
+
+public:
+  int read() const { return secret(*this); }
+};
+class DeducedFriendTemplate
+{
+private:
+  template <class T> friend auto secret(DeducedFriendTemplate const&, T value) { return value; }
+
+public:
+  int read() const { return secret(*this, 1); }
+};
+class LateFriend
+{
+private:
+  friend int helper(LateFriend const&);
+  friend struct Token;
+
+  // warn: 'public' access section appears after 'private'
+public:
+  int read() const { return helper(*this); }
+};

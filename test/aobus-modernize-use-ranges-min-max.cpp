@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <functional>
 #include <iterator>
 #include <vector>
 
@@ -77,7 +78,12 @@ struct Proxy
 };
 Values& next();
 using Table = int[3];
-#define CHECK(value) [&] { int result = value; return result; }()
+#define CHECK(value)                                                                                                   \
+  [&]                                                                                                                  \
+  {                                                                                                                    \
+    int result = value;                                                                                                \
+    return result;                                                                                                     \
+  }()
 #define LOWEST(first, last) *std::min_element(first, last)
 
 void ranges(Series& a, Series& b, Table const& table, std::vector<Text> const& texts, Unknown unknown, Proxy proxy)
@@ -122,9 +128,74 @@ void ranges(Series& a, Series& b, Table const& table, std::vector<Text> const& t
   int const& reference{*std::max_element(a.values.begin(), a.values.end())};
 }
 
-template <class T> int highest(std::vector<T> const& values)
+template<class T>
+int highest(std::vector<T> const& values)
 {
   // Another instantiation could copy a class only to convert it.
   return *std::max_element(values.begin(), values.end());
 }
 template int highest(std::vector<int> const&);
+
+struct Checked
+{
+  bool value;
+  explicit operator bool() const { return value; }
+};
+struct ByExplicitBool
+{
+  Checked operator()(int a, int b) const { return {a < b}; }
+};
+struct ByConst
+{
+  bool operator()(int const& a, int const& b) const { return a < b; }
+  bool operator()(int& a, int& b) const { return a > b; }
+};
+struct ByValue
+{
+  int operator()(int a, int const& b) const { return a < b; }
+};
+Checked checkedLess(int, int);
+
+// ranges::min needs a result that converts to bool, and shows a mutable range to the comparator as such.
+void comparators(Values& v, Values const& constant)
+{
+  int explicitBool = *std::min_element(v.begin(), v.end(), ByExplicitBool{});
+  int explicitFunction = *std::min_element(v.begin(), v.end(), checkedLess);
+  int explicitLambda = *std::min_element(v.begin(), v.end(), [](int a, int b) { return Checked{a < b}; });
+  int explicitGeneric = *std::min_element(v.begin(), v.end(), [](auto a, auto b) { return Checked{a < b}; });
+  int overloaded = *std::min_element(v.cbegin(), v.cend(), ByConst{});
+  int deduced = *std::max_element(v.cbegin(), v.cend(), [](auto& a, auto& b) { return a < b; });
+  // warn: use std::ranges::min instead of dereferencing min_element
+  int byValue = *std::min_element(v.cbegin(), v.cend(), ByValue{});
+  // warn: use std::ranges::max instead of dereferencing max_element
+  int function = *std::max_element(v.cbegin(), v.cend(), less);
+  // warn: use std::ranges::max instead of dereferencing max_element
+  int pointer = *std::max_element(v.cbegin(), v.cend(), &less);
+  // warn: use std::ranges::max instead of dereferencing max_element
+  int standard = *std::max_element(v.cbegin(), v.cend(), std::greater<>{});
+  // warn: use std::ranges::max instead of dereferencing max_element
+  int lambda = *std::max_element(v.cbegin(), v.cend(), [](auto a, auto const& b) { return a < b; });
+  // warn: use std::ranges::min instead of dereferencing min_element
+  int mutableRange = *std::min_element(v.begin(), v.end(), ByConst{});
+  // warn: use std::ranges::min instead of dereferencing min_element
+  int constantRange = *std::min_element(constant.begin(), constant.end(), ByConst{});
+#if __cplusplus >= 202002L
+  auto const project = [](auto& a) { return -a; };
+  int projected = *std::ranges::min_element(v.cbegin(), v.cend(), {}, project);
+  // warn: use std::ranges::min instead of dereferencing min_element
+  int whole = *std::ranges::min_element(v, {}, project);
+  // warn: use std::ranges::min instead of dereferencing min_element
+  int ordinary = *std::ranges::min_element(v.cbegin(), v.cend());
+#endif
+}
+
+// ranges::min reads the elements another number of times.
+void registers(std::array<int volatile, 2>& control, int volatile (&data)[2])
+{
+  int lowest = *std::min_element(control.begin(), control.end());
+  int highest = *std::max_element(std::begin(data), std::end(data));
+#if __cplusplus >= 202002L
+  int whole = *std::ranges::max_element(data);
+  int field = *std::ranges::max_element(control);
+#endif
+}

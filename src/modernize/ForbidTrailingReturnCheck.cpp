@@ -58,6 +58,14 @@ namespace clang::tidy::aobus
 
       bool VisitOverloadExpr(OverloadExpr* overloads)
       {
+        // A template does not select one of the functions yet, but calling a member function needs this.
+        usesFunctionScope |= llvm::any_of(
+          overloads->decls(),
+          [](NamedDecl const* declaration)
+          {
+            auto const* method = dyn_cast_or_null<CXXMethodDecl>(declaration->getUnderlyingDecl()->getAsFunction());
+            return method != nullptr && !method->isStatic();
+          });
         namesClassMember |=
           overloads->getQualifier().getKind() == NestedNameSpecifier::Kind::Null &&
           llvm::any_of(overloads->decls(), [](NamedDecl const* declaration) { return isClassMember(*declaration); });
@@ -81,9 +89,23 @@ namespace clang::tidy::aobus
         auto const* type = loc.getTypePtr();
         NamedDecl const* declaration = nullptr;
 
+        // The visitor also reaches the types in the qualifier.
+        if (loc.getPrefix())
+        {
+          return true;
+        }
+
         if (auto const* alias = dyn_cast<TypedefType>(type); alias != nullptr)
         {
           declaration = alias->getDecl();
+        }
+        else if (auto const* imported = dyn_cast<UsingType>(type); imported != nullptr)
+        {
+          declaration = imported->getDecl();
+        }
+        else if (auto const* unresolved = dyn_cast<UnresolvedUsingType>(type); unresolved != nullptr)
+        {
+          declaration = unresolved->getDecl();
         }
         else if (auto const* tag = dyn_cast<TagType>(type); tag != nullptr)
         {

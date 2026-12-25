@@ -1,0 +1,67 @@
+# SPDX-License-Identifier: MIT
+
+=== overloads_in_the_global_namespace
+# <stdlib.h> imports the C++ overloads of std::abs.
+--- main.cpp
+#include <complex>
+#include <stdlib.h>
+
+void overloads(double value, float narrow, int integer)
+{
+  // warn: C standard library function 'abs' should use 'std::abs'
+  (void)::abs(value);
+  // warn: C standard library function 'abs' should use 'std::abs'
+  (void)::abs(narrow);
+  // warn: C standard library function 'abs' should use 'std::abs'
+  (void)::abs(integer);
+#ifndef _LIBCPP_VERSION
+  (void)::abs(std::complex<double>{value});
+#endif
+}
+
+=== overloads_for_a_braced_argument
+--- main.cpp
+#include <cmath>
+#include <cstdlib>
+
+#include <type_traits>
+
+#ifndef _LIBCPP_VERSION
+// std:: selects the overload for float, and none for an integer. In libc++, :: finds the same overloads.
+auto root = ::sqrt({1.f});
+auto integer = ::sqrt({1});
+auto converted = ::sqrt(1.f);
+static_assert(std::is_same_v<decltype(root), double> && std::is_same_v<decltype(std::sqrt({1.f})), float>);
+#endif
+// warn: C standard library function 'sqrt' should use 'std::sqrt'
+auto exact = ::sqrt({1.0});
+// warn: C standard library function 'sqrt' should use 'std::sqrt'
+auto plain = ::sqrt(1.0);
+// warn: C standard library function 'atoi' should use 'std::atoi'
+auto text = ::atoi({"1"});
+
+=== overloads_without_the_cpp_header
+# The declarations of a C library whose <math.h> does not include <cmath>.
+--- main.cpp
+#include "library.h"
+
+auto root = ::sqrt({1.f});
+auto integer = ::sqrt({1});
+// warn: C standard library function 'sqrt' should use 'std::sqrt'
+auto plain = ::sqrt(1.0);
+// warn: C standard library function 'atoi' should use 'std::atoi'
+auto text = ::atoi({"1"});
+--- library.h
+extern "C" double sqrt(double);
+extern "C" int atoi(char const*);
+
+=== program_overload_in_std
+# Undefined behavior, but some libraries for embedded systems need it.
+--- main.cpp
+#include <cstring>
+
+namespace std
+{
+  long strlen(char const*, int = 0);
+}
+auto length = ::strlen("a");

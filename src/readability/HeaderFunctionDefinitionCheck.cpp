@@ -52,10 +52,26 @@ namespace clang::tidy::aobus
       return method != nullptr && method->getParent()->isLambda();
     }
 
+    // Whether the function is in an unnamed class, so no other declaration can name it.
+    bool isInUnnamedClass(FunctionDecl const& function)
+    {
+      for (auto const* context = function.getDeclContext(); context != nullptr; context = context->getParent())
+      {
+        if (auto const* record = llvm::dyn_cast<CXXRecordDecl>(context);
+            record != nullptr && record->getIdentifier() == nullptr && record->getTypedefNameForAnonDecl() == nullptr)
+        {
+          return true;
+        }
+      }
+
+      return false;
+    }
+
     bool needsVisibleDefinition(FunctionDecl const& function)
     {
       // A local class cannot define its methods elsewhere.
-      if (function.getParentFunctionOrMethod() != nullptr || function.hasAttr<AlwaysInlineAttr>())
+      if (function.getParentFunctionOrMethod() != nullptr || function.hasAttr<AlwaysInlineAttr>() ||
+          isInUnnamedClass(function))
       {
         return true;
       }

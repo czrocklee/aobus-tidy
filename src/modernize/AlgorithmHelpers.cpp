@@ -3,7 +3,8 @@
 
 #include "AlgorithmHelpers.h"
 
-#include "support/QualifiedNames.h"
+#include "semantics/Equivalence.h"
+#include "semantics/RangeAlgorithms.h"
 
 #include <clang/AST/Decl.h>
 #include <clang/AST/DeclBase.h>
@@ -11,9 +12,11 @@
 #include <clang/AST/Expr.h>
 #include <clang/AST/ExprCXX.h>
 #include <clang/AST/OperationKinds.h>
+#include <clang/ASTMatchers/ASTMatchFinder.h>
 #include <clang/ASTMatchers/ASTMatchers.h>
 #include <clang/Basic/LLVM.h>
 #include <clang/Basic/OperatorKinds.h>
+#include <clang/Basic/SourceLocation.h>
 #include <clang/Basic/SourceManager.h>
 
 namespace clang::tidy::aobus::algorithm
@@ -77,25 +80,26 @@ namespace clang::tidy::aobus::algorithm
       return space != nullptr && space->getName() == "ranges" && space->isInStdNamespace();
     }
 
-    Expr const* accessedRange(Expr const& expr, StringRef name, StringRef constName)
+    struct RangeAccess final
+    {
+      Expr const* range = nullptr;
+      NamedDecl const* accessor = nullptr;
+    };
+
+    RangeAccess findAccess(Expr const& expr)
     {
       auto const* call = dyn_cast<CallExpr>(expr.IgnoreUnlessSpelledInSource());
 
       if (call == nullptr)
       {
-        return nullptr;
+        return {};
       }
-
-      auto const isAccessor = [&](NamedDecl const* accessor)
-      {
-        return accessor != nullptr && accessor->getIdentifier() != nullptr &&
-               (accessor->getName() == name || accessor->getName() == constName);
-      };
 
       if (auto const* member = dyn_cast<CXXMemberCallExpr>(call); member != nullptr)
       {
-        return member->getNumArgs() == 0 && isAccessor(member->getMethodDecl()) ? member->getImplicitObjectArgument()
-                                                                                : nullptr;
+        return member->getNumArgs() == 0
+                 ? RangeAccess{.range = member->getImplicitObjectArgument(), .accessor = member->getMethodDecl()}
+                 : RangeAccess{};
       }
 
       if (auto const* object = dyn_cast<CXXOperatorCallExpr>(call); object != nullptr)
@@ -103,14 +107,23 @@ namespace clang::tidy::aobus::algorithm
         // std::ranges::begin and its relatives are function objects.
         auto const* callee = dyn_cast<DeclRefExpr>(object->getArg(0)->IgnoreParenImpCasts());
         return object->getOperator() == OO_Call && object->getNumArgs() == 2 && callee != nullptr &&
-                   isInStdRanges(*callee->getDecl()) && isAccessor(callee->getDecl())
-                 ? object->getArg(1)
-                 : nullptr;
+                   isInStdRanges(*callee->getDecl())
+                 ? RangeAccess{.range = object->getArg(1), .accessor = callee->getDecl()}
+                 : RangeAccess{};
       }
 
       auto const* function = call->getDirectCallee();
-      return call->getNumArgs() == 1 && function != nullptr && function->isInStdNamespace() && isAccessor(function)
-               ? call->getArg(0)
+      return call->getNumArgs() == 1 && function != nullptr && function->isInStdNamespace()
+               ? RangeAccess{.range = call->getArg(0), .accessor = function}
+               : RangeAccess{};
+    }
+
+    Expr const* accessedRange(Expr const& expr, StringRef name, StringRef constName)
+    {
+      auto const [range, accessor] = findAccess(expr);
+      return accessor != nullptr && accessor->getIdentifier() != nullptr &&
+                 (accessor->getName() == name || accessor->getName() == constName)
+               ? range
                : nullptr;
     }
   } // namespace
@@ -123,6 +136,11 @@ namespace clang::tidy::aobus::algorithm
   Expr const* endRange(Expr const& expr)
   {
     return accessedRange(expr, "end", "cend");
+  }
+
+  bool isConstBegin(Expr const& expr)
+  {
+    return accessedRange(expr, "cbegin", "cbegin") != nullptr;
   }
 
   bool isStableRange(Expr const& range, Expr const* sameAs)
@@ -169,26 +187,25 @@ namespace clang::tidy::aobus::algorithm
            first->getDecl()->getCanonicalDecl() == second->getDecl()->getCanonicalDecl();
   }
 
-  namespace
+  Expr const* findComparison(ast_matchers::BoundNodes const& nodes)
   {
-    // Whether the first parameter of a function can take an object of the class.
-    bool canAccept(NamedDecl const& declaration, CXXRecordDecl const& record)
+    for (auto const* name : {"equal", "unequal", "greater"})
     {
-      auto const* function = declaration.getUnderlyingDecl()->getAsFunction();
-
-      if (function == nullptr || function->param_empty())
+      if (auto const* comparison = nodes.getNodeAs<Expr>(name); comparison != nullptr)
       {
-        return false;
+        return comparison;
       }
-
-      auto const type = function->getParamDecl(0)->getType().getNonReferenceType();
-      auto const* parameter = type->getAsCXXRecordDecl();
-      return type->isDependentType() ||
-             (parameter != nullptr && (declaresSameEntity(parameter, &record) || record.isDerivedFrom(parameter)));
     }
-  } // namespace
 
-  bool isEndOfSearchRange(ast_matchers::BoundNodes const& nodes)
+    return nullptr;
+  }
+
+  bool isMultipassRange(Expr const& range, ASTContext& context)
+  {
+    return !ast_matchers::match(ast_matchers::expr(multipassRange()), range, context).empty();
+  }
+
+  bool isEndOfSearchRange(ast_matchers::BoundNodes const& nodes, ASTContext const& context)
   {
     auto const* range = nodes.getNodeAs<Expr>("range");
 
@@ -197,25 +214,10 @@ namespace clang::tidy::aobus::algorithm
       return false;
     }
 
-    auto const* accessor = nodes.getNodeAs<NamedDecl>("accessor");
     auto const* record = range->getType()->getAsCXXRecordDecl();
 
-    if (record != nullptr && record->isInStdNamespace())
-    {
-      return true;
-    }
-
-    // A custom range's cend() need not be the sentinel used by the search.
-    if (accessor->getName() == "cend")
-    {
-      return false;
-    }
-
-    // The search calls a free end() if the member does not return a sentinel.
-    return record == nullptr || isa<VarDecl>(accessor) ||
-           !hasNamespaceMember(
-             accessor->getASTContext(),
-             accessor->getASTContext().DeclarationNames.getIdentifier(&accessor->getASTContext().Idents.get("end")),
-             [record](NamedDecl const& declaration) { return canAccept(declaration, *record); });
+    // Even cend() is the same position in a range of the standard library.
+    return record == nullptr || record->isInStdNamespace() ||
+           compareWithRangeEnd(*nodes.getNodeAs<CallExpr>("end"), *range, context) == Equivalence::Same;
   }
 } // namespace clang::tidy::aobus::algorithm

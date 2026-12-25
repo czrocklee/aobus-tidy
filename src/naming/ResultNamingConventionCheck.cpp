@@ -73,9 +73,14 @@ namespace clang::tidy::aobus
 
     // Resolve only a function named by the source lookup. An arbitrary callable
     // parameter gaining a Result-returning operator() at instantiation is not proof.
-    return std::ranges::any_of(initializerCandidates(source).functions,
+    // Neither is an overload set that also has functions with other results.
+    auto const candidates = initializerCandidates(source).functions;
+    return std::ranges::any_of(candidates,
                                [&callee](FunctionDecl const* function)
-                               { return &function_naming::sourceFunctionDeclaration(*function) == &callee; });
+                               { return &function_naming::sourceFunctionDeclaration(*function) == &callee; }) &&
+           std::ranges::all_of(candidates,
+                               [this](FunctionDecl const* function)
+                               { return !resultType(function->getReturnType()).empty(); });
   }
 
   void ResultNamingConventionCheck::registerMatchers(MatchFinder* finder)
@@ -167,6 +172,10 @@ namespace clang::tidy::aobus
         diagnoseDeclaration(*source, resultType(variable->getType()));
       }
     }
+
+    _sourceAutoVariables.clear();
+    _instantiatedAutoVariables.clear();
+    _diagnosedLocations.clear();
   }
 
   void ResultNamingConventionCheck::diagnoseDeclaration(ValueDecl const& declaration, StringRef typeName)

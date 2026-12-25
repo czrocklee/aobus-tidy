@@ -4,11 +4,11 @@
 #include "UseRangesProjectionCheck.h"
 
 #include "AlgorithmHelpers.h"
+#include "semantics/RangeAlgorithms.h"
 
 #include <clang/AST/ASTContext.h>
 #include <clang/AST/ASTTypeTraits.h>
 #include <clang/AST/Attr.h>
-#include <clang/AST/CXXInheritance.h>
 #include <clang/AST/Decl.h>
 #include <clang/AST/DeclBase.h>
 #include <clang/AST/DeclCXX.h>
@@ -24,8 +24,6 @@
 #include <clang/Basic/IdentifierTable.h>
 #include <clang/Basic/LLVM.h>
 #include <clang/Basic/OperatorKinds.h>
-#include <clang/Basic/Specifiers.h>
-#include <llvm/ADT/STLExtras.h>
 
 using namespace clang::ast_matchers;
 
@@ -46,8 +44,7 @@ namespace clang::tidy::aobus
                                              "::std::ranges::max_element"));
     auto const transform = varDecl(hasName("::std::ranges::transform"));
     auto const output = expr().bind("output");
-    auto const array = hasType(hasUnqualifiedDesugaredType(arrayType()));
-    auto const range = expr(anyOf(array, algorithm::multipassRange())).bind("range");
+    auto const range = expr(algorithm::multipassRange()).bind("range");
     // With default arguments hidden, a written projection adds an argument and rules out the call.
     auto const unary = lambdaExpr().bind("unary");
     auto const call = cxxOperatorCallExpr(
@@ -61,7 +58,7 @@ namespace clang::tidy::aobus
               hasArgument(3, unary)),
         allOf(
           argumentCountIs(3), hasArgument(0, declRefExpr(to(ordering))), hasArgument(2, lambdaExpr().bind("binary")))));
-    finder->addMatcher(traverse(TK_IgnoreUnlessSpelledInSource, call), this);
+    finder->addMatcher(traverse(TK_IgnoreUnlessSpelledInSource, call.bind("call")), this);
   }
 
   namespace
@@ -77,6 +74,33 @@ namespace clang::tidy::aobus
       auto const* record = range->getAsCXXRecordDecl();
       auto const* value = record->lookup(&context.Idents.get("value_type")).find_first<TypedefNameDecl>();
       return value != nullptr ? value->getUnderlyingType() : QualType{};
+    }
+
+    // The type that every operator * of the iterator refers to, or null unless all of them are scalars or none is.
+    QualType referredType(CXXRecordDecl const& iterator, ASTContext const& context)
+    {
+      auto result = QualType{};
+
+      for (auto const* found : iterator.lookup(context.DeclarationNames.getCXXOperatorName(OO_Star)))
+      {
+        auto const* method = dyn_cast<CXXMethodDecl>(found);
+
+        if (method == nullptr || !method->getReturnType()->isLValueReferenceType())
+        {
+          return {};
+        }
+
+        auto const type = method->getReturnType().getNonReferenceType();
+
+        if (!result.isNull() && result->isScalarType() != type->isScalarType())
+        {
+          return {};
+        }
+
+        result = type;
+      }
+
+      return result;
     }
 
     // The type that `*output = value` assigns to, or null if it is unknown.
@@ -112,19 +136,7 @@ namespace clang::tidy::aobus
         }
       }
 
-      if (iterator != nullptr && iterator->hasDefinition())
-      {
-        for (auto const* found : iterator->lookup(context.DeclarationNames.getCXXOperatorName(OO_Star)))
-        {
-          if (auto const* method = dyn_cast<CXXMethodDecl>(found);
-              method != nullptr && method->param_empty() && method->getReturnType()->isLValueReferenceType())
-          {
-            return method->getReturnType().getNonReferenceType();
-          }
-        }
-      }
-
-      return {};
+      return iterator != nullptr && iterator->hasDefinition() ? referredType(*iterator, context) : QualType{};
     }
 
     // The lambda returns a copy, but a projection returns a reference to the member.
@@ -140,25 +152,6 @@ namespace clang::tidy::aobus
       auto const* ref = dyn_cast<DeclRefExpr>(object->IgnoreParenImpCasts());
       return ref != nullptr && ref->getDecl() == parameter && parameter->getType()->isLValueReferenceType() &&
              parameter->getType().getNonReferenceType().isConstQualified();
-    }
-
-    // The algorithm applies the member pointer to the element, without the lambda's access rights or qualifiers.
-    bool isReachable(CXXRecordDecl const* element, CXXRecordDecl const* owner)
-    {
-      if (element == nullptr || owner == nullptr || declaresSameEntity(element, owner))
-      {
-        return element != nullptr && owner != nullptr;
-      }
-
-      auto paths = CXXBasePaths{};
-      return element->isDerivedFrom(owner, paths) &&
-             !paths.isAmbiguous(owner->getASTContext().getCanonicalTagType(owner)) &&
-             llvm::any_of(paths, [](CXXBasePath const& path) { return path.Access == AS_public; });
-    }
-
-    CXXRecordDecl const* elementRecord(ParmVarDecl const& parameter)
-    {
-      return parameter.getType().getNonReferenceType()->getAsCXXRecordDecl();
     }
 
     // A projection returns a reference, which a packed field might not be aligned for.
@@ -178,8 +171,7 @@ namespace clang::tidy::aobus
       }
 
       auto const* field = dyn_cast<FieldDecl>(member->getMemberDecl());
-      return field != nullptr && !field->isBitField() && !field->getType()->isReferenceType() && !isPacked(*field) &&
-                 isReachable(elementRecord(*parameter), dyn_cast<CXXRecordDecl>(field->getParent()))
+      return field != nullptr && !field->isBitField() && !field->getType()->isReferenceType() && !isPacked(*field)
                ? field
                : nullptr;
     }
@@ -198,29 +190,31 @@ namespace clang::tidy::aobus
       return false;
     }
 
-    bool isMethodProjection(Expr const* expr, ParmVarDecl const* parameter)
+    CXXMethodDecl const* projectedMethod(Expr const* expr, ParmVarDecl const* parameter)
     {
       auto const* call = dyn_cast<CXXMemberCallExpr>(expr);
 
       if (call == nullptr || call->getNumArgs() != 0 ||
           !isParameterReference(call->getImplicitObjectArgument(), parameter))
       {
-        return false;
+        return nullptr;
       }
 
       auto const* method = call->getMethodDecl();
 
       if (method == nullptr || !method->isConst() || method->getIdentifier() == nullptr ||
           method->isFunctionTemplateSpecialization() || method->isImmediateFunction() ||
-          isStandardLibraryMethod(*method) || !isReachable(elementRecord(*parameter), method->getParent()))
+          isStandardLibraryMethod(*method))
       {
-        return false;
+        return nullptr;
       }
 
       auto const* member = dyn_cast<MemberExpr>(call->getCallee()->IgnoreParenImpCasts());
       // An explicit qualifier suppresses virtual dispatch; a member pointer does not.
       return member != nullptr && !(method->isVirtual() && member->hasQualifier()) &&
-             member->getFoundDecl().getDecl()->getDeclContext()->lookup(method->getDeclName()).isSingleResult();
+                 member->getFoundDecl().getDecl()->getDeclContext()->lookup(method->getDeclName()).isSingleResult()
+               ? method
+               : nullptr;
     }
   } // namespace
 
@@ -264,15 +258,18 @@ namespace clang::tidy::aobus
     }
 
     auto const* first = method->getParamDecl(0);
+    auto const* call = result.Nodes.getNodeAs<CallExpr>("call");
+    _context = result.Context;
 
     if (unary != nullptr)
     {
-      if (bool const isMethod = isMethodProjection(value, first);
-          (isMethod && !cast<CXXMemberCallExpr>(value)->getMethodDecl()->getReturnType()->isReferenceType()) ||
-          ((isMethod || projectedField(value, first) != nullptr) &&
-           canTakeReference(result.Nodes.getNodeAs<Expr>("output"), *result.Context)))
+      auto const* called = projectedMethod(value, first);
+      auto const* member = called != nullptr ? static_cast<ValueDecl const*>(called) : projectedField(value, first);
+
+      if (member != nullptr && ((called != nullptr && !called->getReturnType()->isReferenceType()) ||
+                                canTakeReference(result.Nodes.getNodeAs<Expr>("output"), *result.Context)))
       {
-        diag(lambda->getBeginLoc(), "use a projection instead of a single-argument lambda");
+        _candidates.push_back({.call = call, .lambda = lambda, .member = member});
       }
 
       return;
@@ -289,7 +286,24 @@ namespace clang::tidy::aobus
         field != nullptr && field->getType()->isArithmeticType() &&
         field == projectedField(less->getRHS(), method->getParamDecl(1)))
     {
-      diag(lambda->getBeginLoc(), "use std::ranges::less with a projection instead of a double-argument lambda");
+      _candidates.push_back({.call = call, .lambda = lambda, .member = field, .isOrdering = true});
     }
+  }
+
+  void UseRangesProjectionCheck::onEndOfTranslationUnit()
+  {
+    for (auto const& [call, lambda, member, isOrdering] : _candidates)
+    {
+      // Without the lambda's access rights and conversions, the algorithm might not accept the member.
+      if (acceptsProjection(
+            *call, *lambda, *member, isOrdering ? ProjectionForm::Ordering : ProjectionForm::Predicate, *_context))
+      {
+        diag(lambda->getBeginLoc(),
+             isOrdering ? "use std::ranges::less with a projection instead of a double-argument lambda"
+                        : "use a projection instead of a single-argument lambda");
+      }
+    }
+
+    _candidates.clear();
   }
 } // namespace clang::tidy::aobus

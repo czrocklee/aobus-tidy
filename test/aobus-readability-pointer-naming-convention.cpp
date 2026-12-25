@@ -68,3 +68,18 @@ void instantiate()
   inspect(countPtr);
   inspect(fileRef);
 }
+
+// The initializer can name the type in a template.
+template <class T> void createInTemplate(T value)
+{
+  // warn: managed pointer variable 'constructed' should end with 'Ref'
+  auto constructed = std::unique_ptr<T>{};
+  // warn: managed pointer variable 'extended' should end with 'Ref'
+  auto const& extended = std::make_unique<T>(value);
+  // warn: managed pointer variable 'forwarded' should end with 'Ref'
+  auto&& forwarded = library::Handle<T>{};
+  auto constructedRef = std::unique_ptr<T>{};
+  auto unknown = T{};
+  auto shared = std::shared_ptr<T>{};
+  auto* address = std::make_unique<T>(value).get();
+}

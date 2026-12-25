@@ -150,7 +150,6 @@ namespace api
 
 template <class T, class U> void byOverload(T key, U index)
 {
-  // warn: net::Outcome variable 'loaded'
   auto loaded = api::load(key);
   auto number = api::load(index);
 }
@@ -158,7 +157,7 @@ template <class T, class U> void byOverload(T key, U index)
 template <class T> struct Factory
 {
   static T load(int);
-  static int load(double);
+  static T load(double);
 };
 template <> Response Factory<Response>::load(int);
 
@@ -217,4 +216,22 @@ void callbacks()
   // warn: net::Outcome variable 'returned'
   auto returned = passthrough(Response{});
   static_assert(std::is_same_v<decltype(returned), Response>);
+}
+
+// The arguments choose between a result and another type.
+Response make(int);
+int make(double);
+Response parse(int);
+net::Status parse(double);
+int parse(int, int);
+template <class T> void produce(T input)
+{
+  auto value = make(input);
+  // warn: variable 'parsed' must be named 'out'
+  auto parsed = parse(input);
+}
+void selections()
+{
+  produce(1);
+  produce(1.0);
 }

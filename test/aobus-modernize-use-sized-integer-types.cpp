@@ -120,9 +120,7 @@ struct Packet
 
 int main(int argc, char** argv)
 {
-  void (*callback)(
-      // warn: prefer explicit sized integer type 'std::int32_t' over 'int'$
-      int code);
+  void (*callback)(int code);
   int input = 1;
   // warn: prefer explicit sized integer type 'std::int32_t' over 'int'$
   int offset = 2;
@@ -255,4 +253,94 @@ void declarators()
   long value = cell();
   // warn: prefer explicit sized integer types over 'long' (review external C API compatibility)
   long copied = *borrow(), next = 0;
+}
+
+// The overridden function is unknown, but final requires one.
+template <class T> struct FinalImplementation : T
+{
+  int read(unsigned short index) final;
+};
+
+// The types of a callback have to match those of the C function.
+extern "C" void register_callback(void (*callback)(long* value));
+void onValue(long* value) {}
+void onEvent(long* value);
+void onQuery(
+    // warn: prefer explicit sized integer types over 'long' (review external C API compatibility)
+    long* value);
+void registerCallbacks()
+{
+  register_callback(onValue);
+  register_callback(&onEvent);
+  register_callback([](long* value) {});
+  register_callback(+[](long* value) {});
+  // warn: prefer explicit sized integer types over 'long' (review external C API compatibility)
+  auto unrelated = [](long* value) {};
+}
+
+// A pointer or a reference connects the types of its operands.
+long* forward() { return borrow(); }
+long* forwardAgain()
+{
+  // warn: prefer explicit sized integer types over 'long' (review external C API compatibility)
+  auto unrelated = []() -> long* { return nullptr; };
+  return forward();
+}
+// warn: prefer explicit sized integer types over 'long' (review external C API compatibility)
+long copy() { return *borrow(); }
+void relayAddress(long* address,
+    // warn: prefer explicit sized integer types over 'long' (review external C API compatibility)
+    long* other);
+void relayAddress(long* address,
+    // warn: prefer explicit sized integer types over 'long' (review external C API compatibility)
+    long* other)
+{
+  send(address);
+}
+struct Relay
+{
+  long* target;
+  explicit Relay(long& initial)
+    : target{&initial}
+  {
+  }
+  void publish() { send(target); }
+};
+void connections()
+{
+  long value = 0;
+  long* address = &value;
+  long*& alias = address;
+  send(alias);
+  long passed = 0;
+  // warn: prefer explicit sized integer types over 'long' (review external C API compatibility)
+  long ignored = 0;
+  relayAddress(&passed, &ignored);
+  long constructed = 0;
+  auto relay = Relay{constructed};
+  long assigned = 0;
+  long* later = nullptr;
+  later = &assigned;
+  send(later);
+  // warn: prefer explicit sized integer types over 'long' (review external C API compatibility)
+  long cast = 0;
+  // warn at long*>: prefer explicit sized integer type 'std::ptrdiff_t' over 'long'
+  long* castAddress = reinterpret_cast<long*>(&cast);
+  send(castAddress);
+  // warn: prefer explicit sized integer types over 'long' (review external C API compatibility)
+  long copied = value;
+}
+
+// A template parameter stands for a different type in each call.
+template <class T> T& pick(T& left, T& right) { return left; }
+void picks()
+{
+  long sent = 0, other = 0;
+  long& target = pick(sent, other);
+  send(&target);
+  // warn: prefer explicit sized integer types over 'long' (review external C API compatibility)
+  long left = 0;
+  // warn: prefer explicit sized integer types over 'long' (review external C API compatibility)
+  long right = 0;
+  pick(left, right) = 1;
 }

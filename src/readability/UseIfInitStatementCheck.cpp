@@ -10,6 +10,7 @@
 #include <clang-tidy/ClangTidyOptions.h>
 #include <clang/AST/ASTContext.h>
 #include <clang/AST/ASTTypeTraits.h>
+#include <clang/AST/Attr.h>
 #include <clang/AST/Decl.h>
 #include <clang/AST/DeclCXX.h>
 #include <clang/AST/Expr.h>
@@ -209,19 +210,16 @@ namespace clang::tidy::aobus
       // An init-statement name cannot be redeclared in the outermost branch scope.
       bool VisitNamedDecl(NamedDecl* decl)
       {
-        auto const* name = decl->getIdentifier();
+        return _target == nullptr || !isTargetName(decl->getIdentifier()) || !isInBranchScope(*decl);
+      }
 
-        if (_target == nullptr || name == nullptr)
-        {
-          return true;
-        }
-
-        auto const* group = dyn_cast<DecompositionDecl>(_varDecl);
-        bool const conflict = group != nullptr ? std::ranges::any_of(group->bindings(),
-                                                                     [name](BindingDecl const* binding)
-                                                                     { return binding->getIdentifier() == name; })
-                                               : _varDecl->getIdentifier() == name;
-        return !conflict || !isInBranchScope(*decl);
+      // using enum declares each enumerator.
+      bool VisitUsingEnumDecl(UsingEnumDecl* decl)
+      {
+        return _target == nullptr ||
+               llvm::none_of(decl->shadows(),
+                             [this](UsingShadowDecl const* shadow) { return isTargetName(shadow->getIdentifier()); }) ||
+               !isInBranchScope(*decl);
       }
 
       bool VisitLambdaExpr(LambdaExpr* lambda)
@@ -232,6 +230,15 @@ namespace clang::tidy::aobus
       }
 
     private:
+      bool isTargetName(IdentifierInfo const* name) const
+      {
+        auto const* group = dyn_cast<DecompositionDecl>(_varDecl);
+        return name != nullptr && (group != nullptr ? std::ranges::any_of(group->bindings(),
+                                                                          [name](BindingDecl const* binding)
+                                                                          { return binding->getIdentifier() == name; })
+                                                    : _varDecl->getIdentifier() == name);
+      }
+
       bool isTarget(ValueDecl const* decl) const
       {
         auto const* binding = dyn_cast<BindingDecl>(decl);
@@ -283,7 +290,9 @@ namespace clang::tidy::aobus
 
       auto const type = varDecl->getType();
 
-      if (type->isDependentType() || type->isReferenceType() || type.isDestructedType() != QualType::DK_none)
+      // A destructor or a cleanup function would run earlier.
+      if (type->isDependentType() || type->isReferenceType() || type.isDestructedType() != QualType::DK_none ||
+          varDecl->hasAttr<CleanupAttr>())
       {
         return false;
       }

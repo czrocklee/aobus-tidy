@@ -8,6 +8,7 @@
 #include <clang/AST/ASTContext.h>
 #include <clang/AST/ASTTypeTraits.h>
 #include <clang/AST/Attr.h>
+#include <clang/AST/CXXInheritance.h>
 #include <clang/AST/Decl.h>
 #include <clang/AST/DeclBase.h>
 #include <clang/AST/DeclCXX.h>
@@ -33,6 +34,7 @@
 #include <clang/Basic/LLVM.h>
 #include <clang/Basic/SourceLocation.h>
 #include <clang/Basic/SourceManager.h>
+#include <clang/Basic/Specifiers.h>
 #include <clang/Lex/Lexer.h>
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/STLExtras.h>
@@ -785,6 +787,14 @@ namespace clang::tidy::aobus
              (writtenKeyword(type->getTypePtr()) == ElaboratedTypeKeyword::Typename || hasTemplateKeyword(*type));
     }
 
+    // Whether the name of the base, which each derived class inherits, can be inaccessible in the class.
+    bool canHideBaseName(CXXRecordDecl const& record, CXXRecordDecl const* base)
+    {
+      auto paths = CXXBasePaths{};
+      return base != nullptr && base->hasDefinition() && record.isDerivedFrom(base, paths) &&
+             llvm::any_of(paths, [](CXXBasePath const& path) { return path.Access != AS_public; });
+    }
+
     // In object.q::Type::member, Type is looked up in the class of object first.
     bool canMemberLookupDiffer(Expr const* access, NamedDecl const* declaration, bool hasSurvivingQualifier)
     {
@@ -824,7 +834,7 @@ namespace clang::tidy::aobus
                    (target == nullptr || named->getCanonicalDecl() != target->getCanonicalDecl());
           });
       };
-      return findsAnother(record) ||
+      return findsAnother(record) || canHideBaseName(*record, target) ||
              !record->forallBases([&findsAnother](CXXRecordDecl const* base) { return !findsAnother(base); });
     }
 

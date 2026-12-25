@@ -415,3 +415,90 @@ template <class T> struct Vector
   // warn: bool function 'IndexOf'
   bool IndexOf(int, std::uint32_t&) const;
 };
+
+// A template parameter as a base can declare any function. Its instantiations show which one that is.
+template <class Base> struct Uninstantiated : Base
+{
+  bool equivalent(int) const;
+  // warn: bool function 'shared'
+  static bool shared();
+  // warn: bool function 'generic'
+  template <class T> bool generic(T) const;
+};
+template <class Base> struct CategoryMixin : Base
+{
+  bool equivalent(int, std::error_condition const&) const noexcept { return false; }
+  // warn: bool function 'other'
+  bool other() const { return false; }
+};
+static_assert(sizeof(CategoryMixin<std::error_category>) != 0);
+struct Plain
+{
+  // warn: bool function 'drawn'
+  virtual bool drawn() const;
+};
+template <class Base> struct Drawing : Base
+{
+  // warn: bool function 'drawn'
+  bool drawn() const;
+};
+Drawing<Plain> drawing;
+template <class T> struct Known
+{
+  // warn: bool function 'known'
+  virtual bool known();
+};
+template <class T> struct DerivedFromKnown : Known<T>
+{
+  // warn: bool function 'known'
+  bool known();
+  // warn: bool function 'unrelated'
+  bool unrelated();
+};
+
+// co_await converts the handle for the parameter.
+struct AnyHandle
+{
+  template <class Promise> AnyHandle(std::coroutine_handle<Promise>);
+};
+struct ErasedHandle
+{
+  ErasedHandle(std::coroutine_handle<>);
+};
+struct Number
+{
+  Number(int);
+};
+struct ConvertingAwaiter
+{
+  bool await_suspend(AnyHandle) const noexcept;
+  bool await_suspend(ErasedHandle const&) const noexcept;
+  // warn: bool function 'await_suspend'
+  bool await_suspend(Number) const noexcept;
+};
+
+// Structured bindings also call get with an explicit object parameter.
+#if __cpp_explicit_this_parameter >= 202110L
+struct Bindable
+{
+  template <int I> bool get(this Bindable const& self);
+  // warn: bool function 'get'
+  template <int I> bool get(this Bindable const& self, int);
+};
+#endif
+
+// Only the declaration of the primary template is visible here. Its users can expect any member.
+template <class T> struct Customization;
+template <> struct Customization<int>
+{
+  static bool check();
+};
+template <class T> struct Customization<T*>
+{
+  // warn: bool function 'check'
+  static bool check();
+};
+
+// A plug-in interface keeps its symbols. AllowedNames can list them.
+// warn: bool function 'plugin_init'
+extern "C" bool plugin_init();

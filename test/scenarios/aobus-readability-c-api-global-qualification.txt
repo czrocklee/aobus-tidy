@@ -48,3 +48,17 @@ namespace model
   constexpr long send_block(Packet const*) { return 3; }
 } // namespace model
 static_assert(transmit(model::Packet{}) == 1 && friendly(model::Packet{}) == 2 && later(model::Packet{}) == 3);
+
+=== template_calls_into_std
+# std::move takes the address of a class in namespace std.
+--- api.h
+extern "C" void move(void*);
+--- main.cpp
+#include "api.h"
+#include <utility>
+template <class T> void shift(T& value) { move(&value); }
+void shift(int& value)
+{
+  // warn: external C library function 'move' must use global qualification '::move'
+  move(&value);
+}

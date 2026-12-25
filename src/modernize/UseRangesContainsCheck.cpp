@@ -4,11 +4,15 @@
 #include "UseRangesContainsCheck.h"
 
 #include "AlgorithmHelpers.h"
+#include "support/Instantiations.h"
 
-#include <clang/AST/Decl.h>
+#include <clang/AST/ASTContext.h>
 #include <clang/AST/Expr.h>
 #include <clang/ASTMatchers/ASTMatchFinder.h>
 #include <clang/ASTMatchers/ASTMatchers.h>
+#include <clang/Basic/LLVM.h>
+
+#include <vector>
 
 using namespace clang::ast_matchers;
 
@@ -25,11 +29,12 @@ namespace clang::tidy::aobus
                         .bind("find");
     auto const search = hasOperands(algorithm::asWritten(find), algorithm::asWritten(algorithm::rangeEnd()));
 
-    // count exhausts an input stream even when the first element matches.
     auto const count = ignoringParenImpCasts(
       cxxOperatorCallExpr(rangeCall,
                           hasArgument(0, declRefExpr(to(varDecl(hasName("::std::ranges::count"))))),
-                          hasArgument(1, expr(algorithm::multipassRange()).bind("range"))));
+                          hasArgument(1, expr().bind("range")),
+                          // contains() stops at the first match, and then reads the value less often, too.
+                          hasArgument(2, unless(hasType(isVolatileQualified())))));
     auto const zero = ignoringParenImpCasts(integerLiteral(equals(0)));
     auto const operands = anyOf(search, hasOperands(count, zero));
 
@@ -37,48 +42,55 @@ namespace clang::tidy::aobus
     finder->addMatcher(binaryOperator(hasOperatorName(">"), hasLHS(count), hasRHS(zero)).bind("greater"), this);
   }
 
-  void UseRangesContainsCheck::check(MatchFinder::MatchResult const& result)
+  namespace
   {
-    auto const* equal = result.Nodes.getNodeAs<Expr>("equal");
-    auto const* unequal = result.Nodes.getNodeAs<Expr>("unequal");
-    auto const* comparison = equal != nullptr ? equal : unequal;
-
-    if (comparison == nullptr)
+    StringRef messageFor(BoundNodes const& nodes, bool isSearch)
     {
-      comparison = result.Nodes.getNodeAs<Expr>("greater");
-    }
-
-    if (!algorithm::isEditable(*comparison, *result.SourceManager))
-    {
-      return;
-    }
-
-    if (result.Nodes.getNodeAs<CallExpr>("find") != nullptr)
-    {
-      if (!algorithm::isEndOfSearchRange(result.Nodes))
+      if (nodes.getNodeAs<Expr>("equal") != nullptr)
       {
-        return;
+        return isSearch ? "use !std::ranges::contains instead of std::ranges::find == end"
+                        : "use !std::ranges::contains instead of std::ranges::count == 0";
       }
 
-      diag(comparison->getBeginLoc(),
-           equal != nullptr ? "use !std::ranges::contains instead of std::ranges::find == end"
-                            : "use std::ranges::contains instead of std::ranges::find != end");
+      if (nodes.getNodeAs<Expr>("greater") != nullptr)
+      {
+        return "use std::ranges::contains instead of std::ranges::count > 0";
+      }
+
+      return isSearch ? "use std::ranges::contains instead of std::ranges::find != end"
+                      : "use std::ranges::contains instead of std::ranges::count != 0";
     }
-    else if (!algorithm::isStableRange(*result.Nodes.getNodeAs<Expr>("range")))
+  } // namespace
+
+  void UseRangesContainsCheck::check(MatchFinder::MatchResult const& result)
+  {
+    _context = result.Context;
+    _candidates.push_back(result.Nodes);
+  }
+
+  void UseRangesContainsCheck::onEndOfTranslationUnit()
+  {
+    auto findings = std::vector<Finding>{};
+
+    for (auto const& nodes : _candidates)
     {
-      return;
+      auto const& comparison = *algorithm::findComparison(nodes);
+      auto const& range = *nodes.getNodeAs<Expr>("range");
+      bool const isSearch = nodes.getNodeAs<CallExpr>("find") != nullptr;
+      // count exhausts an input stream even when the first element matches.
+      bool const canReplace = isSearch
+                                ? algorithm::isEndOfSearchRange(nodes, *_context)
+                                : algorithm::isMultipassRange(range, *_context) && algorithm::isStableRange(range);
+
+      if (canReplace && algorithm::isEditable(comparison, _context->getSourceManager()))
+      {
+        findings.push_back({.expression = &comparison, .message = messageFor(nodes, isSearch)});
+      }
     }
-    else if (equal != nullptr)
-    {
-      diag(comparison->getBeginLoc(), "use !std::ranges::contains instead of std::ranges::count == 0");
-    }
-    else if (unequal != nullptr)
-    {
-      diag(comparison->getBeginLoc(), "use std::ranges::contains instead of std::ranges::count != 0");
-    }
-    else
-    {
-      diag(comparison->getBeginLoc(), "use std::ranges::contains instead of std::ranges::count > 0");
-    }
+
+    reportUnanimous(findings,
+                    *_context,
+                    [this](Finding const& finding) { diag(finding.expression->getBeginLoc(), finding.message); });
+    _candidates.clear();
   }
 } // namespace clang::tidy::aobus

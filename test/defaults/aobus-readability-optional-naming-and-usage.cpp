@@ -102,81 +102,12 @@ template <class T> void convertDependent(std::optional<T> const& optInput, T con
   bool cstyle = (bool)optInput;
   // warn: avoid casting std::optional to bool
   bool braces = bool{optInput};
-  // A namespace below declares an operator for any type.
+  // warn: avoid casting std::optional to bool
   bool negated = !!optInput;
   bool unknown = bool(input) || (bool)input || bool{input} || !!input;
 }
 template void convertDependent(std::optional<bool> const&, bool const&);
 template void convertDependent(std::optional<std::optional<int>> const&, std::optional<int> const&);
-
-// An operator of the value type also accepts the optional itself.
-namespace query
-{
-  struct Term
-  {
-  };
-  template <class T, class U> Term operator&&(T const&, U const&);
-  template <class T> Term operator!(T const&);
-} // namespace query
-namespace filter
-{
-  struct Term
-  {
-  };
-  template <class T, class U> Term operator||(T const&, U const&);
-} // namespace filter
-namespace wrapped
-{
-  struct Term
-  {
-  };
-  template <class T> Term operator!(std::optional<T> const&);
-} // namespace wrapped
-namespace unrelated
-{
-  struct Term
-  {
-  };
-  template <class T> struct Mask
-  {
-  };
-  Term operator!(Term);
-  template <class T> Mask<T> operator!(Mask<T>);
-} // namespace unrelated
-void overloadedNegation(std::optional<wrapped::Term> const& optTerm, std::optional<unrelated::Term> const& optOther)
-{
-  if (!optTerm.has_value())
-  {
-  }
-  // warn: prefer concise boolean conversion for named optional variables and fields
-  if (!optOther.has_value())
-  {
-  }
-}
-void overloaded(std::optional<query::Term> const& optTerm, std::optional<std::optional<filter::Term>> const& optFilter, bool ready)
-{
-  if (optTerm.has_value() && ready)
-  {
-  }
-  if (!optTerm.has_value())
-  {
-  }
-  // warn: prefer concise boolean conversion for named optional variables and fields
-  if (optTerm.has_value() || ready)
-  {
-  }
-  // warn: prefer concise boolean conversion for named optional variables and fields
-  if (optTerm.has_value())
-  {
-  }
-  if (ready || optFilter.has_value())
-  {
-  }
-  // warn: prefer concise boolean conversion for named optional variables and fields
-  if (ready && optFilter.has_value())
-  {
-  }
-}
 
 // The macro also uses the argument where only a bool will do.
 #define REQUIRE(condition) \

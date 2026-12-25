@@ -5,9 +5,7 @@
 #include <clang-tidy/ClangTidyCheck.h>
 #include <clang/Basic/LLVM.h>
 #include <clang/Basic/LangOptions.h>
-#include <clang/Basic/SourceLocation.h>
-#include <llvm/ADT/DenseSet.h>
-#include <llvm/ADT/SmallPtrSet.h>
+#include <llvm/ADT/EquivalenceClasses.h>
 
 namespace clang
 {
@@ -37,15 +35,13 @@ namespace clang::tidy::aobus
     bool isLanguageVersionSupported(LangOptions const& lang) const override { return lang.CPlusPlus11; }
     void registerMatchers(ast_matchers::MatchFinder* finder) override;
     void check(ast_matchers::MatchFinder::MatchResult const& result) override;
-    void onEndOfTranslationUnit() override;
 
   private:
-    bool isPassedToExternC(ValueDecl const& decl);
+    bool isConnectedToExternC(ValueDecl const& decl);
 
-    // Every declaration that this translation unit passes to an extern "C" function, or whose pointer or
-    // reference comes from one, and the location of its type specifier.
-    llvm::SmallPtrSet<ValueDecl const*, 16> _externCArguments;
-    llvm::SmallDenseSet<SourceLocation, 16> _externCTypes;
-    bool _hasExternCArguments = false;
+    // Declarations whose types have to agree, such as a pointer and the variable that it points to. Those that an
+    // extern "C" function fixes belong to the class of the null pointer.
+    llvm::EquivalenceClasses<ValueDecl const*> _connections;
+    bool _hasConnections = false;
   };
 } // namespace clang::tidy::aobus

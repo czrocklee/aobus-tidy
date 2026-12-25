@@ -527,3 +527,66 @@ int savedAddress(int count)
     return 0;
   return *saved;
 }
+
+// The attribute runs a function when the variable goes out of scope.
+int released;
+void release(int* value)
+{
+  released += *value;
+}
+int cleanup(int count)
+{
+  [[gnu::cleanup(release)]] int early = load(count);
+  if (early < 0)
+    return 2;
+  // warn: variable 'plain' is only used inside the following 'if' statement
+  int plain = load(count);
+  if (plain < 0)
+    return 2;
+  return released;
+}
+void cleanupAtTheEnd(int count)
+{
+  [[gnu::cleanup(release)]] int last = load(count);
+  if (last < 0)
+  {
+    released = 0;
+  }
+}
+
+#if __cplusplus >= 202002L
+// using enum redeclares each enumerator in the branch.
+enum class Color
+{
+  Red,
+  Green
+};
+Color load();
+struct Channel
+{
+  int level;
+};
+int enumerators(int count)
+{
+  int Red = load(count);
+  if (Red > 0)
+  {
+    using enum Color;
+    return static_cast<int>(load() == Green);
+  }
+  auto [Green] = Channel{count};
+  if (Green > 0)
+  {
+    using enum Color;
+    return static_cast<int>(load());
+  }
+  // warn: variable 'Blue' is only used inside the following 'if' statement
+  int Blue = load(count);
+  if (Blue > 0)
+  {
+    using enum Color;
+    return static_cast<int>(load() == Red);
+  }
+  return 0;
+}
+#endif

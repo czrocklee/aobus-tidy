@@ -3,8 +3,14 @@
 
 #include "StrictForwardDeclarationCheck.h"
 
+#include "policy/IncludeGraph.h"
 #include "policy/IncompleteTypeSupport.h"
+#include "semantics/SemaQuery.h"
+#include "semantics/Snapshot.h"
+#include "semantics/SourceVariant.h"
+#include "support/ClassFinder.h"
 #include "support/QualifiedNames.h"
+#include "support/ValueTypes.h"
 
 #include <clang-tidy/ClangTidyCheck.h>
 #include <clang-tidy/ClangTidyDiagnosticConsumer.h>
@@ -15,47 +21,37 @@
 #include <clang/AST/Decl.h>
 #include <clang/AST/DeclBase.h>
 #include <clang/AST/DeclCXX.h>
-#include <clang/AST/DeclFriend.h>
 #include <clang/AST/DeclTemplate.h>
 #include <clang/AST/Expr.h>
 #include <clang/AST/ExprCXX.h>
-#include <clang/AST/NestedNameSpecifierBase.h>
-#include <clang/AST/OperationKinds.h>
 #include <clang/AST/PrettyPrinter.h>
 #include <clang/AST/RecursiveASTVisitor.h>
 #include <clang/AST/Stmt.h>
-#include <clang/AST/StmtCXX.h>
 #include <clang/AST/TemplateBase.h>
 #include <clang/AST/Type.h>
 #include <clang/AST/TypeLoc.h>
 #include <clang/ASTMatchers/ASTMatchFinder.h>
 #include <clang/ASTMatchers/ASTMatchers.h>
-#include <clang/Basic/Builtins.h>
-#include <clang/Basic/Diagnostic.h>
+#include <clang/Basic/CharInfo.h>
 #include <clang/Basic/FileEntry.h>
 #include <clang/Basic/LLVM.h>
-#include <clang/Basic/Lambda.h>
-#include <clang/Basic/OperatorKinds.h>
 #include <clang/Basic/SourceLocation.h>
 #include <clang/Basic/SourceManager.h>
-#include <clang/Lex/MacroArgs.h>
-#include <clang/Lex/MacroInfo.h>
-#include <clang/Lex/PPCallbacks.h>
-#include <clang/Lex/Preprocessor.h>
-#include <clang/Lex/Token.h>
+#include <clang/Basic/Specifiers.h>
+#include <clang/Sema/Sema.h>
 #include <llvm/ADT/ArrayRef.h>
-#include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/MapVector.h>
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/STLForwardCompat.h>
 #include <llvm/ADT/STLFunctionalExtras.h>
+#include <llvm/ADT/SetVector.h>
 #include <llvm/ADT/SmallPtrSet.h>
-#include <llvm/ADT/StringSwitch.h>
-#include <llvm/Support/SaveAndRestore.h>
+#include <llvm/ADT/SmallVector.h>
+#include <llvm/ADT/Twine.h>
 #include <llvm/Support/raw_ostream.h>
 
 #include <cstdint>
-#include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -66,633 +62,374 @@ namespace clang::tidy::aobus
 {
   namespace
   {
-    struct Specialization final
-    {
-      TemplateDecl const* declaration = nullptr;
-      llvm::ArrayRef<TemplateArgument> arguments;
-    };
+    // Each attempt takes about as long as the original compilation. The first one finds most classes that have to stay
+    // complete, and the second one usually succeeds. An attempt compares the other files only if nothing else is wrong.
+    constexpr std::int32_t kMaxCompilations = 4;
 
-    Specialization getSpecialization(QualType type)
-    {
-      type = type.getCanonicalType();
-
-      if (auto const* specialization = type->getAs<TemplateSpecializationType>(); specialization != nullptr)
-      {
-        return {
-          .declaration = specialization->getTemplateName().getAsTemplateDecl(),
-          .arguments = specialization->template_arguments(),
-        };
-      }
-
-      if (auto const* record = type->getAs<RecordType>(); record != nullptr)
-      {
-        if (auto const* specialization = dyn_cast<ClassTemplateSpecializationDecl>(record->getDecl());
-            specialization != nullptr)
-        {
-          return {
-            .declaration = specialization->getSpecializedTemplate(),
-            .arguments = specialization->getTemplateArgs().asArray(),
-          };
-        }
-      }
-
-      return {};
-    }
-
-    CXXRecordDecl const* recordOf(QualType type)
-    {
-      auto const* record = type.getCanonicalType()->getAs<RecordType>();
-      return record != nullptr ? dyn_cast<CXXRecordDecl>(record->getDecl()) : nullptr;
-    }
-
-    void forEachType(ArrayRef<TemplateArgument> arguments, llvm::function_ref<void(QualType)> function)
-    {
-      for (auto const& argument : arguments)
-      {
-        if (argument.getKind() == TemplateArgument::Pack)
-        {
-          forEachType(argument.pack_elements(), function);
-        }
-        else if (argument.getKind() == TemplateArgument::Type)
-        {
-          function(argument.getAsType());
-        }
-      }
-    }
-
-    struct WeakRef final
+    struct Suggestion final
     {
       DeclaratorDecl const* declaration;
       CXXRecordDecl const* record;
     };
 
-    // A header stays if the main file depends on more than the names of the classes that this check reports. Each
-    // mention of a class counts as such a dependency unless its position is known to accept an incomplete type.
-    //
-    // RecursiveASTVisitor customization points intentionally shadow its CRTP defaults.
-    struct FwdDeclVisitor : public RecursiveASTVisitor<FwdDeclVisitor>
+    // Canonical types erase aliases. Check the original declaration
+    // so HandleList<Item> qualifies but unique_ptr<ItemAlias> does not.
+    bool hasWrittenRecord(QualType type, CXXRecordDecl const& record)
     {
-      using Base = RecursiveASTVisitor<FwdDeclVisitor>;
-
-      struct Directive final
+      if (type->getAs<TypedefType>() != nullptr)
       {
-        FileID file;
-        NamespaceDecl const* nominated;
-      };
-
-      llvm::ArrayRef<StringRef> customSmartPointerNames;
-      llvm::DenseSet<CXXRecordDecl const*> strongRefs;
-      llvm::DenseSet<FileID> strongFileIDs;
-      std::vector<WeakRef> weakRefs;
-      // The files that declare each class or namespace that the main file names but does not declare.
-      llvm::MapVector<Decl const*, llvm::SmallVector<FileID, 1>> providers;
-      std::vector<Directive> directives;
-      SourceManager* sm{};
-
-      // The innermost function whose body is being traversed.
-      FunctionDecl const* function = nullptr;
-      // Whether an enclosing type already covers this one.
-      bool isInsideType = false;
-      // Expressions that only bind or discard an object.
-      llvm::SmallPtrSet<Expr const*, 16> bindings;
-
-      enum class Wrapper : std::uint8_t
-      {
-        None,
-        // Remembers how to destroy the object.
-        Shared,
-        // Destroys the object where its own destructor is instantiated.
-        Owning,
-      };
-
-      Wrapper wrapperKind(TemplateDecl const* decl) const
-      {
-        if (decl == nullptr)
-        {
-          return Wrapper::None;
-        }
-
-        if (decl->isInStdNamespace())
-        {
-          if (auto const kind = llvm::StringSwitch<Wrapper>{decl->getName()}
-                                  .Cases({"shared_ptr", "weak_ptr"}, Wrapper::Shared)
-                                  .Case("unique_ptr", Wrapper::Owning)
-                                  .Default(Wrapper::None);
-              kind != Wrapper::None)
-          {
-            return kind;
-          }
-        }
-
-        return llvm::any_of(customSmartPointerNames,
-                            [&](StringRef pointer)
-                            {
-                              return pointer.contains("::")
-                                       ? hasQualifiedName(*decl, pointer)
-                                       : decl->getDeclName().isIdentifier() && pointer == decl->getName();
-                            })
-                 ? Wrapper::Owning
-                 : Wrapper::None;
-      }
-
-      static bool isHeaderName(StringRef name) { return name.ends_with(".h") || name.ends_with(".hpp"); }
-
-      // A diagnostic needs both a header spelling and a main-file expansion. A
-      // plain implementation file can only supply that combination through a
-      // macro. Check source provenance, not the shapes seen by MatchFinder: it
-      // can skip a system declaration that encloses user-written parameters.
-      static bool canHaveWeakRefs(SourceManager const& sm)
-      {
-        // The native clang-tidy frontend can install an idle ASTReader. Actual
-        // serialized inputs reserve source-location entries before the TU match.
-        if (sm.loaded_sloc_entry_size() != 0 ||
-            isHeaderName(sm.getFilename(sm.getLocForStartOfFile(sm.getMainFileID()))))
-        {
-          return true;
-        }
-
-        bool sawMainExpansion = false;
-
-        for (std::uint32_t i = 1; i < sm.local_sloc_entry_size(); ++i)
-        {
-          if (auto const& entry = sm.getLocalSLocEntry(i); entry.isFile())
-          {
-            // isInMainFile can also accept a detached file with no includer.
-            auto const& file = entry.getFile();
-
-            if (auto const& original = file.getContentCache().OrigEntry;
-                file.getIncludeLoc().isInvalid() && original && isHeaderName(original->getName()))
-            {
-              return true;
-            }
-          }
-          else
-          {
-            // A nested expansion references an already allocated outer entry, but
-            // its spelling (including a substituted argument) can come from another file.
-            auto const& expansion = entry.getExpansion();
-
-            if (auto const start = expansion.getExpansionLocStart(); start.isInvalid() ||
-                                                                     (start.isMacroID() && !sawMainExpansion) ||
-                                                                     !sm.isInMainFile(sm.getExpansionLoc(start)))
-            {
-              continue;
-            }
-
-            sawMainExpansion = true;
-            auto const spelling = sm.getSpellingLoc(expansion.getSpellingLoc());
-
-            if (isHeaderName(sm.getFilename(spelling)))
-            {
-              // Line markers can change system-header status within the spelling file.
-              auto const& file = sm.getSLocEntry(sm.getFileID(spelling)).getFile();
-
-              if (file.hasLineDirectives() || !SrcMgr::isSystem(file.getFileCharacteristic()))
-              {
-                return true;
-              }
-            }
-          }
-        }
-
         return false;
       }
 
-      bool isMainFileUse(SourceLocation loc) const
+      if (type->isArrayType())
       {
-        return loc.isValid() && sm->isInMainFile(sm->getExpansionLoc(loc));
+        return hasWrittenRecord(QualType{type->getPointeeOrArrayElementType(), 0}, record);
       }
 
-      bool isMainHeaderUse(SourceLocation loc) const
+      if (type->isPointerType() || type->isReferenceType())
       {
-        if (!isMainFileUse(loc))
-        {
-          return false;
-        }
-
-        SourceLocation const spellLoc = sm->getSpellingLoc(loc);
-
-        if (sm->isInSystemHeader(spellLoc))
-        {
-          return false;
-        }
-
-        return isHeaderName(sm->getFilename(spellLoc));
+        return hasWrittenRecord(type->getPointeeType(), record);
       }
 
-      void recordStrongFileID(SourceLocation loc)
+      auto const* specialization = type->getAs<TemplateSpecializationType>();
+
+      if (specialization == nullptr)
       {
-        if (loc.isInvalid())
-        {
-          return;
-        }
-
-        if (SourceLocation const spellLoc = sm->getSpellingLoc(loc); sm->isInSystemHeader(spellLoc))
-        {
-          return;
-        }
-
-        strongFileIDs.insert(sm->getFileID(sm->getExpansionLoc(loc)));
+        return declaresSameEntity(type->getAsCXXRecordDecl(), &record);
       }
 
-      // A forward declaration of a template would repeat its parameters, and it cannot repeat default arguments.
-      void recordTemplate(TemplateDecl const* decl)
-      {
-        if (decl != nullptr)
-        {
-          recordStrongFileID(decl->getLocation());
+      return llvm::any_of(
+        specialization->template_arguments(),
+        [&](TemplateArgument const& argument)
+        { return argument.getKind() == TemplateArgument::Type && hasWrittenRecord(argument.getAsType(), record); });
+    }
 
-          if (auto const* classTemplate = dyn_cast<ClassTemplateDecl>(decl); classTemplate != nullptr)
-          {
-            recordStrongRef(classTemplate->getTemplatedDecl());
-          }
-        }
+    bool isHeaderName(StringRef name)
+    {
+      return name.ends_with(".h") || name.ends_with(".hpp");
+    }
+
+    // Finds the declarations that might only need the name of a class, and what else the main file uses. The compiler
+    // decides about the former. The latter avoids attempts that cannot succeed, and covers what the compiler cannot
+    // see: a template can need more where it is instantiated.
+    //
+    // RecursiveASTVisitor customization points intentionally shadow its CRTP defaults.
+    class MainFileVisitor final : public RecursiveASTVisitor<MainFileVisitor>
+    {
+    public:
+      using Base = RecursiveASTVisitor<MainFileVisitor>;
+
+      MainFileVisitor(SourceManager const& sources, ArrayRef<StringRef> customSmartPointerNames)
+        : _sources{sources}, _customSmartPointerNames{customSmartPointerNames}
+      {
       }
 
-      void recordStrongRef(RecordDecl const* owner)
+      ArrayRef<Suggestion> getSuggestions() const { return _suggestions; }
+
+      // The files that declare each entity that the main file names but does not declare.
+      auto const& getMentions() const { return _mentions; }
+
+      ArrayRef<CXXRecordDecl const*> getCompleteClasses() const { return _completeClasses.getArrayRef(); }
+
+      bool TraverseDecl(Decl* declaration)
       {
-        if (auto const* record = dyn_cast_or_null<CXXRecordDecl>(owner); record != nullptr)
-        {
-          strongRefs.insert(record->getCanonicalDecl());
-        }
-      }
-
-      // Even a pointer to an incomplete class can change what a template or a trait does.
-      void recordEveryClass(QualType type)
-      {
-        type = type.getCanonicalType();
-
-        if (auto const* array = type->getAsArrayTypeUnsafe(); array != nullptr)
-        {
-          recordEveryClass(array->getElementType());
-        }
-        else if (auto const* member = type->getAs<MemberPointerType>(); member != nullptr)
-        {
-          recordStrongRef(member->getMostRecentCXXRecordDecl());
-          recordEveryClass(member->getPointeeType());
-        }
-        else if (auto const pointee = type->getPointeeType(); !pointee.isNull())
-        {
-          recordEveryClass(pointee);
-        }
-        else if (auto const* prototype = type->getAs<FunctionProtoType>(); prototype != nullptr)
-        {
-          recordEveryClass(prototype->getReturnType());
-          llvm::for_each(prototype->param_types(), [this](QualType parameter) { recordEveryClass(parameter); });
-        }
-        else
-        {
-          recordStrongRef(recordOf(type));
-          forEachType(getSpecialization(type).arguments, [this](QualType argument) { recordEveryClass(argument); });
-        }
-      }
-
-      // Code that this check does not examine can also destroy objects of the type.
-      void recordEveryUse(QualType type)
-      {
-        recordEveryClass(type);
-        type = type.getNonReferenceType();
-        recordOwnedClasses(type->isPointerType() ? type->getPointeeType() : type);
-      }
-
-      static bool isDefaultDelete(QualType type)
-      {
-        auto const* record = recordOf(type);
-        return record != nullptr && record->isInStdNamespace() && record->getName() == "default_delete";
-      }
-
-      // A container of pointers to the specialization, for example, does not instantiate it.
-      static bool canUseArgumentsByValue(CXXRecordDecl const& record)
-      {
-        auto const* specialization = dyn_cast<ClassTemplateSpecializationDecl>(&record);
-        auto const* pattern = specialization != nullptr
-                                ? specialization->getSpecializedTemplate()->getTemplatedDecl()->getDefinition()
-                                : nullptr;
-        return pattern == nullptr || pattern->hasAnyDependentBases() ||
-               llvm::any_of(pattern->decls(),
-                            [](Decl const* member)
-                            {
-                              auto const* field = dyn_cast<FieldDecl>(member);
-                              return isa<StaticAssertDecl>(member) ||
-                                     (field != nullptr && field->getType()->isDependentType() &&
-                                      field->getType()->getPointeeType().isNull());
-                            });
-      }
-
-      // Whether instantiating this third-party specialization as a value can depend on the class.
-      bool hasInLayout(QualType type, CXXRecordDecl const& record, llvm::SmallPtrSetImpl<Type const*>& visited) const
-      {
-        auto const* element = type.getCanonicalType()->getBaseElementTypeUnsafe();
-        auto const* owner = element->getAsCXXRecordDecl();
-
-        if (owner == nullptr || !visited.insert(element).second)
-        {
-          return false;
-        }
-
-        if (declaresSameEntity(owner, &record))
-        {
-          return true;
-        }
-
-        auto const specialization = getSpecialization(QualType{element, 0});
-
-        if (wrapperKind(specialization.declaration) != Wrapper::None)
-        {
-          return false;
-        }
-
-        // The standard containers have indirect layouts but still require a complete type.
-        if (owner->isInStdNamespace())
-        {
-          bool hasRecord = false;
-          forEachType(
-            specialization.arguments, [&](QualType argument) { hasRecord |= hasInLayout(argument, record, visited); });
-          return hasRecord;
-        }
-
-        auto const* definition = owner->getDefinition();
-
-        if (definition == nullptr)
-        {
-          return canUseArgumentsByValue(*owner);
-        }
-
-        return llvm::any_of(definition->bases(),
-                            [&](CXXBaseSpecifier const& base)
-                            { return hasInLayout(base.getType(), record, visited); }) ||
-               llvm::any_of(definition->decls(),
-                            [&](Decl const* member)
-                            {
-                              auto const* field = dyn_cast<FieldDecl>(member);
-                              return isa<StaticAssertDecl>(member) ||
-                                     (field != nullptr && hasInLayout(field->getType(), record, visited));
-                            });
-      }
-
-      // Calls the function with each class that this type names only through a pointer, reference or smart pointer.
-      // Records the others if the type is a value.
-      void visitType(QualType type, bool isValue, llvm::function_ref<void(CXXRecordDecl const*)> recordWeak)
-      {
-        type = type.getCanonicalType();
-
-        if (auto const* expansion = type->getAs<PackExpansionType>(); expansion != nullptr)
-        {
-          visitType(expansion->getPattern(), isValue, recordWeak);
-        }
-        else if (auto const* array = type->getAsArrayTypeUnsafe(); array != nullptr)
-        {
-          visitType(array->getElementType(), true, recordWeak);
-        }
-        else if (type->isMemberPointerType())
-        {
-          // In the Microsoft ABI, the definition determines the size.
-          recordEveryClass(type);
-        }
-        else if (auto const pointee = type->getPointeeType(); !pointee.isNull())
-        {
-          recordWeak(recordOf(pointee));
-          visitType(pointee, false, recordWeak);
-        }
-        else if (auto const* prototype = type->getAs<FunctionProtoType>(); prototype != nullptr)
-        {
-          visitType(prototype->getReturnType(), isValue, recordWeak);
-          llvm::for_each(
-            prototype->param_types(), [&](QualType parameter) { visitType(parameter, isValue, recordWeak); });
-        }
-        else if (auto const* enumeration = type->getAsEnumDecl(); enumeration != nullptr)
-        {
-          recordStrongFileID(enumeration->getLocation());
-        }
-        else if (auto const specialization = getSpecialization(type); specialization.declaration != nullptr)
-        {
-          visitSpecialization(type, specialization, isValue, recordWeak);
-        }
-        else if (isValue)
-        {
-          recordStrongRef(recordOf(type));
-        }
-      }
-
-      void visitSpecialization(QualType type,
-                               Specialization const& specialization,
-                               bool isValue,
-                               llvm::function_ref<void(CXXRecordDecl const*)> recordWeak)
-      {
-        auto const* decl = specialization.declaration;
-
-        if (isValue)
-        {
-          recordStrongRef(recordOf(type));
-        }
-
-        recordSpecialization(type);
-
-        if (wrapperKind(decl) != Wrapper::None)
-        {
-          // Only the first type is the pointee, even if it is scalar and a later deleter is a class.
-          bool isPointee = true;
-          forEachType(specialization.arguments,
-                      [&](QualType argument)
-                      {
-                        // A weak_ptr only observes an object that a shared_ptr manages.
-                        if (isPointee && !(decl->isInStdNamespace() && decl->getName() == "weak_ptr"))
-                        {
-                          recordWeak(recordOf(argument));
-                        }
-
-                        // The default deleter needs the definition only where it deletes an object.
-                        visitType(argument, isValue && !isPointee && !isDefaultDelete(argument), recordWeak);
-                        isPointee = false;
-                      });
-          return;
-        }
-
-        bool const isOpaque = !decl->isInStdNamespace() && !type->isDependentType();
-
-        if (isValue && isOpaque &&
-            !acceptsIncompleteInstantiation(
-              type, [this](TemplateDecl const& declaration) { return wrapperKind(&declaration) != Wrapper::None; }))
-        {
-          recordEveryClass(type);
-          return;
-        }
-
-        forEachType(specialization.arguments,
-                    [&](QualType argument)
-                    {
-                      auto visited = llvm::SmallPtrSet<Type const*, 8>{};
-                      auto const* record = argument->getBaseElementTypeUnsafe()->getAsCXXRecordDecl();
-                      visitType(argument,
-                                isValue && (!isOpaque || (record != nullptr && hasInLayout(type, *record, visited))),
-                                recordWeak);
-                    });
-      }
-
-      // The header of the template does not have to supply its specializations.
-      void recordSpecialization(QualType type)
-      {
-        auto const* record = dyn_cast_or_null<ClassTemplateSpecializationDecl>(recordOf(type));
-
-        if (record == nullptr)
-        {
-          return;
-        }
-
-        if (record->isExplicitSpecialization())
-        {
-          recordStrongFileID(record->getLocation());
-        }
-        else if (auto const* partial =
-                   record->getSpecializedTemplateOrPartial().dyn_cast<ClassTemplatePartialSpecializationDecl*>();
-                 partial != nullptr)
-        {
-          recordStrongFileID(partial->getLocation());
-        }
-      }
-
-      void visitWrittenType(QualType type)
-      {
-        visitType(type, true, [](CXXRecordDecl const*) {});
-      }
-
-      // Whether creating, copying or destroying an object can run code of the class template.
-      static bool hasMemberCode(CXXRecordDecl const& pattern)
-      {
-        return pattern.hasInClassInitializer() ||
-               llvm::any_of(pattern.methods(),
-                            [](CXXMethodDecl const* method)
-                            {
-                              return method->isUserProvided() &&
-                                     (isa<CXXConstructorDecl, CXXDestructorDecl>(method) ||
-                                      method->isCopyAssignmentOperator() || method->isMoveAssignmentOperator());
-                            });
-      }
-
-      // Classes that the destructor of this type destroys through a smart pointer.
-      void recordOwnedClasses(QualType type, llvm::SmallPtrSetImpl<Type const*>& visited)
-      {
-        auto const* element = type.getCanonicalType()->getBaseElementTypeUnsafe();
-
-        if (!element->isRecordType() || !visited.insert(element).second)
-        {
-          return;
-        }
-
-        auto const specialization = getSpecialization(QualType{element, 0});
-
-        if (auto const kind = wrapperKind(specialization.declaration); kind != Wrapper::None)
-        {
-          if (kind == Wrapper::Owning)
-          {
-            forEachType(specialization.arguments, [this](QualType argument) { recordEveryClass(argument); });
-          }
-
-          return;
-        }
-
-        auto const* definition = element->getAsCXXRecordDecl()->getDefinition();
-
-        if (definition == nullptr || definition->isInStdNamespace())
-        {
-          forEachType(specialization.arguments, [&](QualType argument) { recordOwnedClasses(argument, visited); });
-          return;
-        }
-
-        if (auto const* pattern = definition->getTemplateInstantiationPattern();
-            pattern != nullptr && hasMemberCode(*pattern))
-        {
-          recordEveryClass(QualType{element, 0});
-        }
-
-        for (auto const& base : definition->bases())
-        {
-          recordOwnedClasses(base.getType(), visited);
-        }
-
-        for (auto const* field : definition->fields())
-        {
-          recordOwnedClasses(field->getType(), visited);
-        }
-      }
-
-      void recordOwnedClasses(QualType type)
-      {
-        auto visited = llvm::SmallPtrSet<Type const*, 8>{};
-        recordOwnedClasses(type, visited);
-      }
-
-      bool shouldVisitTemplateInstantiations() const { return false; }
-
-      void recordDeclarationDependency(SourceLocation useLoc, SourceLocation declLoc)
-      {
-        // A provider's own uses of its declarations do not retain the include.
-        if (isMainFileUse(useLoc))
-        {
-          recordStrongFileID(declLoc);
-        }
-      }
-
-      void recordDirective(UsingDirectiveDecl const& directive)
-      {
-        directives.push_back({
-          .file = sm->getFileID(sm->getExpansionLoc(directive.getLocation())),
-          .nominated = directive.getNominatedNamespace(),
-        });
-      }
-
-      bool TraverseDecl(Decl* decl)
-      {
-        if (decl == nullptr)
-        {
-          return true;
-        }
-
-        if (auto const* directive = dyn_cast<UsingDirectiveDecl>(decl); directive != nullptr)
-        {
-          recordDirective(*directive);
-          recordMention(*directive->getNominatedNamespace(), directive->getLocation());
-        }
-
         // Another file cannot use a declaration on behalf of the main file.
-        if (!isa<TranslationUnitDecl>(decl) && decl->getLexicalDeclContext()->isFileContext())
+        if (declaration != nullptr && !isa<TranslationUnitDecl>(declaration) &&
+            declaration->getLexicalDeclContext()->isFileContext())
         {
-          auto const begin = sm->getExpansionLoc(decl->getBeginLoc());
+          auto const begin = _sources.getExpansionLoc(declaration->getBeginLoc());
 
-          if (auto const file = sm->getFileID(begin); begin.isValid() && !sm->isInMainFile(begin) &&
-                                                      file == sm->getFileID(sm->getExpansionLoc(decl->getEndLoc())))
+          if (begin.isValid() && !_sources.isInMainFile(begin) &&
+              _sources.isWrittenInSameFile(begin, _sources.getExpansionLoc(declaration->getEndLoc())))
           {
-            if (auto const* space = dyn_cast<NamespaceDecl>(decl); space != nullptr)
-            {
-              llvm::for_each(space->using_directives(),
-                             [this](UsingDirectiveDecl const* directive) { recordDirective(*directive); });
-            }
-
             return true;
           }
         }
 
-        auto const* definition = dyn_cast<FunctionDecl>(decl);
-        auto const functionScope = llvm::SaveAndRestore{function, definition != nullptr ? definition : function};
-        return Base::TraverseDecl(decl);
+        return Base::TraverseDecl(declaration);
       }
 
-      void recordMention(NamedDecl const& declaration, SourceLocation loc)
+      bool VisitFieldDecl(FieldDecl* field)
       {
-        if (!isMainFileUse(loc) || providers.contains(declaration.getCanonicalDecl()))
+        suggest(*field);
+        needObject(field->getType(), field->getLocation());
+        needOperand(field->getType(), field->hasInClassInitializer() ? field->getInClassInitializer() : nullptr);
+        return true;
+      }
+
+      bool VisitVarDecl(VarDecl* variable)
+      {
+        // The caller of a function that takes a smart pointer by value usually creates the object.
+        if (auto const type = variable->getType(); isa<ParmVarDecl>(variable))
+        {
+          if (type->isPointerType() || type->isReferenceType())
+          {
+            suggest(*variable);
+          }
+        }
+        else
+        {
+          needObject(type, variable->getLocation());
+          needOperand(type, variable->getInit());
+        }
+
+        return true;
+      }
+
+      bool TraverseConstructorInitializer(CXXCtorInitializer* initializer)
+      {
+        auto const* member = initializer->getAnyMember();
+        // Without a member, this initializes a base class or delegates to another constructor.
+        needOperand(
+          member != nullptr ? member->getType() : initializer->getTypeSourceInfo()->getType(), initializer->getInit());
+        return Base::TraverseConstructorInitializer(initializer);
+      }
+
+      bool VisitFunctionDecl(FunctionDecl* function)
+      {
+        if (function->getReturnType()->isDependentType() && function->isThisDeclarationADefinition())
+        {
+          needReturnedValues(function->getReturnType(), function->getBody());
+        }
+
+        // The base class omits the condition of explicit.
+        return TraverseStmt(ExplicitSpecifier::getFromDecl(function).getExpr());
+      }
+
+      bool VisitDeclRefExpr(DeclRefExpr* reference)
+      {
+        mention(*reference->getDecl(), reference->getLocation());
+        mention(*reference->getFoundDecl(), reference->getLocation());
+        return true;
+      }
+
+      bool VisitMemberExpr(MemberExpr* member)
+      {
+        mention(*member->getMemberDecl(), member->getMemberLoc());
+        return true;
+      }
+
+      bool VisitCXXConstructExpr(CXXConstructExpr* construct)
+      {
+        mention(*construct->getConstructor(), construct->getLocation());
+        return true;
+      }
+
+      bool VisitOverloadExpr(OverloadExpr* overloads)
+      {
+        for (auto const* declaration : overloads->decls())
+        {
+          mention(*declaration, overloads->getNameLoc());
+        }
+
+        needClasses(overloads->template_arguments());
+        return true;
+      }
+
+      // An instantiation can convert these operands, or find other functions for them.
+      bool VisitExpr(Expr* expression)
+      {
+        auto const isDependent = [](Stmt const* child)
+        {
+          auto const* operand = dyn_cast_or_null<Expr>(child);
+          return operand != nullptr && operand->isTypeDependent();
+        };
+
+        if (isa<MemberExpr>(expression) ||
+            (!expression->isTypeDependent() && llvm::none_of(expression->children(), isDependent)))
+        {
+          return true;
+        }
+
+        needOperand(expression);
+
+        for (auto const* child : expression->children())
+        {
+          needOperand(dyn_cast_or_null<Expr>(child));
+        }
+
+        return true;
+      }
+
+      bool VisitTagTypeLoc(TagTypeLoc typeLoc)
+      {
+        // 'struct X* next;' declares X if the header does not.
+        if (typeLoc.getElaboratedKeywordLoc().isInvalid() || typeLoc.getQualifierLoc())
+        {
+          mention(*typeLoc.getDecl(), typeLoc.getBeginLoc());
+        }
+
+        return true;
+      }
+
+      bool VisitTypedefTypeLoc(TypedefTypeLoc typeLoc)
+      {
+        mention(*typeLoc.getTypePtr()->getDecl(), typeLoc.getBeginLoc());
+        return true;
+      }
+
+      bool VisitUsingTypeLoc(UsingTypeLoc typeLoc)
+      {
+        mention(*typeLoc.getTypePtr()->getDecl(), typeLoc.getBeginLoc());
+        return true;
+      }
+
+      bool VisitTemplateSpecializationTypeLoc(TemplateSpecializationTypeLoc typeLoc)
+      {
+        auto const* type = typeLoc.getTypePtr();
+        auto const* declaration = type->getTemplateName().getAsTemplateDecl();
+
+        if (declaration != nullptr)
+        {
+          mention(*declaration, typeLoc.getBeginLoc());
+        }
+
+        // Where an instantiation selects a specialization, the class can already be incomplete.
+        if (type->isDependentType())
+        {
+          bool const isStandard = declaration != nullptr && declaration->isInStdNamespace();
+
+          for (auto const argument : typeArguments(type->template_arguments()))
+          {
+            // The containers and smart pointers of the library do not look into what they only point to.
+            isStandard ? needObject(argument, typeLoc.getBeginLoc()) : needClasses(argument, typeLoc.getBeginLoc());
+          }
+        }
+
+        return true;
+      }
+
+      // Clang decides about a constraint without a template parameter now, but not about 'Assignable<X> auto'.
+      bool VisitConceptReference(ConceptReference* reference)
+      {
+        if (auto const* written = reference->getTemplateArgsAsWritten(); written != nullptr)
+        {
+          needClasses(written->arguments());
+        }
+
+        return true;
+      }
+
+      bool VisitTypeTraitExpr(TypeTraitExpr* trait)
+      {
+        for (auto const* argument : trait->isValueDependent() ? trait->getArgs() : ArrayRef<TypeSourceInfo*>{})
+        {
+          needClasses(argument->getType(), trait->getBeginLoc());
+        }
+
+        return true;
+      }
+
+      bool VisitDependentScopeDeclRefExpr(DependentScopeDeclRefExpr* reference)
+      {
+        needClasses(reference->template_arguments());
+        return true;
+      }
+
+      bool VisitCXXDependentScopeMemberExpr(CXXDependentScopeMemberExpr* member)
+      {
+        needClasses(member->template_arguments());
+        return true;
+      }
+
+      // In the Microsoft ABI, the definition of the class determines the size.
+      bool VisitMemberPointerTypeLoc(MemberPointerTypeLoc typeLoc)
+      {
+        if (auto const* record = typeLoc.getTypePtr()->getMostRecentCXXRecordDecl(); record != nullptr)
+        {
+          needDefinition(*record, typeLoc.getBeginLoc());
+        }
+
+        return true;
+      }
+
+    private:
+      bool isInMainFile(SourceLocation location) const
+      {
+        return location.isValid() && _sources.isInMainFile(_sources.getExpansionLoc(location));
+      }
+
+      bool isSmartPointer(TemplateDecl const& declaration) const
+      {
+        // A weak_ptr only observes an object that a shared_ptr manages.
+        return (declaration.isInStdNamespace() &&
+                (declaration.getName() == "shared_ptr" || declaration.getName() == "unique_ptr")) ||
+               llvm::any_of(_customSmartPointerNames,
+                            [&](StringRef name)
+                            {
+                              return name.contains("::")
+                                       ? hasQualifiedName(declaration, name)
+                                       : declaration.getDeclName().isIdentifier() && name == declaration.getName();
+                            });
+      }
+
+      void suggest(DeclaratorDecl const& declaration)
+      {
+        if (!isInMainFile(declaration.getLocation()) ||
+            _sources.isInSystemHeader(_sources.getSpellingLoc(declaration.getLocation())))
         {
           return;
         }
 
-        auto files = llvm::SmallVector<FileID, 1>{};
-
-        for (auto const* redecl : declaration.redecls())
+        auto const suggestClass = [&](CXXRecordDecl const& record)
         {
-          if (auto const location = redecl->getLocation(); !isMainFileUse(location))
+          if (hasWrittenRecord(declaration.getType(), record) &&
+              llvm::none_of(_suggestions,
+                            [&](Suggestion const& other)
+                            { return other.declaration == &declaration && declaresSameEntity(other.record, &record); }))
           {
-            files.push_back(sm->getFileID(sm->getExpansionLoc(location)));
+            _suggestions.push_back({.declaration = &declaration, .record = &record});
           }
-          else if (location == loc || sm->isBeforeInTranslationUnit(location, loc))
+        };
+
+        auto const suggestPointee = [&](CXXRecordDecl const& record, bool isPointee)
+        {
+          if (isPointee)
+          {
+            suggestClass(record);
+          }
+
+          if (auto const [pointer, arguments] = getSpecialization(record.getASTContext().getCanonicalTagType(&record));
+              pointer != nullptr && isSmartPointer(*pointer) && !arguments.empty() &&
+              arguments.front().getKind() == TemplateArgument::Type)
+          {
+            if (auto const* pointee = arguments.front().getAsType()->getAsCXXRecordDecl(); pointee != nullptr)
+            {
+              suggestClass(*pointee);
+            }
+          }
+        };
+        ClassFinder{suggestPointee}.visit(declaration.getType());
+      }
+
+      void mention(NamedDecl const& declaration, SourceLocation location)
+      {
+        // Clang makes the function from the latest declaration of the template, but any of them is enough.
+        if (auto const* function = dyn_cast<FunctionDecl>(&declaration);
+            function != nullptr && function->getPrimaryTemplate() != nullptr &&
+            function->getTemplateSpecializationKind() != TSK_ExplicitSpecialization)
+        {
+          mention(*function->getPrimaryTemplate(), location);
+          return;
+        }
+
+        if (!isInMainFile(location) || _mentions.contains(declaration.getCanonicalDecl()))
+        {
+          return;
+        }
+
+        auto files = SmallVector<FileEntry const*, 1>{};
+
+        for (auto const* redeclaration : declaration.redecls())
+        {
+          auto const place = _sources.getExpansionLoc(redeclaration->getLocation());
+
+          if (!_sources.isInMainFile(place))
+          {
+            files.push_back(_sources.getFileEntryForID(_sources.getFileID(place)));
+          }
+          else if (redeclaration->getLocation() == location ||
+                   _sources.isBeforeInTranslationUnit(redeclaration->getLocation(), location))
           {
             return;
           }
@@ -700,1119 +437,340 @@ namespace clang::tidy::aobus
 
         if (!files.empty())
         {
-          providers.insert({declaration.getCanonicalDecl(), std::move(files)});
+          _mentions.insert({declaration.getCanonicalDecl(), std::move(files)});
         }
       }
 
-      bool TraverseFriendDecl(FriendDecl* decl)
+      void needDefinition(CXXRecordDecl const& record, SourceLocation location)
       {
-        // 'friend class X;' itself declares X.
-        auto const typeScope =
-          llvm::SaveAndRestore<bool>{isInsideType, isInsideType || decl->getFriendType() != nullptr};
-        return Base::TraverseFriendDecl(decl);
-      }
-
-      bool TraverseStmt(Stmt* statement, DataRecursionQueue* queue = nullptr)
-      {
-        if (queue != nullptr)
+        if (isInMainFile(location))
         {
-          return Base::TraverseStmt(statement, queue);
+          _completeClasses.insert(record.getCanonicalDecl());
         }
-
-        auto const typeScope = llvm::SaveAndRestore<bool>{isInsideType, false};
-        return Base::TraverseStmt(statement);
       }
 
-      bool TraverseLambdaExpr(LambdaExpr* expr, DataRecursionQueue* queue = nullptr)
+      void needObject(QualType type, SourceLocation location)
       {
-        auto const functionScope = llvm::SaveAndRestore<FunctionDecl const*>{function, expr->getCallOperator()};
-        return Base::TraverseLambdaExpr(expr, queue);
-      }
-
-      bool TraverseLambdaCapture(LambdaExpr* expr, LambdaCapture const* capture, Expr* init)
-      {
-        if (capture->getCaptureKind() == LCK_ByRef)
+        if (auto const* record = type->getBaseElementTypeUnsafe()->getAsCXXRecordDecl(); record != nullptr)
         {
-          allowBinding(init);
+          needDefinition(*record, location);
         }
-
-        return Base::TraverseLambdaCapture(expr, capture, init);
       }
 
-      bool TraverseConstructorInitializer(CXXCtorInitializer* init)
+      void needClasses(QualType type, SourceLocation location)
       {
-        if (auto const* member = init->getAnyMember(); member != nullptr && member->getType()->isReferenceType())
-        {
-          allowBinding(init->getInit());
-        }
-
-        return Base::TraverseConstructorInitializer(init);
+        auto const need = [&](CXXRecordDecl const& record, bool /*isPointee*/) { needDefinition(record, location); };
+        ClassFinder{need}.visit(type);
       }
 
-      bool TraverseTypeLoc(TypeLoc typeLoc, bool traverseQualifier = true)
+      void needClasses(ArrayRef<TemplateArgumentLoc> arguments)
       {
-        if (typeLoc.isNull())
+        for (auto const& argument : arguments)
         {
-          return true;
-        }
-
-        if (!isInsideType && isMainFileUse(typeLoc.getBeginLoc()))
-        {
-          visitWrittenType(typeLoc.getType());
-        }
-
-        auto const typeScope = llvm::SaveAndRestore<bool>{isInsideType, true};
-        return Base::TraverseTypeLoc(typeLoc, traverseQualifier);
-      }
-
-      bool TraverseNestedNameSpecifierLoc(NestedNameSpecifierLoc qualifier)
-      {
-        if (qualifier && isMainFileUse(qualifier.getBeginLoc()))
-        {
-          if (auto const specifier = qualifier.getNestedNameSpecifier();
-              specifier.getKind() == NestedNameSpecifier::Kind::Type)
+          if (argument.getArgument().getKind() == TemplateArgument::Type)
           {
-            recordEveryClass(QualType{specifier.getAsType(), 0});
-          }
-          else if (specifier.getKind() == NestedNameSpecifier::Kind::Namespace)
-          {
-            if (auto const* alias = dyn_cast<NamespaceAliasDecl>(specifier.getAsNamespaceAndPrefix().Namespace);
-                alias != nullptr)
-            {
-              recordStrongFileID(alias->getLocation());
-            }
+            needClasses(argument.getArgument().getAsType(), argument.getLocation());
           }
         }
-
-        return Base::TraverseNestedNameSpecifierLoc(qualifier);
       }
 
-      // The arguments of a type belong to that type. The others select a function, a variable or a concept.
-      bool TraverseTemplateArgumentLoc(TemplateArgumentLoc const& argument)
+      void needOperand(Expr const* operand)
       {
-        if (isMainFileUse(argument.getLocation()))
+        // Clang decides about the elements when it knows the type of the object.
+        if (isa_and_nonnull<ParenListExpr, InitListExpr>(operand))
         {
-          if (auto const kind = argument.getArgument().getKind(); kind == TemplateArgument::Type && !isInsideType)
+          for (auto const* element : operand->children())
           {
-            recordEveryUse(argument.getArgument().getAsType());
-          }
-          else if (kind == TemplateArgument::Template || kind == TemplateArgument::TemplateExpansion)
-          {
-            recordTemplate(argument.getArgument().getAsTemplateOrTemplatePattern().getAsTemplateDecl());
+            needOperand(dyn_cast_or_null<Expr>(element));
           }
         }
-
-        return Base::TraverseTemplateArgumentLoc(argument);
-      }
-
-      bool VisitConceptReference(ConceptReference* reference)
-      {
-        recordDeclarationDependency(reference->getBeginLoc(), reference->getNamedConcept()->getLocation());
-        return true;
-      }
-
-      bool VisitTypedefTypeLoc(TypedefTypeLoc typeLoc)
-      {
-        recordDeclarationDependency(typeLoc.getBeginLoc(), typeLoc.getTypePtr()->getDecl()->getLocation());
-        return true;
-      }
-
-      bool VisitUsingTypeLoc(UsingTypeLoc typeLoc)
-      {
-        recordDeclarationDependency(typeLoc.getBeginLoc(), typeLoc.getTypePtr()->getDecl()->getLocation());
-        return true;
-      }
-
-      bool VisitTagTypeLoc(TagTypeLoc typeLoc)
-      {
-        if (auto const* tag = typeLoc.getDecl(); tag->getDeclContext()->isRecord())
+        else if (operand != nullptr)
         {
-          recordDeclarationDependency(typeLoc.getBeginLoc(), tag->getCanonicalDecl()->getLocation());
-        }
-        // 'struct X* next;' declares X if the header does not.
-        else if (typeLoc.getElaboratedKeywordLoc().isInvalid() || typeLoc.getQualifierLoc())
-        {
-          recordMention(*tag, typeLoc.getBeginLoc());
-        }
-
-        return true;
-      }
-
-      bool VisitNamespaceAliasDecl(NamespaceAliasDecl* decl)
-      {
-        recordMention(*decl->getNamespace(), decl->getLocation());
-        return true;
-      }
-
-      bool VisitTemplateSpecializationTypeLoc(TemplateSpecializationTypeLoc typeLoc)
-      {
-        if (!isMainFileUse(typeLoc.getBeginLoc()))
-        {
-          return true;
-        }
-
-        auto const* decl = typeLoc.getTypePtr()->getTemplateName().getAsTemplateDecl();
-        recordTemplate(decl);
-
-        if (decl == nullptr || (wrapperKind(decl) == Wrapper::None && !acceptsIncompleteArguments(*decl)))
-        {
-          forEachType(
-            typeLoc.getTypePtr()->template_arguments(), [this](QualType argument) { recordEveryClass(argument); });
-        }
-
-        return true;
-      }
-
-      bool VisitDeducedTemplateSpecializationTypeLoc(DeducedTemplateSpecializationTypeLoc typeLoc)
-      {
-        if (isMainFileUse(typeLoc.getBeginLoc()))
-        {
-          recordTemplate(typeLoc.getTypePtr()->getTemplateName().getAsTemplateDecl());
-        }
-
-        return true;
-      }
-
-      bool VisitUsingDecl(UsingDecl* decl)
-      {
-        for (auto const* shadow : decl->shadows())
-        {
-          recordDeclarationDependency(decl->getLocation(), shadow->getTargetDecl()->getLocation());
-        }
-
-        return true;
-      }
-
-      bool VisitUsingEnumDecl(UsingEnumDecl* decl)
-      {
-        recordDeclarationDependency(decl->getLocation(), decl->getEnumDecl()->getLocation());
-        return true;
-      }
-
-      bool VisitTypeTraitExpr(TypeTraitExpr* expr)
-      {
-        if (isMainFileUse(expr->getExprLoc()))
-        {
-          llvm::for_each(
-            expr->getArgs(), [this](TypeSourceInfo const* argument) { recordEveryClass(argument->getType()); });
-        }
-
-        return true;
-      }
-
-      void recordWeakRefs(DeclaratorDecl const& decl)
-      {
-        visitType(
-          decl.getType(),
-          false,
-          [&](CXXRecordDecl const* record)
-          {
-            if (record != nullptr &&
-                llvm::none_of(weakRefs,
-                              [&](WeakRef const& other)
-                              { return other.declaration == &decl && declaresSameEntity(other.record, record); }))
-            {
-              weakRefs.push_back({.declaration = &decl, .record = record->getCanonicalDecl()});
-            }
-          });
-      }
-
-      bool VisitFieldDecl(FieldDecl* decl)
-      {
-        if (isMainHeaderUse(decl->getLocation()))
-        {
-          recordWeakRefs(*decl);
-        }
-
-        return true;
-      }
-
-      bool VisitParmVarDecl(ParmVarDecl* decl)
-      {
-        // The caller of a function that takes a smart pointer by value usually creates the object.
-        if (QualType const type = decl->getType();
-            isMainHeaderUse(decl->getLocation()) && (type->isPointerType() || type->isReferenceType()))
-        {
-          recordWeakRefs(*decl);
-        }
-
-        return true;
-      }
-
-      bool VisitVarDecl(VarDecl* decl)
-      {
-        if (!isMainFileUse(decl->getLocation()))
-        {
-          return true;
-        }
-
-        if (decl->isExceptionVariable())
-        {
-          recordEveryClass(decl->getType());
-        }
-        else if (decl->getType()->isDependentType())
-        {
-          recordOperand(decl->getInit());
-        }
-        else if (decl->getType()->isReferenceType() && !isa<DecompositionDecl>(decl) && !decl->isCXXForRangeDecl())
-        {
-          allowBinding(decl->getInit(), decl->getType());
-        }
-
-        return true;
-      }
-
-      bool VisitCXXCatchStmt(CXXCatchStmt* statement)
-      {
-        if (auto const type = statement->getCaughtType(); !type.isNull() && isMainFileUse(statement->getBeginLoc()))
-        {
-          recordEveryClass(type);
-        }
-
-        return true;
-      }
-
-      bool VisitFunctionDecl(FunctionDecl* decl)
-      {
-        if (!isMainFileUse(decl->getLocation()) || !decl->isThisDeclarationADefinition())
-        {
-          return true;
-        }
-
-        llvm::for_each(
-          decl->parameters(), [this](ParmVarDecl const* parameter) { recordOwnedClasses(parameter->getType()); });
-
-        // An inline or defaulted special member can destroy the members of its class.
-        if (auto const* method = dyn_cast<CXXMethodDecl>(decl);
-            method != nullptr && !method->isDeleted() &&
-            (isa<CXXConstructorDecl, CXXDestructorDecl>(method) || method->isDefaulted()))
-        {
-          for (auto const& base : method->getParent()->bases())
-          {
-            recordOwnedClasses(base.getType());
-          }
-
-          for (auto const* field : method->getParent()->fields())
-          {
-            recordOwnedClasses(field->getType());
-          }
-        }
-
-        return true;
-      }
-
-      bool VisitCXXMethodDecl(CXXMethodDecl* decl)
-      {
-        for (auto const* overridden : decl->overridden_methods())
-        {
-          if (isMainFileUse(decl->getLocation()) &&
-              !ASTContext::hasSameType(decl->getReturnType(), overridden->getReturnType()))
-          {
-            recordEveryClass(decl->getReturnType());
-          }
-        }
-
-        return true;
-      }
-
-      void recordLayoutUse(QualType type, SourceLocation location)
-      {
-        if (isMainFileUse(location))
-        {
-          // sizeof(pointer) and sizeof(wrapper) do not need the pointee's layout.
-          visitWrittenType(type.getNonReferenceType());
+          needClasses(operand->getType(), operand->getExprLoc());
         }
       }
 
-      bool VisitUnaryExprOrTypeTraitExpr(UnaryExprOrTypeTraitExpr* expr)
+      // Only an instantiation initializes an object of a dependent type.
+      void needOperand(QualType objectType, Expr const* initializer)
       {
-        recordLayoutUse(expr->getTypeOfArgument(), expr->getExprLoc());
-        return true;
-      }
-
-      bool VisitCXXTypeidExpr(CXXTypeidExpr* expr)
-      {
-        recordLayoutUse(
-          expr->isTypeOperand() ? expr->getTypeOperandSourceInfo()->getType() : expr->getExprOperand()->getType(),
-          expr->getExprLoc());
-        return true;
-      }
-
-      void recordPointeeLayout(Expr const* operand)
-      {
-        if (auto const type = operand->getType(); type->isPointerType())
+        if (objectType->isDependentType())
         {
-          recordLayoutUse(type->getPointeeType(), operand->getExprLoc());
+          needOperand(initializer);
         }
       }
 
-      // A reference to the same type can bind to an object without looking into it.
-      void allowBinding(Expr const* expr, QualType target = {})
+      void needReturnedValues(QualType returnType, Stmt const* statement)
       {
-        if (expr != nullptr && expr->isGLValue() &&
-            (target.isNull() || (target->isReferenceType() &&
-                                 ASTContext::hasSameUnqualifiedType(target.getNonReferenceType(), expr->getType()))))
-        {
-          bindings.insert(expr);
-        }
-
-        // The traversal visits the list as written, not the converted list.
-        if (auto const* list = dyn_cast_or_null<InitListExpr>(expr); list != nullptr && list->getNumInits() == 1)
-        {
-          allowBinding(list->getInit(0), target);
-        }
-      }
-
-      void allowNestedBindings(Expr const* expr)
-      {
-        if (auto const* conditional = dyn_cast<AbstractConditionalOperator>(expr); conditional != nullptr)
-        {
-          allowBinding(conditional->getTrueExpr());
-          allowBinding(conditional->getFalseExpr());
-        }
-        else if (auto const* comma = dyn_cast<BinaryOperator>(expr); comma != nullptr && comma->isCommaOp())
-        {
-          allowBinding(comma->getRHS());
-        }
-        else if (auto const* cast = dyn_cast<CastExpr>(expr); cast != nullptr && cast->getCastKind() == CK_NoOp)
-        {
-          allowBinding(cast->getSubExpr());
-        }
-        else if (auto const* parens = dyn_cast<ParenExpr>(expr); parens != nullptr)
-        {
-          allowBinding(parens->getSubExpr());
-        }
-      }
-
-      bool VisitExpr(Expr* expr)
-      {
-        if (!isMainFileUse(expr->getExprLoc()))
-        {
-          return true;
-        }
-
-        if (bindings.erase(expr))
-        {
-          allowNestedBindings(expr);
-          return true;
-        }
-
-        QualType const type = expr->getType();
-
-        // A list of dependent initializers has no type.
-        if (type.isNull())
-        {
-          return true;
-        }
-
-        if (type->isMemberPointerType())
-        {
-          recordEveryClass(type);
-          return true;
-        }
-
-        if (!type->isRecordType())
-        {
-          return true;
-        }
-
-        auto const specialization = getSpecialization(type);
-
-        // A standard smart pointer can inherit its members from an implementation class.
-        if (auto const* cast = dyn_cast<ImplicitCastExpr>(expr);
-            cast != nullptr &&
-            wrapperKind(getSpecialization(cast->getSubExpr()->getType()).declaration) != Wrapper::None)
-        {
-          return true;
-        }
-
-        if (auto const kind = wrapperKind(specialization.declaration); kind != Wrapper::None)
-        {
-          // The members that destroy or replace the object are recorded with their calls.
-          if (expr->isPRValue())
-          {
-            recordOwnedClasses(type);
-          }
-
-          return true;
-        }
-
-        if (specialization.declaration != nullptr && !specialization.declaration->isInStdNamespace())
-        {
-          recordEveryClass(type);
-        }
-
-        recordStrongRef(recordOf(type));
-        forEachType(specialization.arguments, [this](QualType argument) { visitWrittenType(argument); });
-
-        if (specialization.declaration != nullptr || expr->isPRValue())
-        {
-          recordOwnedClasses(type);
-        }
-
-        return true;
-      }
-
-      // The expression can be converted to a type that only the instantiation or the runtime knows.
-      void recordOperand(Expr const* expr)
-      {
-        if (expr == nullptr)
+        if (statement == nullptr || isa<LambdaExpr>(statement))
         {
           return;
         }
 
-        if (isa<InitListExpr, ParenListExpr>(expr))
+        if (auto const* returned = dyn_cast<ReturnStmt>(statement); returned != nullptr)
         {
-          llvm::for_each(expr->children(), [this](Stmt const* child) { recordOperand(dyn_cast<Expr>(child)); });
-        }
-        else if (auto const type = expr->IgnoreImpCasts()->getType(); !type.isNull())
-        {
-          recordEveryClass(type);
-        }
-      }
-
-      // Whether the operands of this statement are only copied, compared or passed on, or examined elsewhere.
-      static bool acceptsIncompleteOperands(Stmt const& statement)
-      {
-        if (auto const* cast = dyn_cast<CastExpr>(&statement); cast != nullptr)
-        {
-          // Even an identity dynamic_cast needs the definition.
-          return !isa<CXXDynamicCastExpr>(cast) && cast->getCastKind() != CK_Dependent;
+          needOperand(returnType, returned->getRetValue());
         }
 
-        if (isa<UnaryOperator, BinaryOperator, AbstractConditionalOperator>(statement))
+        for (auto const* child : statement->children())
         {
-          return !cast<Expr>(statement).isTypeDependent();
-        }
-
-        return isa<ParenExpr,
-                   ArraySubscriptExpr,
-                   MemberExpr,
-                   CallExpr,
-                   CXXConstructExpr,
-                   CXXInheritedCtorInitExpr,
-                   InitListExpr,
-                   ParenListExpr,
-                   CXXParenListInitExpr,
-                   DesignatedInitExpr,
-                   CXXNewExpr,
-                   CXXDeleteExpr,
-                   LambdaExpr,
-                   FullExpr,
-                   OpaqueValueExpr,
-                   MaterializeTemporaryExpr,
-                   CXXBindTemporaryExpr,
-                   CXXDefaultArgExpr,
-                   CXXDefaultInitExpr,
-                   CXXStdInitializerListExpr,
-                   ArrayInitLoopExpr,
-                   UnaryExprOrTypeTraitExpr,
-                   CXXTypeidExpr,
-                   CXXNoexceptExpr,
-                   CXXRewrittenBinaryOperator,
-                   UnresolvedMemberExpr,
-                   CXXDependentScopeMemberExpr>(statement) ||
-               isa<CompoundStmt,
-                   DeclStmt,
-                   IfStmt,
-                   SwitchStmt,
-                   SwitchCase,
-                   WhileStmt,
-                   DoStmt,
-                   ForStmt,
-                   CXXForRangeStmt,
-                   LabelStmt,
-                   AttributedStmt,
-                   ReturnStmt,
-                   CXXTryStmt,
-                   CXXCatchStmt>(statement);
-      }
-
-      bool VisitStmt(Stmt* statement)
-      {
-        if (isMainFileUse(statement->getBeginLoc()) && !acceptsIncompleteOperands(*statement))
-        {
-          llvm::for_each(
-            statement->children(), [this](Stmt const* child) { recordOperand(dyn_cast_or_null<Expr>(child)); });
-        }
-
-        return true;
-      }
-
-      bool VisitCompoundStmt(CompoundStmt* statement)
-      {
-        for (auto const* child : statement->body())
-        {
-          allowBinding(dyn_cast<Expr>(child));
-        }
-
-        return true;
-      }
-
-      bool VisitReturnStmt(ReturnStmt* statement)
-      {
-        if (function != nullptr && !function->getReturnType()->isDependentType())
-        {
-          allowBinding(statement->getRetValue(), function->getReturnType());
-        }
-        else
-        {
-          recordOperand(statement->getRetValue());
-        }
-
-        return true;
-      }
-
-      bool VisitUnaryOperator(UnaryOperator* expr)
-      {
-        if (expr->isIncrementDecrementOp())
-        {
-          recordPointeeLayout(expr->getSubExpr());
-        }
-        else if (expr->getOpcode() == UO_AddrOf)
-        {
-          allowBinding(expr->getSubExpr());
-        }
-
-        return true;
-      }
-
-      bool VisitBinaryOperator(BinaryOperator* expr)
-      {
-        if (expr->isAdditiveOp() || expr->getOpcode() == BO_AddAssign || expr->getOpcode() == BO_SubAssign ||
-            expr->getOpcode() == BO_PtrMemI)
-        {
-          recordPointeeLayout(expr->getLHS());
-          recordPointeeLayout(expr->getRHS());
-        }
-
-        return true;
-      }
-
-      bool VisitArraySubscriptExpr(ArraySubscriptExpr* expr)
-      {
-        recordPointeeLayout(expr->getBase());
-        return true;
-      }
-
-      void recordClassUse(QualType type)
-      {
-        recordStrongRef(type->getPointeeOrArrayElementType()->getAsCXXRecordDecl());
-      }
-
-      bool VisitCastExpr(CastExpr* expr)
-      {
-        if (auto const kind = expr->getCastKind(); kind == CK_ToVoid)
-        {
-          allowBinding(expr->getSubExpr());
-        }
-        else if ((kind == CK_DerivedToBase || kind == CK_UncheckedDerivedToBase || kind == CK_BaseToDerived ||
-                  kind == CK_Dynamic) &&
-                 isMainFileUse(expr->getExprLoc()))
-        {
-          recordClassUse(expr->getSubExpr()->getType());
-          recordClassUse(expr->getType());
-        }
-
-        return true;
-      }
-
-      bool VisitMemberExpr(MemberExpr* expr)
-      {
-        if (!isMainFileUse(expr->getExprLoc()))
-        {
-          return true;
-        }
-
-        if (expr->isArrow())
-        {
-          recordPointeeLayout(expr->getBase());
-        }
-
-        if (auto const* owner = dyn_cast<CXXRecordDecl>(expr->getMemberDecl()->getDeclContext()); owner != nullptr)
-        {
-          recordStrongRef(owner);
-        }
-
-        return true;
-      }
-
-      // The members of a class can be overloaded or have dependent arguments.
-      bool VisitUnresolvedMemberExpr(UnresolvedMemberExpr* expr)
-      {
-        if (expr->isArrow())
-        {
-          recordLayoutUse(expr->getBaseType()->getPointeeType(), expr->getExprLoc());
-        }
-
-        return true;
-      }
-
-      bool VisitCXXDependentScopeMemberExpr(CXXDependentScopeMemberExpr* expr)
-      {
-        if (expr->isArrow() && !expr->getBaseType()->getPointeeType().isNull())
-        {
-          recordLayoutUse(expr->getBaseType()->getPointeeType(), expr->getExprLoc());
-        }
-
-        return true;
-      }
-
-      bool VisitOverloadExpr(OverloadExpr* expr)
-      {
-        for (auto const* declaration : expr->decls())
-        {
-          recordDeclarationDependency(expr->getExprLoc(), declaration->getUnderlyingDecl()->getLocation());
-        }
-
-        return true;
-      }
-
-      bool VisitDeclRefExpr(DeclRefExpr* expr)
-      {
-        if (!isMainFileUse(expr->getExprLoc()))
-        {
-          return true;
-        }
-
-        auto const* declaration = expr->getDecl();
-
-        if (auto const* method = dyn_cast<CXXMethodDecl>(declaration); method != nullptr)
-        {
-          recordStrongRef(method->getParent());
-        }
-        else if (auto const* variable = dyn_cast<VarDecl>(declaration);
-                 isa<FunctionDecl>(declaration) || (variable != nullptr && variable->isFileVarDecl()))
-        {
-          recordStrongFileID(declaration->getLocation());
-        }
-        // An opaque enum declaration names the type but not its enumerators.
-        else if (auto const* enumerator = dyn_cast<EnumConstantDecl>(declaration); enumerator != nullptr)
-        {
-          recordStrongFileID(enumerator->getLocation());
-        }
-
-        return true;
-      }
-
-      static bool isOpaqueFunction(ValueDecl const& declaration)
-      {
-        auto const* callee = dyn_cast<FunctionDecl>(&declaration);
-        return callee != nullptr && isOpaqueTemplate(*callee);
-      }
-
-      bool TraverseDeclRefExpr(DeclRefExpr* expr, DataRecursionQueue* queue = nullptr)
-      {
-        auto const typeScope = llvm::SaveAndRestore<bool>{isInsideType, isOpaqueFunction(*expr->getDecl())};
-        return Base::TraverseDeclRefExpr(expr, queue);
-      }
-
-      bool TraverseMemberExpr(MemberExpr* expr, DataRecursionQueue* queue = nullptr)
-      {
-        auto const typeScope = llvm::SaveAndRestore<bool>{isInsideType, isOpaqueFunction(*expr->getMemberDecl())};
-        return Base::TraverseMemberExpr(expr, queue);
-      }
-
-      void recordTemplateArguments(FunctionDecl const& callee)
-      {
-        if (auto const* arguments = callee.getTemplateSpecializationArgs();
-            arguments != nullptr && !isOpaqueTemplate(callee))
-        {
-          forEachType(arguments->asArray(), [this](QualType argument) { recordEveryUse(argument); });
-        }
-      }
-
-      void recordArguments(ArrayRef<Expr const*> arguments)
-      {
-        llvm::for_each(arguments, [this](Expr const* argument) { recordOperand(argument); });
-      }
-
-      // The definition of an argument can decide which functions the compiler finds and examines.
-      static bool isIndependentCall(CallExpr const& expr, FunctionDecl const& callee)
-      {
-        return !expr.usesADL() && hasOnlyIndependentOverloads(callee) &&
-               (callee.getBuiltinID() == 0 ||
-                !callee.getASTContext().BuiltinInfo.hasCustomTypechecking(callee.getBuiltinID()));
-      }
-
-      void allowReferenceArguments(FunctionDecl const& callee, ArrayRef<Expr const*> arguments)
-      {
-        for (auto const& [parameter, argument] : llvm::zip(callee.parameters(), arguments))
-        {
-          allowBinding(argument, parameter->getType());
-        }
-      }
-
-      bool VisitCallExpr(CallExpr* expr)
-      {
-        if (!isMainFileUse(expr->getExprLoc()))
-        {
-          return true;
-        }
-
-        auto const* callee = expr->getDirectCallee();
-        auto const arguments = ArrayRef<Expr const*>{expr->getArgs(), expr->getNumArgs()};
-
-        if (callee == nullptr)
-        {
-          // Argument-dependent lookup can still find functions of the omitted header.
-          if (expr->isTypeDependent() || expr->getCallee()->isTypeDependent())
-          {
-            recordArguments(arguments);
-          }
-
-          return true;
-        }
-
-        if (auto const* operation = dyn_cast<CXXOperatorCallExpr>(expr); operation != nullptr)
-        {
-          visitOperatorCall(*operation, *callee, arguments);
-          return true;
-        }
-
-        // These only change the type of a reference.
-        if (callee->isInStdNamespace() && callee->getIdentifier() != nullptr &&
-            llvm::is_contained({"move", "forward", "addressof", "as_const"}, callee->getName()) &&
-            callee->getNumParams() == 1)
-        {
-          allowBinding(arguments.front());
-          return true;
-        }
-
-        if (!callee->isInStdNamespace() && !isIndependentCall(*expr, *callee))
-        {
-          recordArguments(arguments);
-        }
-
-        recordTemplateArguments(*callee);
-        allowReferenceArguments(*callee, arguments);
-        return true;
-      }
-
-      // Comparing two smart pointers of one type compares their addresses.
-      static bool isAddressComparison(CXXOperatorCallExpr const& expr,
-                                      FunctionDecl const& callee,
-                                      ArrayRef<Expr const*> arguments)
-      {
-        return expr.isComparisonOp() && callee.isInStdNamespace() && arguments.size() == 2 &&
-               (llvm::any_of(arguments, [](Expr const* argument) { return argument->getType()->isNullPtrType(); }) ||
-                ASTContext::hasSameUnqualifiedType(arguments.front()->getType(), arguments.back()->getType()));
-      }
-
-      static bool isAtomicPointer(Expr const& object)
-      {
-        auto const* declaration = getSpecialization(object.getType().getNonReferenceType()).declaration;
-        return declaration != nullptr && declaration->isInStdNamespace() &&
-               llvm::is_contained({"atomic", "atomic_ref"}, declaration->getName());
-      }
-
-      void visitOperatorCall(CXXOperatorCallExpr const& expr,
-                             FunctionDecl const& callee,
-                             ArrayRef<Expr const*> arguments)
-      {
-        // In libc++, dereferencing a std::unique_ptr calls a member template.
-        bool const isDereference =
-          expr.getOperator() == OO_Star && arguments.size() == 1 &&
-          wrapperKind(getSpecialization(arguments.front()->IgnoreParenImpCasts()->getType()).declaration) !=
-            Wrapper::None;
-
-        if (!isDereference && !isAddressComparison(expr, callee, arguments))
-        {
-          recordTemplateArguments(callee);
-        }
-
-        // Except for an assignment, the operators of an atomic pointer move it.
-        if (auto const& object = *arguments.front()->IgnoreParenImpCasts();
-            expr.getOperator() != OO_Equal && isAtomicPointer(object))
-        {
-          recordEveryClass(object.getType());
-        }
-
-        if (expr.getOperator() == OO_Call)
-        {
-          allowReferenceArguments(callee, arguments.drop_front());
-        }
-
-        if (expr.getOperator() == OO_Equal)
-        {
-          recordOwnedClasses(arguments.front()->IgnoreParenImpCasts()->getType());
-        }
-      }
-
-      bool VisitCXXMemberCallExpr(CXXMemberCallExpr* expr)
-      {
-        auto const* method = expr->getMethodDecl();
-
-        if (method == nullptr || !isMainFileUse(expr->getExprLoc()))
-        {
-          return true;
-        }
-
-        if (method->getIdentifier() == nullptr
-              ? !isa<CXXConversionDecl>(method)
-              : !llvm::is_contained({"get", "release", "get_deleter"}, method->getName()))
-        {
-          // Even a no-argument reset can instantiate unique_ptr's default deleter.
-          auto const type = expr->getImplicitObjectArgument()->IgnoreParenImpCasts()->getType();
-          recordOwnedClasses(type->isPointerType() ? type->getPointeeType() : type);
-        }
-
-        if (auto const& object = *expr->getImplicitObjectArgument()->IgnoreParenImpCasts();
-            method->getIdentifier() != nullptr && method->getName().starts_with("fetch_") && isAtomicPointer(object))
-        {
-          recordEveryClass(object.getType());
-        }
-
-        return true;
-      }
-
-      bool VisitCXXConstructExpr(CXXConstructExpr* expr)
-      {
-        if (auto const& constructor = *expr->getConstructor(); isMainFileUse(expr->getExprLoc()))
-        {
-          // Constructing a shared_ptr from a raw pointer must establish how to delete it.
-          auto const arguments = ArrayRef<Expr const*>{expr->getArgs(), expr->getNumArgs()};
-
-          if (!constructor.isInStdNamespace() && !hasOnlyIndependentOverloads(constructor))
-          {
-            recordArguments(arguments);
-          }
-
-          recordTemplateArguments(constructor);
-          allowReferenceArguments(constructor, arguments);
-        }
-
-        return true;
-      }
-
-      bool VisitCXXDeleteExpr(CXXDeleteExpr* expr)
-      {
-        if (isMainFileUse(expr->getExprLoc()) && !expr->getDestroyedType().isNull())
-        {
-          recordEveryUse(expr->getDestroyedType());
-        }
-
-        return true;
-      }
-
-      bool VisitCXXNewExpr(CXXNewExpr* expr)
-      {
-        if (auto const* allocate = expr->getOperatorNew(); allocate != nullptr)
-        {
-          recordDeclarationDependency(expr->getExprLoc(), allocate->getLocation());
-        }
-
-        return true;
-      }
-
-      void populateStrongFileIDs()
-      {
-        for (auto const* record : strongRefs)
-        {
-          for (auto const* redecl : record->redecls())
-          {
-            if (redecl->getLocation().isValid() && redecl->isThisDeclarationADefinition())
-            {
-              strongFileIDs.insert(sm->getFileID(sm->getExpansionLoc(redecl->getLocation())));
-            }
-          }
-        }
-      }
-
-      // An include that the command line added is not in the source.
-      bool isIncludedFromMainFile(FileID file) const
-      {
-        while (file.isValid() && file != sm->getMainFileID())
-        {
-          file = sm->getFileID(sm->getIncludeLoc(file));
-        }
-
-        return file.isValid();
-      }
-
-      FileID definingFile(CXXRecordDecl const& record) const
-      {
-        auto const* definition = record.getDefinition();
-        return definition != nullptr && definition->getLocation().isValid()
-                 ? sm->getFileID(sm->getExpansionLoc(definition->getLocation()))
-                 : FileID{};
-      }
-
-      bool isReplaceable(CXXRecordDecl const& record, FileID refFile) const
-      {
-        if (llvm::any_of(record.redecls(),
-                         [&](TagDecl const* redecl)
-                         {
-                           return redecl->getLocation().isValid() &&
-                                  sm->getFileID(sm->getExpansionLoc(redecl->getLocation())) == refFile;
-                         }))
-        {
-          return false;
-        }
-
-        auto const definitionFile = definingFile(record);
-        return definitionFile.isValid() && !strongFileIDs.contains(definitionFile) &&
-               isIncludedFromMainFile(definitionFile) &&
-               llvm::none_of(directives,
-                             [&](Directive const& directive)
-                             {
-                               return directive.file == definitionFile &&
-                                      directive.nominated->Encloses(record.getDeclContext());
-                             });
-      }
-
-      // Canonical types erase aliases. Check the original declaration
-      // so HandleList<Item> qualifies but unique_ptr<ItemAlias> does not.
-      static bool hasWrittenRecord(QualType type, CXXRecordDecl const* record)
-      {
-        if (type->getAs<TypedefType>() != nullptr)
-        {
-          return false;
-        }
-
-        if (type->isArrayType())
-        {
-          return hasWrittenRecord(QualType{type->getPointeeOrArrayElementType(), 0}, record);
-        }
-
-        if (type->isPointerType() || type->isReferenceType())
-        {
-          return hasWrittenRecord(type->getPointeeType(), record);
-        }
-
-        auto const* specialization = type->getAs<TemplateSpecializationType>();
-
-        if (specialization == nullptr || !specialization->isTypeAlias())
-        {
-          if (auto const* named = type->getAsCXXRecordDecl(); named != nullptr && named->getCanonicalDecl() == record)
-          {
-            return true;
-          }
-        }
-
-        if (specialization == nullptr)
-        {
-          return false;
-        }
-
-        return llvm::any_of(
-          specialization->template_arguments(),
-          [&](TemplateArgument const& argument)
-          { return argument.getKind() == TemplateArgument::Type && hasWrittenRecord(argument.getAsType(), record); });
-      }
-
-      bool isReportable(WeakRef const& ref) const
-      {
-        auto const& record = *ref.record;
-        auto const& declaration = *ref.declaration;
-        return !record.getDeclContext()->isRecord() && !isa<ClassTemplateSpecializationDecl>(record) &&
-               !strongRefs.contains(&record) && record.getLocation().isValid() &&
-               !sm->isInSystemHeader(record.getLocation()) && hasWrittenRecord(declaration.getType(), &record) &&
-               isReplaceable(record, sm->getFileID(sm->getExpansionLoc(declaration.getLocation())));
-      }
-
-      // The user forward-declares only the reported classes. For each other name, a header that declares it stays.
-      void retainOtherProviders()
-      {
-        for (auto count = strongFileIDs.size() + 1; count != strongFileIDs.size();)
-        {
-          count = strongFileIDs.size();
-          auto reported = llvm::DenseSet<Decl const*>{};
-          auto omitted = llvm::DenseSet<FileID>{};
-
-          for (auto const& ref : weakRefs)
-          {
-            if (isReportable(ref))
-            {
-              reported.insert(ref.record);
-              omitted.insert(definingFile(*ref.record));
-            }
-          }
-
-          for (auto const& [declaration, files] : providers)
-          {
-            if (!reported.contains(declaration) &&
-                llvm::all_of(files, [&](FileID file) { return omitted.contains(file); }))
-            {
-              strongFileIDs.insert(files.front());
-              omitted.erase(files.front());
-            }
-          }
-        }
-      }
-
-      void report(StrictForwardDeclarationCheck& check) const
-      {
-        for (auto const& ref : weakRefs)
-        {
-          if (isReportable(ref))
-          {
-            // A forward declaration has to repeat inline namespaces.
-            auto policy = PrintingPolicy{ref.record->getASTContext().getPrintingPolicy()};
-            policy.SuppressInlineNamespace = llvm::to_underlying(PrintingPolicy::SuppressInlineNamespaceMode::None);
-            auto name = std::string{};
-            auto stream = llvm::raw_string_ostream{name};
-            ref.record->printQualifiedName(stream, policy);
-
-            check.diag(
-              ref.declaration->getLocation(), "use forward declaration instead of including the header for %1 '%0'")
-              << name << ref.record->getKindName();
-          }
-        }
-      }
-    };
-
-    // The syntax tree does not show which headers supply the macros of the main file.
-    class MacroUses : public PPCallbacks
-    {
-    public:
-      MacroUses(SourceManager const& sources, llvm::DenseSet<FileID>& files)
-        : _sources{sources}, _files{files}
-      {
-      }
-
-      void MacroExpands(Token const& name,
-                        MacroDefinition const& macro,
-                        SourceRange /*range*/,
-                        MacroArgs const* /*args*/) override
-      {
-        record(name, macro);
-      }
-
-      void Defined(Token const& name, MacroDefinition const& macro, SourceRange /*range*/) override
-      {
-        record(name, macro);
-      }
-      void Ifdef(SourceLocation /*loc*/, Token const& name, MacroDefinition const& macro) override
-      {
-        record(name, macro);
-      }
-      void Ifndef(SourceLocation /*loc*/, Token const& name, MacroDefinition const& macro) override
-      {
-        record(name, macro);
-      }
-      void Elifdef(SourceLocation /*loc*/, Token const& name, MacroDefinition const& macro) override
-      {
-        record(name, macro);
-      }
-      void Elifndef(SourceLocation /*loc*/, Token const& name, MacroDefinition const& macro) override
-      {
-        record(name, macro);
-      }
-
-    private:
-      void record(Token const& name, MacroDefinition const& macro)
-      {
-        if (auto const* info = macro.getMacroInfo();
-            info != nullptr && _sources.isInMainFile(_sources.getExpansionLoc(name.getLocation())))
-        {
-          _files.insert(_sources.getFileID(info->getDefinitionLoc()));
+          needReturnedValues(returnType, child);
         }
       }
 
       SourceManager const& _sources;
-      llvm::DenseSet<FileID>& _files;
+      ArrayRef<StringRef> _customSmartPointerNames;
+      std::vector<Suggestion> _suggestions;
+      llvm::MapVector<Decl const*, SmallVector<FileEntry const*, 1>> _mentions;
+      llvm::SetVector<CXXRecordDecl const*> _completeClasses;
     };
+
+    std::string qualifiedName(CXXRecordDecl const& record)
+    {
+      // A forward declaration has to repeat inline namespaces.
+      auto policy = PrintingPolicy{record.getASTContext().getPrintingPolicy()};
+      policy.SuppressInlineNamespace = llvm::to_underlying(PrintingPolicy::SuppressInlineNamespaceMode::None);
+      auto name = std::string{};
+      auto stream = llvm::raw_string_ostream{name};
+      record.printQualifiedName(stream, policy);
+      return name;
+    }
+
+    std::string forwardDeclaration(CXXRecordDecl const& record)
+    {
+      auto text = (Twine{record.getKindName()} + " " + record.getName() + ";").str();
+
+      for (auto const* scope = record.getDeclContext(); scope != nullptr; scope = scope->getParent())
+      {
+        if (auto const* space = dyn_cast<NamespaceDecl>(scope); space != nullptr)
+        {
+          text =
+            (Twine{space->isInline() ? "inline " : ""} + "namespace " + space->getName() + " { " + text + " }").str();
+        }
+      }
+
+      return text + '\n';
+    }
+
+    bool containsWord(StringRef text, StringRef word)
+    {
+      for (auto position = text.find(word); position != StringRef::npos; position = text.find(word, position + 1))
+      {
+        if (auto const end = position + word.size();
+            (position == 0 || !isAsciiIdentifierContinue(text[position - 1])) &&
+            (end == text.size() || !isAsciiIdentifierContinue(text[end])))
+        {
+          return true;
+        }
+      }
+
+      return false;
+    }
+
+    FileEntry const* fileOf(SourceManager const& sources, Decl const& declaration)
+    {
+      return sources.getFileEntryForID(sources.getFileID(sources.getExpansionLoc(declaration.getLocation())));
+    }
+
+    std::string pathOf(SourceManager const& sources, Decl const& declaration)
+    {
+      auto const file = sources.getFileID(sources.getExpansionLoc(declaration.getLocation()));
+      return sources.getFileEntryRefForID(file)->getName().str();
+    }
+
+    // The header that a forward declaration of the class would replace, or null.
+    FileEntry const* findReplaceableHeader(CXXRecordDecl const& record,
+                                           SourceManager const& sources,
+                                           IncludeGraph const& includes)
+    {
+      auto const* definition = record.getDefinition();
+      auto const* mainFile = sources.getFileEntryForID(sources.getMainFileID());
+
+      if (definition == nullptr || definition->getLocation().isInvalid() || record.getDeclContext()->isRecord() ||
+          record.isInAnonymousNamespace() || isa<ClassTemplateSpecializationDecl>(record) ||
+          record.getDescribedClassTemplate() != nullptr || sources.isInSystemHeader(definition->getLocation()) ||
+          llvm::any_of(record.redecls(),
+                       [&](TagDecl const* redeclaration) { return fileOf(sources, *redeclaration) == mainFile; }))
+      {
+        return nullptr;
+      }
+
+      auto const* file = fileOf(sources, *definition);
+      return includes.hasInclude(mainFile, file) ? file : nullptr;
+    }
+
+    using ClassesByFile = llvm::MapVector<FileEntry const*, llvm::SetVector<CXXRecordDecl const*>>;
+
+    // What goes wrong if forward declarations replace the text of the files. Nothing if Clang cannot tell.
+    std::optional<std::vector<std::string>> findProblems(ASTContext& context,
+                                                         ClassesByFile const& classes,
+                                                         ArrayRef<FileEntry const*> files)
+    {
+      auto const& sources = context.getSourceManager();
+      auto replaced = Replaced{};
+      auto replacements = std::vector<FileReplacement>{};
+
+      for (auto const* file : files)
+      {
+        auto& replacement = replacements.emplace_back();
+        auto const& records = classes.find(file)->second;
+        replacement.path = pathOf(sources, *records.front()->getDefinition());
+        replaced.files.push_back(replacement.path);
+
+        for (auto const* record : records)
+        {
+          replaced.classNames.push_back(qualifiedName(*record));
+          replacement.text += forwardDeclaration(*record);
+        }
+      }
+
+      auto* sema = semaFor(context);
+
+      if (sema == nullptr)
+      {
+        return std::nullopt;
+      }
+
+      auto problems = std::vector<std::string>{};
+      auto optErrors = compileVariant(
+        context,
+        replacements,
+        [&](Sema& variant)
+        {
+          auto const compare = [&](Extent extent)
+          {
+            llvm::append_range(
+              problems,
+              findDifferences(takeSnapshot(*sema, replaced, extent), takeSnapshot(variant, replaced, extent)));
+          };
+          compare(Extent::MainFile);
+          llvm::append_range(problems, findIncompleteElements(variant.getASTContext(), replaced.classNames));
+
+          // The other files take longer, so look at them last.
+          if (problems.empty())
+          {
+            compare(Extent::AllFiles);
+          }
+        });
+
+      if (!optErrors)
+      {
+        return std::nullopt;
+      }
+
+      llvm::append_range(problems, *optErrors);
+      return problems;
+    }
+
+    // How a problem names a class, from the clearest to the vaguest. The first line of a problem names its cause, if
+    // anything does. It can omit the namespaces, and then other lines often have them. Another declaration from the
+    // file of the class counts like the class.
+    enum class Relevance : std::uint8_t
+    {
+      QualifiedCause,
+      Cause,
+      UnqualifiedCause,
+      QualifiedDetail,
+      UnqualifiedDetail,
+      None,
+    };
+
+    Relevance findRelevance(StringRef problem, CXXRecordDecl const& record)
+    {
+      auto const cause = problem.split('\n').first;
+      auto const name = qualifiedName(record);
+
+      if (containsWord(cause, name))
+      {
+        return Relevance::QualifiedCause;
+      }
+
+      auto const path = pathOf(record.getASTContext().getSourceManager(), *record.getDefinition());
+      bool const isQualified = containsWord(problem, name) || problem.contains(path);
+
+      if (containsWord(cause, record.getName()))
+      {
+        return isQualified ? Relevance::Cause : Relevance::UnqualifiedCause;
+      }
+
+      if (isQualified)
+      {
+        return Relevance::QualifiedDetail;
+      }
+
+      return containsWord(problem, record.getName()) ? Relevance::UnqualifiedDetail : Relevance::None;
+    }
+
+    using FileSet = llvm::SmallPtrSet<FileEntry const*, 8>;
+
+    // For each problem, the files with the classes that it names most clearly. If this is certain for one problem, the
+    // next attempt can tell about the others.
+    FileSet findBlamedFiles(ArrayRef<std::string> problems,
+                            ClassesByFile const& classes,
+                            ArrayRef<FileEntry const*> files)
+    {
+      auto certain = FileSet{};
+      auto possible = FileSet{};
+
+      for (auto const& problem : problems)
+      {
+        auto best = Relevance::None;
+        auto named = FileSet{};
+
+        for (auto const* file : files)
+        {
+          for (auto const* record : classes.find(file)->second)
+          {
+            if (auto const relevance = findRelevance(problem, *record); relevance < best)
+            {
+              best = relevance;
+              named.clear();
+              named.insert(file);
+            }
+            else if (relevance == best && best != Relevance::None)
+            {
+              named.insert(file);
+            }
+          }
+        }
+
+        bool const isUnqualified = best == Relevance::UnqualifiedCause || best == Relevance::UnqualifiedDetail;
+        (isUnqualified && named.size() > 1 ? possible : certain).insert_range(named);
+      }
+
+      return certain.empty() ? possible : certain;
+    }
+
+    // Drops the files that forward declarations cannot replace. Whether the compiler has confirmed the others.
+    bool tryReplacing(ASTContext& context,
+                      ClassesByFile const& classes,
+                      IncludeGraph const& includes,
+                      SmallVectorImpl<FileEntry const*>& files)
+    {
+      auto const& sources = context.getSourceManager();
+
+      for (std::int32_t attempt = 0; attempt < kMaxCompilations; ++attempt)
+      {
+        includes.removeNeeded(sources.getFileEntryForID(sources.getMainFileID()), files);
+        auto const optProblems = files.empty() ? std::nullopt : findProblems(context, classes, files);
+
+        if (!optProblems || optProblems->empty())
+        {
+          return optProblems.has_value();
+        }
+
+        if (auto const blamed = findBlamedFiles(*optProblems, classes, files); !blamed.empty())
+        {
+          llvm::erase_if(files, [&](FileEntry const* file) { return blamed.contains(file); });
+        }
+        // Something else is missing that one of the files supplies.
+        else
+        {
+          files.truncate(files.size() / 2);
+        }
+      }
+
+      return false;
+    }
   } // namespace
 
   StrictForwardDeclarationCheck::StrictForwardDeclarationCheck(StringRef name, ClangTidyContext* context)
@@ -1837,35 +795,81 @@ namespace clang::tidy::aobus
                                                           Preprocessor* preprocessor,
                                                           Preprocessor* /*moduleExpander*/)
   {
-    preprocessor->addPPCallbacks(std::make_unique<MacroUses>(sources, _macroFiles));
-  }
-
-  void StrictForwardDeclarationCheck::onEndOfTranslationUnit()
-  {
-    _macroFiles.clear();
+    _includes.observe(sources, *preprocessor);
   }
 
   void StrictForwardDeclarationCheck::check(MatchFinder::MatchResult const& result)
   {
-    if (!FwdDeclVisitor::canHaveWeakRefs(*result.SourceManager))
+    _context = result.Context;
+  }
+
+  // The compiler is reentrant only after it has finished the translation unit.
+  void StrictForwardDeclarationCheck::onEndOfTranslationUnit()
+  {
+    if (_context != nullptr)
+    {
+      examine(*_context);
+    }
+
+    _context = nullptr;
+    _includes.clear();
+  }
+
+  void StrictForwardDeclarationCheck::examine(ASTContext& context)
+  {
+    auto const& sources = context.getSourceManager();
+
+    if (!isHeaderName(sources.getFilename(sources.getLocForStartOfFile(sources.getMainFileID()))))
     {
       return;
     }
 
-    auto visitor = FwdDeclVisitor{};
-    visitor.sm = result.SourceManager;
-    visitor.customSmartPointerNames = _customSmartPointerNames;
-    visitor.strongFileIDs = _macroFiles;
-    visitor.TraverseAST(*result.Context);
+    auto visitor = MainFileVisitor{sources, _customSmartPointerNames};
+    visitor.TraverseAST(context);
+    auto classes = ClassesByFile{};
+    auto suggested = llvm::SetVector<Decl const*>{};
 
-    if (visitor.weakRefs.empty())
+    for (auto const& [declaration, record] : visitor.getSuggestions())
+    {
+      if (auto const* file = findReplaceableHeader(*record, sources, _includes); file != nullptr)
+      {
+        classes[file].insert(record->getCanonicalDecl());
+        suggested.insert(record->getCanonicalDecl());
+      }
+    }
+
+    auto const* mainFile = sources.getFileEntryForID(sources.getMainFileID());
+
+    for (auto const& [declaration, files] : visitor.getMentions())
+    {
+      if (!suggested.contains(declaration))
+      {
+        _includes.addNeed(mainFile, files);
+      }
+    }
+
+    for (auto const* record : visitor.getCompleteClasses())
+    {
+      if (auto const* definition = record->getDefinition(); definition != nullptr && suggested.contains(record))
+      {
+        _includes.addNeed(mainFile, fileOf(sources, *definition));
+      }
+    }
+
+    auto files = SmallVector<FileEntry const*, 8>{llvm::make_first_range(classes)};
+
+    if (!tryReplacing(context, classes, _includes, files))
     {
       return;
     }
 
-    visitor.populateStrongFileIDs();
-
-    visitor.retainOtherProviders();
-    visitor.report(*this);
+    for (auto const& [declaration, record] : visitor.getSuggestions())
+    {
+      if (auto const* file = findReplaceableHeader(*record, sources, _includes); llvm::is_contained(files, file))
+      {
+        diag(declaration->getLocation(), "use forward declaration instead of including the header for %1 '%0'")
+          << qualifiedName(*record) << record->getKindName();
+      }
+    }
   }
 } // namespace clang::tidy::aobus

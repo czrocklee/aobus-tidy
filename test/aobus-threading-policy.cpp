@@ -6,9 +6,14 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <stop_token>
 #include <thread>
+#include <tuple>
 #include <utility>
+#include <variant>
 #include <vector>
+
+#define DISCARD(value) ((void)0)
 
 struct Worker
 {
@@ -142,6 +147,12 @@ struct Pool
   std::vector<std::thread> dynamic;
   // warn: prefer std::jthread over std::thread for 'optional'
   std::optional<std::array<std::thread, 2>> optional;
+  // warn: prefer std::jthread over std::thread for 'tuple'
+  std::tuple<int, std::thread> tuple;
+  // warn: prefer std::jthread over std::thread for 'variant'
+  std::variant<std::monostate, std::vector<std::thread>> variant;
+  std::tuple<std::thread&, int> tied;
+  std::variant<std::monostate, std::jthread> modernVariant;
   std::vector<std::jthread> modern;
   std::vector<std::thread>* borrowed;
   std::vector<std::thread::id> ids;
@@ -208,4 +219,330 @@ void keepElements()
   // warn: prefer std::jthread over std::thread for 'worker'
   std::thread worker{[] {}};
   observe(worker.get_id(), 1);
+}
+
+// A tuple or a variant fixes the type of a thread that it exchanges with other code.
+void watchTuple(std::tuple<std::thread, int>& worker);
+void unpack(std::tuple<std::thread, int>& tuple, std::variant<std::monostate, std::thread>& variant)
+{
+  std::thread element{std::move(std::get<0>(tuple))};
+  std::thread alternative{std::get<std::thread>(std::move(variant))};
+  std::tuple<std::thread, int> watchedTuple;
+  watchTuple(watchedTuple);
+  std::tuple<std::thread, int> swappedTuple;
+  swappedTuple.swap(tuple);
+  std::variant<std::monostate, std::thread> movedVariant;
+  variant = std::move(movedVariant);
+  std::tuple<std::thread, int> watchedElement;
+  watch(std::get<0>(watchedElement));
+  std::variant<std::monostate, std::thread> watchedAlternative;
+  watchAll(std::get_if<1>(&watchedAlternative), 1);
+  // These calls name the type.
+  std::tuple<std::thread, int> namedElement;
+  std::get<std::thread>(namedElement).join();
+  std::variant<std::monostate, std::thread> namedAlternative;
+  std::get_if<std::thread>(&namedAlternative)->join();
+  // warn: prefer std::jthread over std::thread for 'localTuple'
+  std::tuple<std::thread, int> localTuple;
+  std::get<0>(localTuple).join();
+  // warn: prefer std::jthread over std::thread for 'localVariant'
+  std::variant<std::monostate, std::thread> localVariant;
+  std::get<1>(localVariant).join();
+  std::get_if<1>(&localVariant)->join();
+}
+
+// Finding a thread in this type must not visit each argument twice per level.
+using Level0 = std::pair<int, int>;
+using Level1 = std::pair<Level0, Level0>;
+using Level2 = std::pair<Level1, Level1>;
+using Level3 = std::pair<Level2, Level2>;
+using Level4 = std::pair<Level3, Level3>;
+using Level5 = std::pair<Level4, Level4>;
+using Level6 = std::pair<Level5, Level5>;
+using Level7 = std::pair<Level6, Level6>;
+using Level8 = std::pair<Level7, Level7>;
+using Level9 = std::pair<Level8, Level8>;
+using Level10 = std::pair<Level9, Level9>;
+using Level11 = std::pair<Level10, Level10>;
+using Level12 = std::pair<Level11, Level11>;
+using Level13 = std::pair<Level12, Level12>;
+using Level14 = std::pair<Level13, Level13>;
+using Level15 = std::pair<Level14, Level14>;
+using Level16 = std::pair<Level15, Level15>;
+using Level17 = std::pair<Level16, Level16>;
+using Level18 = std::pair<Level17, Level17>;
+using Level19 = std::pair<Level18, Level18>;
+using Level20 = std::pair<Level19, Level19>;
+using Level21 = std::pair<Level20, Level20>;
+using Level22 = std::pair<Level21, Level21>;
+using Level23 = std::pair<Level22, Level22>;
+using Level24 = std::pair<Level23, Level23>;
+using Level25 = std::pair<Level24, Level24>;
+using Level26 = std::pair<Level25, Level25>;
+using Level27 = std::pair<Level26, Level26>;
+using Level28 = std::pair<Level27, Level27>;
+using Level29 = std::pair<Level28, Level28>;
+using Level30 = std::pair<Level29, Level29>;
+using Level31 = std::pair<Level30, Level30>;
+using Level32 = std::pair<Level31, Level31>;
+using Level33 = std::pair<Level32, Level32>;
+using Level34 = std::pair<Level33, Level33>;
+using Level35 = std::pair<Level34, Level34>;
+using Level36 = std::pair<Level35, Level35>;
+using Level37 = std::pair<Level36, Level36>;
+using Level38 = std::pair<Level37, Level37>;
+using Level39 = std::pair<Level38, Level38>;
+using Level40 = std::pair<Level39, Level39>;
+extern Level40 nested;
+
+// std::jthread passes a stop_token to a callable that accepts one more argument.
+struct Overloaded
+{
+  void operator()() const;
+  void operator()(std::stop_token) const;
+  void check() const;
+};
+struct Optional
+{
+  void operator()(int value = 0) const;
+};
+struct FromToken
+{
+  FromToken(std::stop_token);
+};
+void run();
+void runVariadic(...);
+void callables(Overloaded const& overloaded)
+{
+  std::thread generic{[](auto&&... arguments) {}};
+  std::thread selected{overloaded};
+  std::thread second{[](auto first, auto... rest) {}, 1};
+  std::thread converted{[](FromToken token = std::stop_token{}) {}};
+  std::thread variadic{runVariadic};
+  std::thread assigned;
+  assigned = std::thread{overloaded};
+  std::vector<std::thread> stored;
+  stored.emplace_back(overloaded);
+  std::vector<std::thread> pushed;
+  pushed.push_back(std::thread{overloaded});
+  // warn: prefer std::jthread over std::thread for 'plain'
+  std::thread plain{run};
+  // warn: prefer std::jthread over std::thread for 'one'
+  std::thread one{[](auto value) {}, 1};
+  // warn: prefer std::jthread over std::thread for 'number'
+  std::thread number{Optional{}};
+  // warn: prefer std::jthread over std::thread for 'method'
+  std::thread method{&Overloaded::check, overloaded};
+}
+
+// A wrapper of the library passes the stop_token on, together with the arguments that it holds.
+struct Holding
+{
+  void operator()(int*) const;
+  void operator()(int*, std::stop_token) const;
+  void work();
+  void stop(std::stop_token);
+  void stop(int);
+};
+struct Plain
+{
+  void operator()(int*) const;
+};
+struct Inherited : Overloaded
+{
+};
+struct Static
+{
+  static void call();
+  static void call(std::stop_token);
+  using Function = void (*)(std::stop_token);
+  operator Function() const;
+  void operator()() const;
+};
+struct Consuming
+{
+  void operator()() &&;
+  void operator()(std::stop_token) &;
+};
+template<class T> concept TakesToken = std::is_invocable_v<T, std::stop_token>;
+static_assert(TakesToken<decltype(std::bind_front(Holding{}, new int))>);
+static_assert(!TakesToken<decltype(std::bind_front(Plain{}, new int))>);
+static_assert(TakesToken<Static> && !TakesToken<Consuming>);
+void wrappers(Overloaded const& overloaded, Holding& holding, int* number)
+{
+  std::thread front{std::bind_front(Holding{}, number)};
+  std::thread later;
+  later = std::thread{std::bind_front(Holding{}, number)};
+  std::vector<std::thread> stored;
+  stored.emplace_back(std::bind_front(Holding{}, number));
+  std::thread reference{std::ref(overloaded)};
+  std::thread negated{std::not_fn([](auto... values) { return sizeof...(values) == 0; })};
+  std::thread placeholder{std::bind(Overloaded{}, std::placeholders::_1), std::stop_token{}};
+  std::thread inherited{Inherited{}};
+  std::thread converted{Static{}};
+  // warn: prefer std::jthread over std::thread for 'plain'
+  std::thread plain{std::bind_front(Plain{}, number)};
+  // The stop_token would come first.
+  // warn: prefer std::jthread over std::thread for 'direct'
+  std::thread direct{Holding{}, number};
+  // warn: prefer std::jthread over std::thread for 'method'
+  std::thread method{std::bind_front(&Holding::work, &holding)};
+  // warn: prefer std::jthread over std::thread for 'function'
+  std::thread function{std::function<void()>{overloaded}};
+  // warn: prefer std::jthread over std::thread for 'consuming'
+  std::thread consuming{Consuming{}};
+  // std::bind drops the arguments that have no placeholder.
+  // warn: prefer std::jthread over std::thread for 'bound'
+  std::thread bound{std::bind(&Holding::work, &holding)};
+  // warn: prefer std::jthread over std::thread for 'boundObject'
+  std::thread boundObject{std::bind(Holding{}, number)};
+}
+
+// Another declaration of std::thread fixes the type of what it exchanges threads with.
+// warn: prefer std::jthread over std::thread for 'common'
+std::thread common;
+void exchange(std::thread& other, std::thread&& input, std::thread*& output, Worker& owner)
+{
+  std::thread swapped;
+  swapped.swap(other);
+  std::thread swappedWith;
+  other.swap(swappedWith);
+  std::thread freelySwapped;
+  std::swap(freelySwapped, other);
+  std::thread received;
+  received = std::move(input);
+  std::thread initialized{std::move(input)};
+  std::thread fromField{std::move(owner.worker)};
+  std::thread fromGlobal = std::move(common);
+  std::thread fromFunction = spawn();
+  std::thread fromFactory{};
+  fromFactory = spawn();
+  std::thread pointed;
+  output = &pointed;
+  std::thread cast;
+  other = static_cast<std::thread&&>(cast);
+  std::vector<std::thread> filled;
+  filled.push_back(std::move(input));
+  std::array<std::thread, 1> aggregate{std::move(input)};
+}
+// The library treats these as if std::bind had made them, and std::jthread does not.
+struct Task
+{
+  void operator()() const;
+  void operator()(std::stop_token) const;
+};
+struct Mode
+{
+  int operator()() const;
+  int operator()(std::stop_token) const;
+};
+struct Placeholder
+{
+};
+template<> struct std::is_bind_expression<Task> : std::true_type
+{
+};
+template<> struct std::is_bind_expression<Mode> : std::true_type
+{
+};
+template<> struct std::is_placeholder<Placeholder> : std::integral_constant<int, 1>
+{
+};
+void consumeMode(int);
+void consumeAny(...);
+void bindExpressions(int number)
+{
+  std::thread custom{Task{}};
+  std::thread nested{std::bind(consumeMode, Mode{})};
+  std::thread deeper{std::bind(consumeMode, std::bind(Mode{}))};
+  std::thread twice{std::bind(consumeMode, std::bind([](int mode) { return mode; }, Mode{}))};
+  std::thread forwarded{std::bind(consumeAny, Placeholder{}), number};
+  // warn: prefer std::jthread over std::thread for 'plain'
+  std::thread plain{std::bind(consumeMode, std::bind([](int mode) { return mode; }, number))};
+}
+// A tuple can hold the callable for the constructor of the thread.
+void piecewise(Overloaded const& overloaded)
+{
+  std::pair<std::thread, int> held{std::piecewise_construct, std::make_tuple(overloaded), std::tuple<>{}};
+  std::pair<int, std::thread> referred{
+    std::piecewise_construct, std::tuple<>{}, std::forward_as_tuple(std::ref(overloaded))};
+  std::vector<std::pair<int, std::thread>> stored;
+  stored.emplace_back(std::piecewise_construct, std::tuple{1}, std::tuple{overloaded});
+  // warn: prefer std::jthread over std::thread for 'plain'
+  std::pair<std::thread, int> plain{std::piecewise_construct, std::make_tuple(run), std::tuple<>{}};
+}
+
+// Nothing tells what the callable of a template is.
+template<class Callable, class... Arguments>
+void inTemplate(Callable callable, void (*function)(Callable), Arguments... arguments)
+{
+  std::thread parens(callable);
+  std::thread braces{callable};
+  std::thread packed(callable, arguments...);
+  std::thread pack(arguments...);
+  std::thread member(Callable::run);
+  std::thread wrapped(std::ref(callable));
+  std::thread assigned;
+  assigned = std::thread(callable);
+  std::vector<std::thread> stored;
+  stored.emplace_back(callable);
+  std::vector<std::thread> made(callable);
+  std::thread lambda([callable](auto... values) { callable(values...); });
+  // warn: prefer std::jthread over std::thread for 'pointer'
+  std::thread pointer(function, callable);
+  // warn: prefer std::jthread over std::thread for 'capture'
+  std::thread capture([callable] { callable(); });
+  // warn: prefer std::jthread over std::thread for 'parameter'
+  std::thread parameter([](Callable value) { value(); }, callable);
+  // warn: prefer std::jthread over std::thread for 'method'
+  std::thread method(&Callable::run, &callable);
+}
+// Local variables can change together, unless one of them is fixed.
+void exchangeLocally(std::thread& other)
+{
+  // warn: prefer std::jthread over std::thread for 'first'
+  std::thread first{run};
+  // warn: prefer std::jthread over std::thread for 'second'
+  std::thread second{std::move(first)};
+  // warn: prefer std::jthread over std::thread for 'third'
+  std::thread third;
+  third = std::move(second);
+  // warn: prefer std::jthread over std::thread for 'workers'
+  std::vector<std::thread> workers;
+  workers.push_back(std::move(third));
+  std::thread one;
+  std::thread two;
+  two = std::move(one);
+  std::vector<std::thread> three;
+  three.push_back(std::move(two));
+  watch(three.front());
+}
+
+using Callback = void (*)(std::thread);
+void unnamedParameter(
+    // warn: prefer std::jthread over std::thread for an unnamed parameter
+    std::thread);
+
+// Another configuration can use the lock.
+void asserted(std::mutex& mutex)
+{
+  std::unique_lock checked{mutex};
+#ifdef LOG_LOCKS
+  log(checked.owns_lock());
+#endif
+  {
+    std::unique_lock logged{mutex};
+    DISCARD(logged.owns_lock());
+  }
+  // warn: prefer std::scoped_lock over std::unique_lock for 'free'
+  std::unique_lock free{mutex};
+}
+
+int main()
+{
+  struct Local
+  {
+    std::thread worker;
+  };
+  std::thread worker;
 }

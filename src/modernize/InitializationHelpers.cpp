@@ -3,147 +3,37 @@
 
 #include "InitializationHelpers.h"
 
-#include "support/Conversions.h"
+#include "semantics/Initialization.h"
 
+#include <clang/AST/ASTConcept.h>
 #include <clang/AST/ASTContext.h>
 #include <clang/AST/Decl.h>
 #include <clang/AST/DeclBase.h>
 #include <clang/AST/DeclCXX.h>
 #include <clang/AST/DeclTemplate.h>
+#include <clang/AST/DeclarationName.h>
 #include <clang/AST/Expr.h>
 #include <clang/AST/ExprCXX.h>
+#include <clang/AST/NestedNameSpecifierBase.h>
 #include <clang/AST/OperationKinds.h>
+#include <clang/AST/RecursiveASTVisitor.h>
 #include <clang/AST/TemplateBase.h>
 #include <clang/AST/Type.h>
+#include <clang/AST/TypeLoc.h>
 #include <clang/Basic/LLVM.h>
-#include <clang/Basic/Specifiers.h>
+#include <clang/Lex/Lexer.h>
 #include <llvm/ADT/ArrayRef.h>
 #include <llvm/ADT/STLExtras.h>
-#include <llvm/ADT/STLFunctionalExtras.h>
+#include <llvm/ADT/SmallPtrSet.h>
 
 namespace clang::tidy::aobus
 {
   namespace
   {
-    // Calls the function with each type E for which T{x} considers a constructor from initializer_list<E>.
-    bool hasListConstructor(CXXRecordDecl const& record, llvm::function_ref<bool(QualType)> predicate)
+    bool isInitializerList(QualType type)
     {
-      auto const* definition = record.getDefinition();
-
-      // ctors() omits constructor templates, which can also win list-initialization overload resolution.
-      return definition != nullptr &&
-             llvm::any_of(
-               definition->decls(),
-               [&](Decl const* member)
-               {
-                 if (auto const* inherited = dyn_cast<ConstructorUsingShadowDecl>(member); inherited != nullptr)
-                 {
-                   member = inherited->getTargetDecl();
-                 }
-
-                 auto const* ctor = dyn_cast_or_null<CXXConstructorDecl>(member->getAsFunction());
-
-                 if (ctor == nullptr || ctor->getNumParams() == 0 || ctor->getMinRequiredArguments() > 1)
-                 {
-                   return false;
-                 }
-
-                 QualType const type = ctor->getParamDecl(0)->getType().getNonReferenceType().getCanonicalType();
-                 auto const* first = sourceKnownRecord(type);
-
-                 if (first == nullptr || !first->isInStdNamespace() || first->getName() != "initializer_list")
-                 {
-                   return false;
-                 }
-
-                 if (auto const* list = dyn_cast<ClassTemplateSpecializationDecl>(first); list != nullptr)
-                 {
-                   return predicate(list->getTemplateArgs()[0].getAsType());
-                 }
-
-                 auto const* list = type->getAs<TemplateSpecializationType>();
-                 return list == nullptr || list->template_arguments().empty() ||
-                        predicate(list->template_arguments()[0].getAsType());
-               });
-    }
-
-    // Aggregate initialization copy-initializes a member without an initializer from {}.
-    bool canInitializeMemberFromEmptyBraces(QualType type)
-    {
-      if (type->isReferenceType())
-      {
-        return false;
-      }
-
-      auto const* record = type->getBaseElementTypeUnsafe()->getAsCXXRecordDecl();
-      return record == nullptr || !record->hasDefinition() ||
-             (canInitializeFromEmptyBraces(*record) &&
-              llvm::none_of(record->ctors(),
-                            [](CXXConstructorDecl const* ctor)
-                            { return ctor->isDefaultConstructor() && ctor->isExplicit(); }));
-    }
-
-    bool isAccessibleBase(CXXBaseSpecifier const& base)
-    {
-      auto const* record = base.getType()->getAsCXXRecordDecl();
-
-      if (record == nullptr || !record->hasDefinition())
-      {
-        return false;
-      }
-
-      auto const* destructor = record->getDestructor();
-      return (destructor == nullptr || destructor->getAccess() == AS_public) &&
-             (record->isAggregate() ||
-              llvm::none_of(record->ctors(),
-                            [](CXXConstructorDecl const* ctor)
-                            { return ctor->isDefaultConstructor() && ctor->getAccess() != AS_public; })) &&
-             canInitializeMemberFromEmptyBraces(base.getType());
-    }
-
-    bool isWrittenArgument(Expr const* argument)
-    {
-      return !argument->isDefaultArgument();
-    }
-
-    bool canConstructWithBraces(QualType type, CXXConstructExpr const& construct, ASTContext const& context)
-    {
-      auto const& record = *construct.getConstructor()->getParent();
-      auto const arguments = ArrayRef{construct.getArgs(), construct.getNumArgs()}.take_while(isWrittenArgument);
-
-      if (arguments.empty())
-      {
-        return canInitializeFromEmptyBraces(record);
-      }
-
-      if (llvm::any_of(arguments,
-                       [&](Expr const* argument)
-                       { return isBracedList(*argument) || isNarrowingConversion(*argument, context); }))
-      {
-        return false;
-      }
-
-      auto const& source = *arguments.front()->IgnoreUnlessSpelledInSource();
-
-      if (record.isAggregate())
-      {
-        // Only a copy skips the members. Anything convertible to the aggregate could initialize the first one.
-        auto const* from = source.getType()->getAsCXXRecordDecl();
-        return arguments.size() == 1 && from != nullptr &&
-               (declaresSameEntity(from, &record) || (from->hasDefinition() && from->isDerivedFrom(&record)));
-      }
-
-      if (!hasInitializerListConstructor(record))
-      {
-        return true;
-      }
-
-      // Deduction prefers list constructors too: std::vector{list} holds one list.
-      // Even a class argument can select a size_type overload.
-      return type->getContainedDeducedType() == nullptr && arguments.size() == 1 &&
-             !arguments.front()->getType()->isIntegerType() &&
-             !hasListConstructor(
-               record, [&](QualType element) { return canConvertImplicitly(source, element, context); });
+      auto const* record = sourceKnownRecord(type.getNonReferenceType());
+      return record != nullptr && record->isInStdNamespace() && record->getName() == "initializer_list";
     }
   } // namespace
 
@@ -171,27 +61,144 @@ namespace clang::tidy::aobus
 
   bool hasInitializerListConstructor(CXXRecordDecl const& record)
   {
-    return hasListConstructor(record, [](QualType) { return true; });
+    auto const* definition = record.getDefinition();
+
+    // ctors() omits constructor templates, which can also win list-initialization overload resolution.
+    return definition != nullptr &&
+           llvm::any_of(definition->decls(),
+                        [](Decl const* member)
+                        {
+                          if (auto const* inherited = dyn_cast<ConstructorUsingShadowDecl>(member);
+                              inherited != nullptr)
+                          {
+                            member = inherited->getTargetDecl();
+                          }
+
+                          auto const* ctor = dyn_cast_or_null<CXXConstructorDecl>(member->getAsFunction());
+                          return ctor != nullptr && ctor->getNumParams() != 0 && ctor->getMinRequiredArguments() <= 1 &&
+                                 isInitializerList(ctor->getParamDecl(0)->getType());
+                        });
   }
+
+  namespace
+  {
+    // Also looks into types, as in decltype(x), and into lambdas.
+    class ReferenceVisitor final : public RecursiveASTVisitor<ReferenceVisitor>
+    {
+    public:
+      explicit ReferenceVisitor(VarDecl const& variable)
+        : _variable{variable}
+      {
+      }
+
+      bool VisitDeclRefExpr(DeclRefExpr* reference) { return reference->getDecl() != &_variable; }
+
+    private:
+      VarDecl const& _variable;
+    };
+
+    // Looks for an unqualified name in a type. Before '::', a name can only mean a type or a namespace.
+    class NameVisitor final : public RecursiveASTVisitor<NameVisitor>
+    {
+    public:
+      NameVisitor(DeclarationName name, ASTContext const& context)
+        : _name{name}, _context{context}
+      {
+      }
+
+      bool TraverseNestedNameSpecifierLoc(NestedNameSpecifierLoc qualifier)
+      {
+        if (auto const type = qualifier.getAsTypeLoc(); !type.isNull())
+        {
+          _qualifiers.insert(type.getOpaqueData());
+        }
+
+        return RecursiveASTVisitor::TraverseNestedNameSpecifierLoc(qualifier);
+      }
+
+      bool TraverseTemplateArgumentLoc(TemplateArgumentLoc const& argument)
+      {
+        auto const kind = argument.getArgument().getKind();
+        bool const isTemplate = kind == TemplateArgument::Template || kind == TemplateArgument::TemplateExpansion;
+        auto const* declaration =
+          isTemplate ? argument.getArgument().getAsTemplateOrTemplatePattern().getAsTemplateDecl() : nullptr;
+        return (declaration == nullptr || argument.getTemplateQualifierLoc().hasQualifier() ||
+                declaration->getDeclName() != _name) &&
+               RecursiveASTVisitor::TraverseTemplateArgumentLoc(argument);
+      }
+
+      bool VisitConceptReference(ConceptReference* reference)
+      {
+        return reference->getNestedNameSpecifierLoc().hasQualifier() ||
+               reference->getNamedConcept()->getDeclName() != _name;
+      }
+
+      bool VisitTypeLoc(TypeLoc type)
+      {
+        // A type such as T* starts with the name of T.
+        if (type.getPrefix() || !type.getNextTypeLoc().isNull() || _qualifiers.contains(type.getOpaqueData()))
+        {
+          return true;
+        }
+
+        auto buffer = SmallString<32>{};
+        return Lexer::getSpelling(
+                 type.getNonElaboratedBeginLoc(), buffer, _context.getSourceManager(), _context.getLangOpts()) !=
+               _name.getAsString();
+      }
+
+      bool VisitDeclRefExpr(DeclRefExpr* reference)
+      {
+        return reference->hasQualifier() || reference->getDecl()->getDeclName() != _name;
+      }
+
+      bool VisitUnresolvedLookupExpr(UnresolvedLookupExpr* reference)
+      {
+        return reference->getQualifierLoc().hasQualifier() || reference->getName() != _name;
+      }
+
+      bool VisitUnresolvedMemberExpr(UnresolvedMemberExpr* member)
+      {
+        return !member->isImplicitAccess() || member->getQualifierLoc().hasQualifier() || member->getName() != _name;
+      }
+
+      bool VisitSizeOfPackExpr(SizeOfPackExpr* size) { return size->getPack()->getDeclName() != _name; }
+
+      bool VisitMemberExpr(MemberExpr* member)
+      {
+        return !member->isImplicitAccess() || member->hasQualifier() || member->getMemberDecl()->getDeclName() != _name;
+      }
+
+    private:
+      DeclarationName _name;
+      ASTContext const& _context;
+      llvm::SmallPtrSet<void const*, 4> _qualifiers;
+    };
+  } // namespace
 
   bool containsReferenceTo(VarDecl const& variable, Stmt const& statement)
   {
-    auto const* reference = dyn_cast<DeclRefExpr>(&statement);
-    return (reference != nullptr && reference->getDecl() == &variable) ||
-           llvm::any_of(statement.children(),
-                        [&](Stmt const* child) { return child != nullptr && containsReferenceTo(variable, *child); });
+    // The visitor takes a mutable statement, but does not change it.
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
+    return !ReferenceVisitor{variable}.TraverseStmt(const_cast<Stmt*>(&statement));
   }
 
-  bool isBracedList(Expr const& argument)
+  bool containsOwnName(VarDecl const& variable)
   {
-    auto const* expression = argument.IgnoreImplicit();
+    return !NameVisitor{variable.getDeclName(), variable.getASTContext()}.TraverseTypeLoc(
+      variable.getTypeSourceInfo()->getTypeLoc());
+  }
 
-    if (auto const* construct = dyn_cast<CXXConstructExpr>(expression); construct != nullptr)
-    {
-      return construct->isListInitialization() && !isa<CXXTemporaryObjectExpr>(construct);
-    }
+  bool canSuggestBraces(QualType type, Expr const& initializer)
+  {
+    auto const* construct = dyn_cast<CXXConstructExpr>(initializer.IgnoreImplicit());
+    auto const* record = construct != nullptr ? construct->getConstructor()->getParent() : type->getAsCXXRecordDecl();
+    auto const arguments = initializationArguments(initializer);
 
-    return isa<InitListExpr, CXXStdInitializerListExpr>(expression);
+    // It also applies if no list constructor accepts the argument.
+    return record == nullptr || arguments.empty() || !hasInitializerListConstructor(*record) ||
+           (type->getContainedDeducedType() == nullptr && arguments.size() == 1 &&
+            !arguments.front()->getType()->isIntegerType());
   }
 
   bool canExtendTemporary(Expr const& initializer)
@@ -218,35 +225,53 @@ namespace clang::tidy::aobus
                         });
   }
 
-  bool canInitializeFromEmptyBraces(CXXRecordDecl const& record)
-  {
-    auto const* definition = record.getDefinition();
-
-    if (definition == nullptr || !definition->isAggregate())
-    {
-      return definition != nullptr;
-    }
-
-    return llvm::all_of(definition->bases(), isAccessibleBase) &&
-           (definition->isUnion() || llvm::all_of(definition->fields(),
-                                                  [](FieldDecl const* field)
-                                                  {
-                                                    return field->hasInClassInitializer() ||
-                                                           field->isUnnamedBitField() ||
-                                                           canInitializeMemberFromEmptyBraces(field->getType());
-                                                  }));
-  }
-
   namespace
   {
-    bool canNarrowInTemplate(Expr const& argument, QualType target, ASTContext const& context)
+    // Whether the type can be arithmetic in some instantiation.
+    bool canBeArithmetic(QualType type)
     {
-      return target->isArithmeticType() &&
-             (argument.isTypeDependent() || (!ASTContext::hasSameUnqualifiedType(argument.getType(), target) &&
-                                             (argument.isValueDependent() || !argument.isCXX11ConstantExpr(context))));
+      return type->isArithmeticType() ||
+             (type->isDependentType() && !type->isPointerType() && !type->isMemberPointerType() &&
+              !type->isArrayType() && !type->isFunctionType() && sourceKnownRecord(type) == nullptr);
     }
 
-    bool canNarrowForConstructor(Decl const& member, llvm::ArrayRef<Expr*> arguments, ASTContext const& context)
+    bool canNarrowInTemplate(Expr const& argument, QualType target, ASTContext const& context)
+    {
+      return canBeArithmetic(target) && !ASTContext::hasSameUnqualifiedType(argument.getType(), target) &&
+             (argument.isTypeDependent() || target->isDependentType() || argument.isValueDependent() ||
+              !argument.isCXX11ConstantExpr(context));
+    }
+
+    // The type of a parameter that the constructor of the class template declares as T, seen from a use of the
+    // template. Null if the constructor deduces the type.
+    QualType parameterTypeAt(QualType type, FunctionTemplateDecl const* pattern, ParmVarDecl const& parameter)
+    {
+      auto const parameterType = parameter.getType().getNonReferenceType();
+      auto const* templateType = parameterType->getAs<TemplateTypeParmType>();
+
+      if (templateType == nullptr)
+      {
+        return parameterType;
+      }
+
+      if (pattern != nullptr && templateType->getDepth() == pattern->getTemplateDepth())
+      {
+        return {};
+      }
+
+      auto const* specialization = type.getCanonicalType()->getAs<TemplateSpecializationType>();
+      auto const arguments =
+        specialization != nullptr ? specialization->template_arguments() : ArrayRef<TemplateArgument>{};
+      auto const index = templateType->getIndex();
+      return index < arguments.size() && arguments[index].getKind() == TemplateArgument::Type
+               ? arguments[index].getAsType()
+               : parameterType;
+    }
+
+    bool canNarrowForConstructor(QualType type,
+                                 Decl const& member,
+                                 llvm::ArrayRef<Expr*> arguments,
+                                 ASTContext const& context)
     {
       auto const* pattern = dyn_cast<FunctionTemplateDecl>(&member);
       auto const* constructor =
@@ -256,7 +281,8 @@ namespace clang::tidy::aobus
                           [&](auto const& pair)
                           {
                             auto const& [argument, parameter] = pair;
-                            return canNarrowInTemplate(*argument, parameter->getType().getNonReferenceType(), context);
+                            auto const target = parameterTypeAt(type, pattern, *parameter);
+                            return !target.isNull() && canNarrowInTemplate(*argument, target, context);
                           });
     }
   } // namespace
@@ -272,50 +298,15 @@ namespace clang::tidy::aobus
     }
 
     return record->hasDefinition() &&
-           llvm::any_of(
-             record->decls(), [&](Decl const* member) { return canNarrowForConstructor(*member, arguments, context); });
+           llvm::any_of(record->decls(),
+                        [&](Decl const* member) { return canNarrowForConstructor(type, *member, arguments, context); });
   }
 
-  bool canUseBraces(QualType type, Expr const& initializer, ASTContext const& context)
+  bool canUseBracesInTemplate(QualType type, Expr const& initializer, ASTContext const& context)
   {
-    auto const* expression = initializer.IgnoreImplicit();
-
-    if (auto const* list = dyn_cast<ParenListExpr>(expression); list != nullptr)
-    {
-      auto const* record = type->getAsCXXRecordDecl();
-      return record != nullptr && record->hasDefinition() && !record->isAggregate() &&
-             !hasInitializerListConstructor(*record) && !canNarrowInTemplate(type, *list, context);
-    }
-
-    auto const* construct = dyn_cast<CXXConstructExpr>(expression);
-
-    if (type->isReferenceType())
-    {
-      return construct == nullptr && !isBracedList(initializer) && !isNarrowingConversion(initializer, context);
-    }
-
-    if (auto const* list = dyn_cast<CXXParenListInitExpr>(expression); list != nullptr)
-    {
-      auto const* record = type->getAsCXXRecordDecl();
-      return (record == nullptr || canInitializeFromEmptyBraces(*record)) && !canExtendTemporary(*list) &&
-             llvm::none_of(list->getUserSpecifiedInitExprs(),
-                           [&](Expr const* argument)
-                           { return isBracedList(*argument) || isNarrowingConversion(*argument, context); });
-    }
-
-    if (construct != nullptr)
-    {
-      return canConstructWithBraces(type, *construct, context);
-    }
-
+    auto const* list = dyn_cast<ParenListExpr>(initializer.IgnoreImplicit());
     auto const* record = type->getAsCXXRecordDecl();
-
-    if (record == nullptr)
-    {
-      return !isBracedList(initializer) && !isNarrowingConversion(initializer, context);
-    }
-
-    // Copy elision can leave only a conversion call. Braces would convert its source to a member or an element.
-    return record->hasDefinition() && !record->isAggregate() && !hasInitializerListConstructor(*record);
+    return list != nullptr && record != nullptr && record->hasDefinition() && !record->isAggregate() &&
+           !hasInitializerListConstructor(*record) && !canNarrowInTemplate(type, *list, context);
   }
 } // namespace clang::tidy::aobus

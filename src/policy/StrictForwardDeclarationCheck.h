@@ -3,20 +3,22 @@
 
 #pragma once
 
+#include "policy/IncludeGraph.h"
+
 #include <clang-tidy/ClangTidyCheck.h>
 #include <clang-tidy/ClangTidyDiagnosticConsumer.h>
 #include <clang-tidy/ClangTidyOptions.h>
 #include <clang/ASTMatchers/ASTMatchFinder.h>
 #include <clang/Basic/LLVM.h>
 #include <clang/Basic/LangOptions.h>
-#include <clang/Basic/SourceLocation.h>
-#include <llvm/ADT/DenseSet.h>
 
 #include <vector>
 
 namespace clang
 {
+  class ASTContext;
   class Preprocessor;
+  class SourceManager;
 } // namespace clang
 
 namespace clang::tidy::aobus
@@ -36,8 +38,10 @@ namespace clang::tidy::aobus
     void onEndOfTranslationUnit() override;
 
   private:
+    void examine(ASTContext& context);
+
     std::vector<StringRef> _customSmartPointerNames;
-    // Files that define macros used in the main file.
-    llvm::DenseSet<FileID> _macroFiles;
+    IncludeGraph _includes;
+    ASTContext* _context = nullptr;
   };
 } // namespace clang::tidy::aobus

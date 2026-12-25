@@ -18,6 +18,7 @@
 #include <clang/AST/Type.h>
 #include <clang/Basic/LLVM.h>
 #include <clang/Basic/Specifiers.h>
+#include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/SmallPtrSet.h>
 
 #include <algorithm>
@@ -236,18 +237,8 @@ namespace clang::tidy::aobus
       arguments = standardValueArguments(decl, arguments);
     }
 
-    auto const isRaiiArgument = [this, &context, requirement, &visited](
-                                  this auto const& self, TemplateArgument const& argument) -> bool
-    {
-      if (argument.getKind() == TemplateArgument::Pack)
-      {
-        return std::ranges::any_of(argument.pack_elements(), self);
-      }
-
-      return argument.getKind() == TemplateArgument::Type &&
-             matchesResource(argument.getAsType(), context, requirement, visited);
-    };
-    return std::ranges::any_of(arguments, isRaiiArgument);
+    return llvm::any_of(typeArguments(arguments),
+                        [&](QualType argument) { return matchesResource(argument, context, requirement, visited); });
   }
 
   bool RaiiHeuristics::isRaiiOwner(CXXRecordDecl const& record) const

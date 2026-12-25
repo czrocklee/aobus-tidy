@@ -161,3 +161,67 @@ namespace
   };
   std::vector<Element> elements;
 } // namespace
+
+// A concept does not record its answer for each type.
+#if __cplusplus >= 202002L
+template <class T> concept Extensible = !__is_final(T);
+template <class T> concept ExtensibleValue = Extensible<T> && sizeof(T) != 0;
+template <ExtensibleValue T> void extend(T const& value) {}
+template <class T> requires ExtensibleValue<T> struct Extension
+{
+};
+namespace
+{
+  struct Checked
+  {
+    int value;
+  };
+  static_assert(ExtensibleValue<Checked>);
+  struct Passed
+  {
+    int value;
+  };
+  struct Stored
+  {
+    int value;
+  };
+  void useConcepts(Passed const& passed)
+  {
+    extend(passed);
+    Extension<Stored> extension;
+  }
+  // warn: concrete struct 'Unchecked' should be marked 'final'
+  struct Unchecked
+  {
+    int value;
+  };
+} // namespace
+#endif
+
+// A dependent name can be a base class once the template is instantiated.
+template <class T> struct FromInner;
+template <class T> struct FromInnerTemplate;
+template <class T> class Provider
+{
+  struct Inner
+  {
+    T value;
+  };
+  template <class U> struct InnerTemplate
+  {
+    U value;
+  };
+  // warn: concrete struct 'Unnamed' should be marked 'final'
+  struct Unnamed
+  {
+    T value;
+  };
+  friend struct FromInner<T>;
+  friend struct FromInnerTemplate<T>;
+};
+template <class T> struct FromInner : Provider<T>::Inner
+{
+};
+template <class T> struct FromInnerTemplate : Provider<T>::template InnerTemplate<int>
+{
+};

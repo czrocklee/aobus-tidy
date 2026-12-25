@@ -147,3 +147,29 @@ void functional()
   void(read() + 1);
   return void(read());
 }
+
+// std::ignore binds a reference. This reads a bit-field, and requires the definition of a static data member.
+struct Flags
+{
+  int bits : 4;
+  int plain;
+  static int const kUndefined = 1;
+  static constexpr int kDefined = 1;
+  static int const kExternal;
+};
+constexpr bool unread(bool enabled)
+{
+  auto flags = Flags{};
+  (void)flags.bits;
+  (void)(enabled ? flags.bits : flags.bits);
+  static_cast<void>(flags.kUndefined);
+  (void)(0, flags.kUndefined);
+  // warn: discards a value; use 'std::ignore = ...' instead
+  (void)flags.plain;
+  // warn: discards a value; use 'std::ignore = ...' instead
+  (void)(flags.bits + flags.kUndefined);
+  // warn: discards a value; use 'std::ignore = ...' instead
+  (void)flags.kDefined;
+  return true;
+}
+static_assert(unread(true));

@@ -424,3 +424,70 @@ void labels(bool ready, int count)
 #endif
 int next; CASE(last) {} // warn: expected a blank line before 'CASE'
 // clang-format on
+
+// A blank line after a comment also separates a pragma from the statement.
+void separatedPragma(int count)
+{
+  ++count;
+#pragma clang loop unroll(disable)
+  // comment
+
+  while (count > 0) // warn: comment should be directly above 'while'
+  {
+    --count;
+  }
+
+  ++count;
+#pragma clang loop unroll(disable) // warn: expected a blank line before 'while'
+  // comment
+  while (count > 0)
+  {
+    --count;
+  }
+}
+
+// A comment after code belongs to that code.
+void trailingComments(int count)
+{ // start
+  if (count > 0)
+  {
+    --count;
+  }
+
+  ++count; // trailing
+  // leading
+  if (count > 0)
+  {
+    --count;
+  }
+
+  ++count; /* trailing */ // trailing
+  /* leading */ // leading
+  if (count > 0)
+  {
+    --count;
+  }
+
+  ++count; // trailing
+  if (count > 0) // warn: expected a blank line before 'if'
+  {
+    --count;
+  }
+
+  ++count; // trailing
+
+  if (count > 0)
+  {
+    --count;
+  }
+}
+
+// A test block macro starts a statement.
+int CASE = 1;
+int useCase(int SCENARIO)
+{
+  ++CASE;
+  (void)CASE;
+  int const other = CASE * (SCENARIO);
+  return CASE + SCENARIO + other;
+}

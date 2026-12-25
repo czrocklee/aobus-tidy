@@ -21,6 +21,8 @@ namespace clang::tidy::aobus::algorithm
   // Only for ranges whose cbegin() and cend() are known to match begin() and end().
   Expr const* beginRange(Expr const& expr);
   Expr const* endRange(Expr const& expr);
+  // Whether that expression calls cbegin(), whose iterators show even a mutable range as constant.
+  bool isConstBegin(Expr const& expr);
 
   // Strip what the compiler added, such as the conversion of an iterator to a const_iterator.
   // NOLINTNEXTLINE(readability-identifier-naming) -- AST_MATCHER_P uses one name for a parameter and a private field.
@@ -29,19 +31,32 @@ namespace clang::tidy::aobus::algorithm
     return inner.matches(*Node.IgnoreUnlessSpelledInSource(), Finder, Builder);
   }
 
-  bool isEndOfSearchRange(ast_matchers::BoundNodes const& nodes);
+  // The comparison that `matchSearchComparisons()` found.
+  Expr const* findComparison(ast_matchers::BoundNodes const& nodes);
+
+  // Whether a comparison that matched `rangeEnd()` compares with the end that the search used for its range. This asks
+  // Clang, so wait for the end of the translation unit.
+  bool isEndOfSearchRange(ast_matchers::BoundNodes const& nodes, ASTContext const& context);
 
   // List erasure unlinks nodes, unlike remove followed by erasure of the tail.
-  inline auto erasableSequence()
+  inline auto erasableSequenceType()
   {
     using namespace ast_matchers;
-    return hasType(hasUnqualifiedDesugaredType(recordType(hasDeclaration(
-      classTemplateSpecializationDecl(hasAnyName("::std::vector", "::std::deque", "::std::basic_string"))))));
+    auto const sequence =
+      classTemplateSpecializationDecl(hasAnyName("::std::vector", "::std::deque", "::std::basic_string"));
+    return qualType(hasUnqualifiedDesugaredType(recordType(hasDeclaration(sequence))));
   }
 
+  inline auto erasableSequence()
+  {
+    return ast_matchers::hasType(erasableSequenceType());
+  }
+
+  // A range that can be read several times. Even one read more or less of a volatile element could be noticeable.
   inline auto multipassRange()
   {
     using namespace ast_matchers;
+    auto const isVolatile = qualType(isVolatileQualified());
     auto const other = classTemplateSpecializationDecl(hasAnyName("::std::array",
                                                                   "::std::span",
                                                                   "::std::basic_string_view",
@@ -55,11 +70,14 @@ namespace clang::tidy::aobus::algorithm
                                                                   "::std::unordered_set",
                                                                   "::std::unordered_multiset",
                                                                   "::std::unordered_map",
-                                                                  "::std::unordered_multimap"));
+                                                                  "::std::unordered_multimap"),
+                                                       unless(hasTemplateArgument(0, refersToType(isVolatile))));
     return anyOf(erasableSequence(),
                  hasType(hasUnqualifiedDesugaredType(recordType(hasDeclaration(other)))),
-                 hasType(hasUnqualifiedDesugaredType(arrayType())));
+                 hasType(hasUnqualifiedDesugaredType(arrayType(unless(hasElementType(isVolatile))))));
   }
+
+  bool isMultipassRange(Expr const& range, ASTContext& context);
 
   // Visit resolved calls in template instantiations, but not the synthesized
   // == inside a rewritten != (which would reverse the advice).
@@ -84,14 +102,15 @@ namespace clang::tidy::aobus::algorithm
   {
     using namespace ast_matchers;
     auto const object = expr().bind("endRange");
-    auto const memberEnd = cxxMethodDecl(hasAnyName("end", "cend")).bind("accessor");
-    auto const freeEnd = functionDecl(hasAnyName("::std::end", "::std::cend")).bind("accessor");
-    auto const rangesEnd = varDecl(hasAnyName("::std::ranges::end", "::std::ranges::cend")).bind("accessor");
+    auto const memberEnd = cxxMethodDecl(hasAnyName("end", "cend"));
+    auto const freeEnd = functionDecl(hasAnyName("::std::end", "::std::cend"));
+    auto const rangesEnd = varDecl(hasAnyName("::std::ranges::end", "::std::ranges::cend"));
     return expr(anyOf(cxxMemberCallExpr(callee(memberEnd), argumentCountIs(0), onImplicitObjectArgument(object)),
                       callExpr(callee(freeEnd), argumentCountIs(1), hasArgument(0, object)),
                       cxxOperatorCallExpr(hasOverloadedOperatorName("()"),
                                           argumentCountIs(2),
                                           hasArgument(0, declRefExpr(to(rangesEnd))),
-                                          hasArgument(1, object))));
+                                          hasArgument(1, object))))
+      .bind("end");
   }
 } // namespace clang::tidy::aobus::algorithm

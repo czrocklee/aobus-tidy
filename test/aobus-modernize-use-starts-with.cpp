@@ -159,3 +159,24 @@ constexpr bool evaluated(std::string_view view)
 }
 static_assert(!evaluated("x"));
 #endif
+
+// Some other string has no starts_with().
+struct Rope
+{
+  std::size_t find(char const*) const;
+};
+template<class Text>
+bool isPrefixed(Text const& text)
+{
+  return text.find("abc") == 0;
+}
+template<class Text>
+bool isPrefixedText(Text const& text)
+{
+  // warn: use starts_with() member instead of find == 0
+  return text.find("abc") == 0;
+}
+bool prefixes(std::string const& text, std::string_view view, Rope const& rope)
+{
+  return isPrefixed(text) || isPrefixed(rope) || isPrefixedText(text) || isPrefixedText(view);
+}

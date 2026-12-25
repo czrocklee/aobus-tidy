@@ -11,6 +11,7 @@
 #include <clang/AST/DeclCXX.h>
 #include <clang/AST/Expr.h>
 #include <clang/AST/ExprCXX.h>
+#include <clang/AST/OperationKinds.h>
 #include <clang/AST/Stmt.h>
 #include <clang/AST/StmtCXX.h>
 #include <clang/ASTMatchers/ASTMatchFinder.h>
@@ -57,6 +58,31 @@ namespace clang::tidy::aobus
       auto const* var = dyn_cast<VarDecl>(&decl);
       return function != nullptr && (var == nullptr || !var->isInitCapture()) &&
              declaresSameEntity(dyn_cast_or_null<FunctionDecl>(decl.getParentFunctionOrMethod()), function);
+    }
+    // Whether binding a reference to the operand, as std::ignore does, needs more than discarding it. This reads
+    // a bit-field, and requires the definition of a static data member.
+    bool needsMoreAsReference(Expr const& operand)
+    {
+      auto const* expr = operand.IgnoreParens();
+
+      if (!expr->isGLValue())
+      {
+        return false;
+      }
+
+      if (auto const* comma = dyn_cast<BinaryOperator>(expr); comma != nullptr && comma->getOpcode() == BO_Comma)
+      {
+        return needsMoreAsReference(*comma->getRHS());
+      }
+
+      if (auto const* conditional = dyn_cast<ConditionalOperator>(expr); conditional != nullptr)
+      {
+        return needsMoreAsReference(*conditional->getTrueExpr()) || needsMoreAsReference(*conditional->getFalseExpr());
+      }
+
+      auto const* member = dyn_cast<MemberExpr>(expr);
+      auto const* constant = member != nullptr ? dyn_cast<VarDecl>(member->getMemberDecl()) : nullptr;
+      return expr->refersToBitField() || (constant != nullptr && constant->getDefinition() == nullptr);
     }
   } // namespace
 
@@ -121,7 +147,8 @@ namespace clang::tidy::aobus
     auto const* subExpr = cast->getSubExpr();
 
     if (subExpr == nullptr || subExpr->isTypeDependent() || subExpr->getType()->isVoidType() ||
-        subExpr->containsUnexpandedParameterPack() || subExpr->IgnoreParenImpCasts()->getType().isVolatileQualified())
+        subExpr->containsUnexpandedParameterPack() || subExpr->IgnoreParenImpCasts()->getType().isVolatileQualified() ||
+        needsMoreAsReference(*subExpr))
     {
       return;
     }

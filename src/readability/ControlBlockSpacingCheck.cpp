@@ -151,6 +151,22 @@ namespace clang::tidy::aobus
       return prefix.empty() || prefix.ends_with('\n') || prefix.ends_with('\r');
     }
 
+    // Whether the comment follows code on its line.
+    bool isTrailingComment(size_t index, std::vector<Token> const& tokens, StringRef buffer, SourceManager const& sm)
+    {
+      while (!isCommentAtLineStart(sm.getFileOffset(tokens[index].getLocation()), buffer))
+      {
+        --index;
+
+        if (!tokens[index].is(tok::comment))
+        {
+          return true;
+        }
+      }
+
+      return false;
+    }
+
     size_t checkLeadingComments(size_t tokenIndex,
                                 std::vector<Token> const& tokens,
                                 StringRef buffer,
@@ -160,14 +176,15 @@ namespace clang::tidy::aobus
     {
       size_t currentIndex = tokenIndex;
 
-      while (currentIndex > 0 && tokens[currentIndex - 1].is(tok::comment))
+      while (currentIndex > 0 && tokens[currentIndex - 1].is(tok::comment) &&
+             !isTrailingComment(currentIndex - 1, tokens, buffer, sm))
       {
         auto const& previousToken = tokens[currentIndex - 1];
 
         if (auto const& currentToken = tokens[currentIndex];
             tokenGap(previousToken, currentToken, buffer, sm).count('\n') >= 2)
         {
-          if (currentIndex == tokenIndex && isCommentAtLineStart(sm.getFileOffset(previousToken.getLocation()), buffer))
+          if (currentIndex == tokenIndex)
           {
             check.diag(currentToken.getLocation(), "comment should be directly above '%0' without a blank line")
               << stmtName;
@@ -309,10 +326,9 @@ namespace clang::tidy::aobus
                                                 [index](ControlBlockSpacingCheck::Directive const& directive)
                                                 { return directive.end <= index; });
 
-        // The location of a loop hint is inside its own pragma.
         if (next != file.directives.end() && next->begin <= index && next->keyword == "pragma")
         {
-          if (index != tokenIndex && isEndOfRegion(*next, file.tokens))
+          if (isEndOfRegion(*next, file.tokens))
           {
             return first;
           }
@@ -322,19 +338,47 @@ namespace clang::tidy::aobus
 
         index = first;
 
-        while (index > 0 && file.tokens[index - 1].is(tok::comment))
+        // Comments can be in between, but no blank line.
+        while (true)
         {
+          if (index == 0 || tokenGap(file.tokens[index - 1], file.tokens[index], buffer, sm).count('\n') >= 2)
+          {
+            return first;
+          }
+
           --index;
+
+          if (!file.tokens[index].is(tok::comment) || !directiveKeywordAt(index, file).empty())
+          {
+            break;
+          }
         }
 
-        if (index == 0 || directiveKeywordAt(index - 1, file) != "pragma" ||
-            tokenGap(file.tokens[index - 1], file.tokens[index], buffer, sm).count('\n') >= 2)
+        if (directiveKeywordAt(index, file) != "pragma")
         {
           return first;
         }
-
-        --index;
       }
+    }
+
+    // A loop hint starts inside its pragma. Return the first token of the loop itself.
+    size_t skipOwnPragmas(size_t tokenIndex, ControlBlockSpacingCheck::FileTokens const& file)
+    {
+      auto next = llvm::partition_point(file.directives,
+                                        [tokenIndex](ControlBlockSpacingCheck::Directive const& directive)
+                                        { return directive.end <= tokenIndex; });
+
+      for (; next != file.directives.end() && next->begin <= tokenIndex; ++next)
+      {
+        tokenIndex = next->end;
+
+        while (tokenIndex < file.tokens.size() && file.tokens[tokenIndex].is(tok::comment))
+        {
+          ++tokenIndex;
+        }
+      }
+
+      return tokenIndex;
     }
 
     // A line such as `[] { while (next()) {} }` has no room for blank lines.
@@ -373,6 +417,26 @@ namespace clang::tidy::aobus
       return isa<CXXTryStmt>(control) &&
              llvm::any_of(context.getParents(control),
                           [](DynTypedNode const& parent) { return parent.get<FunctionDecl>() != nullptr; });
+    }
+
+    // Whether the identifier can start a statement such as SECTION("name") { ... }. Otherwise, it is an ordinary name.
+    bool isBlockMacro(size_t index, ControlBlockSpacingCheck::FileTokens const& file)
+    {
+      auto const isComment = [](Token const& token) { return token.is(tok::comment); };
+      auto const tokens = llvm::ArrayRef<Token>{file.tokens};
+      auto const* const next = llvm::find_if_not(tokens.drop_front(index + 1), isComment);
+
+      if (!directiveKeywordAt(index, file).empty() || next == tokens.end() ||
+          !next->isOneOf(tok::l_paren, tok::l_brace))
+      {
+        return false;
+      }
+
+      auto const before = llvm::reverse(tokens.take_front(index));
+      auto const previous = llvm::find_if_not(before, isComment);
+      return previous == before.end() ||
+             previous->isOneOf(tok::semi, tok::l_brace, tok::r_brace, tok::colon, tok::r_paren) ||
+             !directiveKeywordAt(static_cast<size_t>(&*previous - tokens.begin()), file).empty();
     }
 
     // Conditional directives separate branches on either side of a control
@@ -460,11 +524,18 @@ namespace clang::tidy::aobus
 
     if (commentStartIndex > 0)
     {
-      size_t const codePrevIndex = commentStartIndex - 1;
+      size_t codePrevIndex = commentStartIndex - 1;
 
       if (isConditionalCompilationDirective(directiveKeywordAt(codePrevIndex, file)))
       {
         return;
+      }
+
+      auto const& previousToken = tokens[codePrevIndex];
+
+      while (codePrevIndex > 0 && tokens[codePrevIndex].is(tok::comment))
+      {
+        --codePrevIndex;
       }
 
       auto const& previousCodeToken = tokens[codePrevIndex];
@@ -478,7 +549,7 @@ namespace clang::tidy::aobus
       bool const isChainAfterBrace = stmtName == "catch" && previousCodeToken.is(tok::r_brace);
 
       if (!isBlockStart && !isChainAfterBrace &&
-          tokenGap(previousCodeToken, nextToken, buffer, sm).count('\n') < newlinesMin)
+          tokenGap(previousToken, nextToken, buffer, sm).count('\n') < newlinesMin)
       {
         diag(nextToken.getLocation(), "expected a blank line before '%0'") << stmtName;
       }
@@ -493,7 +564,7 @@ namespace clang::tidy::aobus
     FileID const fid = sm.getFileID(loc);
     auto const& file = getTokens(fid, sm, context.getLangOpts());
 
-    if (auto const index = tokenIndexAt(loc, file.tokens); index < file.tokens.size())
+    if (auto const index = skipOwnPragmas(tokenIndexAt(loc, file.tokens), file); index < file.tokens.size())
     {
       checkSpacingBefore(index, file, sm.getBufferData(fid), sm, stmtName);
     }
@@ -555,13 +626,10 @@ namespace clang::tidy::aobus
 
     for (size_t i = 1; i < tokens.size(); ++i)
     {
-      if (tokens[i].is(tok::raw_identifier))
+      if (tokens[i].is(tok::raw_identifier) && llvm::is_contained(_testBlockMacros, tokens[i].getRawIdentifier()) &&
+          isBlockMacro(i, file))
       {
-        if (StringRef const name = tokens[i].getRawIdentifier();
-            llvm::is_contained(_testBlockMacros, name) && directiveKeywordAt(i, file).empty())
-        {
-          checkSpacingBefore(i, file, buffer, sm, name);
-        }
+        checkSpacingBefore(i, file, buffer, sm, tokens[i].getRawIdentifier());
       }
     }
   }

@@ -70,6 +70,17 @@ foreach(case IN LISTS scenarios)
             "${CMAKE_CURRENT_SOURCE_DIR}/${case}" ${CMAKE_CXX_IMPLICIT_INCLUDE_DIRECTORIES})
 endforeach()
 
+# Clang leaves the types in this code open, and a check that expects them crashes. The advice shows that all checks ran.
+set(dependent_code_flags -xc++ -std=c++23 -ferror-limit=0)
+foreach(directory IN LISTS CMAKE_CXX_IMPLICIT_INCLUDE_DIRECTORIES)
+  list(APPEND dependent_code_flags "-isystem${directory}")
+endforeach()
+add_test(NAME dependent-code
+  COMMAND "${AOBUS_TIDY_EXECUTABLE}" "--load=$<TARGET_FILE:AobusTidy>" "--config={}" "--checks=-*,aobus-*"
+          "--header-filter=.*" "${CMAKE_CURRENT_SOURCE_DIR}/dependent/code.h" -- ${dependent_code_flags})
+set_tests_properties(dependent-code PROPERTIES
+  PASS_REGULAR_EXPRESSION "'Complete'[^\n]*aobus-strict-forward-declaration")
+
 add_test(NAME registry
   COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/verify.py"
           "${AOBUS_TIDY_EXECUTABLE}" "$<TARGET_FILE:AobusTidy>" --registry)

@@ -4,12 +4,16 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <initializer_list>
 #include <memory>
+#include <optional>
 #include <random>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
+#include <variant>
 #include <vector>
 
 struct Point
@@ -99,6 +103,8 @@ template <class T> struct Buffer : Values<T>
         choice(value),
         // warn: use brace initialization 'coordinate{...}'
         coordinate(value),
+        // The parameter of Coordinate<T> has the type T, but size_t can be wider.
+        extent(n),
         // T can be wider than the parameter of Point.
         point(value)
   {
@@ -108,6 +114,7 @@ template <class T> struct Buffer : Values<T>
   Values<T> values;
   Choice choice;
   Coordinate<T> coordinate;
+  Coordinate<T> extent;
   Point point;
 };
 
@@ -483,4 +490,561 @@ void temporaries(Token& token)
   Reference lasting(token);
   // warn: use brace initialization 'owner{...}' instead of parentheses
   TokenOwner owner(Token{nullptr});
+}
+
+// Braces create a temporary for a reference member unless the initializer already refers to such an object.
+struct Aggregate
+{
+  int value;
+};
+struct AggregateSource
+{
+  Aggregate aggregate;
+  operator Aggregate const&() const { return aggregate; }
+  explicit operator int const&() const { return aggregate.value; }
+};
+struct DerivedAggregate : Aggregate
+{
+};
+struct References
+{
+  Aggregate const& converted;
+  Aggregate const& same;
+  Aggregate const& base;
+  int const& number;
+  References(AggregateSource const& source, Aggregate const& aggregate, DerivedAggregate& derived)
+    : converted(source)
+    // warn: use brace initialization 'same{...}'
+    , same(aggregate)
+    // warn: use brace initialization 'base{...}'
+    , base(derived)
+    , number(source)
+  {
+  }
+};
+
+// Aggregate initialization would use the private members of Secret from here.
+class Secret
+{
+  Secret() = default;
+  friend struct Friendly;
+};
+class Buried
+{
+  ~Buried() = default;
+  friend struct Undertaker;
+};
+struct Friendly
+{
+  Secret secret;
+};
+struct Undertaker
+{
+  Buried buried;
+  int count = 0;
+};
+void friends()
+{
+  auto friendly = Friendly();
+  auto undertaker = Undertaker();
+}
+
+// An instantiation shows which initializers braces would break.
+template <class T> struct Cell
+{
+  T value;
+  // warn: use brace initialization 'value{...}'
+  Cell() : value() {}
+};
+template <class T> struct Slot
+{
+  struct Inner
+  {
+    T value;
+    Inner() : value() {}
+  };
+  T value;
+  T other;
+  Slot() : value() {}
+  // warn: use brace initialization 'other{...}'
+  explicit Slot(int) : value{}, other() {}
+};
+Cell<Point*> cell;
+Slot<Counter> slot;
+Slot<Counter>::Inner inner;
+
+// A dependent argument can initialize the first member of an aggregate, and narrow for it.
+template <class T> struct Simple
+{
+  T value;
+};
+template <class T> struct Holder
+{
+  Simple<T> simple;
+  Simple<T> copy;
+  Coordinate<T> member;
+  Coordinate<typename T::size_type> dependent;
+  template <class U>
+  Holder(U input, Simple<T> const& other, typename T::size_type size)
+    : simple(input)
+    // warn: use brace initialization 'copy{...}'
+    , copy(other)
+    , member(input)
+    // warn: use brace initialization 'dependent{...}'
+    , dependent(size)
+  {
+  }
+};
+
+// An inherited constructor narrows its argument, too.
+struct Shortened
+{
+  Shortened(short value);
+};
+template <class T> struct Inheriting : Shortened
+{
+  using Shortened::Shortened;
+};
+template <class T> struct InheritingHolder
+{
+  Inheriting<T> item;
+  explicit InheritingHolder(int count) : item(count) {}
+};
+InheritingHolder<int> inheriting{42};
+
+// Parentheses clear the whole object first. With braces, a constructor that leaves a member unset stays noticeable.
+struct Unset
+{
+  int value;
+  constexpr Unset() {}
+};
+struct Cleared
+{
+  Unset member;
+};
+struct ClearedBase : Unset
+{
+};
+struct ClearedArray
+{
+  Unset members[2];
+};
+struct ClearedDefault
+{
+  // warn: use brace initialization 'Unset{...}'
+  Unset member = Unset();
+  int count = 1;
+};
+class ClearedPrivate
+{
+  Unset _member;
+};
+struct Titled
+{
+  std::string title;
+  std::vector<Unset> members;
+  int count;
+};
+// Also a function or a class of the library can leave such a member unset.
+constexpr Unset makeUnset()
+{
+  return Unset{};
+}
+struct Produced
+{
+  Unset member = makeUnset();
+};
+struct Paired
+{
+  std::pair<Unset, int> members;
+};
+struct Tupled
+{
+  std::tuple<int, std::array<Unset, 2>> members;
+};
+struct Varied
+{
+  std::variant<int, Unset> member{std::in_place_index<1>};
+};
+struct Placed
+{
+  std::optional<Unset> member{std::in_place};
+};
+struct Chosen
+{
+  Unset member = sizeof(int) == 4 ? makeUnset() : Unset{};
+};
+struct Numbered
+{
+  int value;
+  constexpr Numbered(int) {}
+};
+struct Renumbered : Numbered
+{
+  using Numbered::Numbered;
+};
+struct Forwarding
+{
+  Renumbered member{1};
+};
+struct Known
+{
+  int value;
+};
+std::string makeTitle();
+struct Filled
+{
+  std::string title = makeTitle();
+  std::pair<Known, int> known;
+  std::optional<Unset> empty;
+  std::unique_ptr<Unset> pointer;
+  std::array<Known, 2> list{};
+  Known copied = Known{1};
+  int number = 1;
+  int const& reference = number;
+  int numbers[4];
+  std::function<void()> action = [this] { number = 2; };
+};
+struct Clearing
+{
+  Cleared member;
+  Unset direct;
+  Unset members[2];
+  Cleared nested[2];
+  Clearing()
+    : member()
+    // warn: use brace initialization 'direct{...}'
+    , direct()
+    // warn: use brace initialization 'members{...}'
+    , members()
+    , nested()
+  {
+  }
+};
+static_assert(__builtin_constant_p(Cleared().member.value) && !__builtin_constant_p(Cleared{}.member.value));
+static_assert(__builtin_constant_p(Produced().member.value) && !__builtin_constant_p(Produced{}.member.value));
+static_assert(__builtin_constant_p(Chosen().member.value) && !__builtin_constant_p(Chosen{}.member.value));
+static_assert(__builtin_constant_p(Forwarding().member.value) && !__builtin_constant_p(Forwarding{}.member.value));
+static_assert(__builtin_constant_p(Paired().members.first.value));
+static_assert(!__builtin_constant_p(Paired{}.members.first.value));
+static_assert(__builtin_constant_p(ClearedBase().value) && !__builtin_constant_p(ClearedBase{}.value));
+static_assert(__builtin_constant_p(ClearedArray().members[1].value));
+static_assert(!__builtin_constant_p(ClearedArray{}.members[1].value));
+static_assert(__builtin_constant_p(ClearedDefault().member.value));
+static_assert(!__builtin_constant_p(ClearedDefault{}.member.value));
+void clearing()
+{
+  auto cleared = Cleared();
+  auto base = ClearedBase();
+  auto array = ClearedArray();
+  auto defaulted = ClearedDefault();
+  auto produced = Produced();
+  auto paired = Paired();
+  auto tupled = Tupled();
+  auto varied = Varied();
+  auto placed = Placed();
+  auto chosen = Chosen();
+  auto forwarding = Forwarding();
+  // warn: use brace initialization 'Filled{...}'
+  auto filled = Filled();
+  delete new Cleared();
+  // Its own constructor runs either way.
+  // warn: use brace initialization 'Unset{...}'
+  auto unset = Unset();
+  // Braces clear a class with private members too.
+  // warn: use brace initialization 'ClearedPrivate{...}'
+  auto hidden = ClearedPrivate();
+  // The standard library leaves no member unset that a program could read.
+  // warn: use brace initialization 'Titled{...}'
+  auto titled = Titled();
+  // warn: use brace initialization 'Titled{...}'
+  delete new Titled();
+}
+
+// In a template, Clang keeps only the arguments of an initializer that does not depend on a parameter.
+template <class T> struct Independent : Extent
+{
+  Point origin;
+  Label label;
+  Cleared cleared;
+  std::vector<int> count;
+  std::vector<int> copy;
+  Extent narrowed;
+  Aggregate aggregate;
+  T value;
+  explicit Independent(long size, std::vector<int> const& other, AggregateSource const& source)
+    // warn: use brace initialization 'Extent{...}'
+    : Extent(4)
+    // warn: use brace initialization 'origin{...}'
+    , origin(1)
+    // warn: use brace initialization 'label{...}'
+    , label(text())
+    , cleared()
+    , count(3)
+    // warn: use brace initialization 'copy{...}'
+    , copy(other)
+    , narrowed(size)
+    , aggregate(source)
+    , value{}
+  {
+  }
+};
+template struct Independent<int>;
+template <class T> struct NeverUsed : Extent
+{
+  Point origin;
+  Extent narrowed;
+  // warn: use brace initialization 'Extent{...}'
+  explicit NeverUsed(long size) : Extent(4)
+    // warn: use brace initialization 'origin{...}'
+    , origin(1)
+    , narrowed(size)
+  {
+  }
+};
+
+// The argument can itself be a conversion or a template argument.
+template <int N> struct Sized : Point
+{
+  // warn: use brace initialization 'Point{...}'
+  Sized() : Point(N) {}
+};
+template struct Sized<1>;
+struct Converting
+{
+  operator std::vector<int>() const;
+};
+struct Kept
+{
+  explicit Kept(int);
+  ~Kept() = delete;
+};
+void convertingArguments(Converting const& source)
+{
+  // warn: use brace initialization 'Kept{...}'
+  auto* kept = new Kept(1);
+  // warn: use brace initialization 'label{...}'
+  Label label(std::string{"name"});
+  // warn: use brace initialization 'std::vector<int>{...}'
+  auto converted = std::vector<int>(source);
+}
+
+// Clang gives up on the program when it considers the list constructor.
+template <class T> struct Rejected
+{
+  static_assert(sizeof(T) == 0);
+  Rejected(int);
+};
+struct Rejecting
+{
+  Rejecting(int);
+  Rejecting(std::initializer_list<Rejected<int>>);
+};
+void rejecting()
+{
+  Rejecting rejecting(1);
+}
+
+// Braces can deduce another type.
+template <class T> struct Deduced
+{
+  constexpr Deduced(int) {}
+  constexpr Deduced(int, int) {}
+  constexpr Deduced(T const*) {}
+};
+Deduced(int) -> Deduced<int>;
+Deduced(int, int) -> Deduced<int>;
+Deduced(std::initializer_list<int>) -> Deduced<char>;
+// With braces, two guides can also be equally good.
+template <class T> struct Undecided
+{
+  constexpr Undecided(T) {}
+};
+Undecided(std::initializer_list<int>) -> Undecided<char>;
+Undecided(std::initializer_list<long>) -> Undecided<char>;
+Undecided undecided(1U);
+static_assert(std::is_same_v<decltype(Deduced(1)), Deduced<int>>);
+static_assert(std::is_same_v<decltype(Deduced{1}), Deduced<char>>);
+static_assert(std::is_same_v<decltype(Deduced{1, 2}), Deduced<char>>);
+void deduction(double const* number)
+{
+  Deduced one(1);
+  Deduced two(1, 2);
+  auto temporary = Deduced(1);
+  auto object = Deduced(1, 2);
+  delete new Deduced(1);
+  // warn: use brace initialization 'pointer{...}'
+  Deduced pointer(number);
+  // warn: use brace initialization 'fixed{...}'
+  Deduced<int> fixed(1);
+}
+
+// In a template, Clang does not analyze T(x) yet if the value of x depends on a parameter.
+struct Handle
+{
+  explicit Handle(unsigned long size);
+  explicit Handle(char const* text, void const* owner);
+};
+struct Taking
+{
+  Taking(Handle handle);
+  Taking(Handle handle, int priority);
+};
+struct Shrinking
+{
+  explicit Shrinking(int size);
+};
+template <class T> struct ValueOnly
+{
+  Taking owner() const
+  {
+    // warn: use brace initialization 'Taking{...}'
+    return Taking(Handle{"x", this});
+  }
+  // warn: use brace initialization 'Handle{...}'
+  Handle size() const { return Handle(sizeof(T)); }
+  // warn: use brace initialization 'Handle{...}'
+  Handle widened() const { return Handle(unsigned{sizeof(T) % 8}); }
+  // The size might not fit.
+  Shrinking shrinking() const { return Shrinking(sizeof(T)); }
+};
+
+// GCC also rejects a narrowing conversion on the way to a class.
+struct FromInteger
+{
+  FromInteger(int value);
+};
+struct Wrapping
+{
+  Wrapping(FromInteger value, int priority = 1.5);
+};
+void narrowingOnTheWay(double number, int count)
+{
+  Wrapping constant(1.5);
+  Wrapping variable(number);
+  // warn: use brace initialization 'exact{...}'
+  Wrapping exact(count);
+}
+
+// The object is the temporary itself, not a copy, but the parentheses belong to the variable.
+struct Elided
+{
+  constexpr Elided(int, int) {}
+};
+struct Generic
+{
+  Generic() = default;
+  template <class T> constexpr Generic(T) : selected{1} {}
+  constexpr Generic(std::initializer_list<Generic>) : selected{2} {}
+  int selected = 0;
+};
+// Braces would put the object into a list.
+static_assert(Generic(Generic{}).selected == 0 && Generic{Generic{}}.selected == 2);
+struct Members
+{
+  Members()
+    // warn: use brace initialization 'first{...}'
+    : first(
+        // warn: use brace initialization 'Elided{...}'
+        Elided(1, 2))
+    , second(Generic{})
+  {
+  }
+  Elided first;
+  Generic second;
+};
+
+// Clang replaces such a call by a trap, and declares that function when it first needs it.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wnon-pod-varargs"
+struct Variadic
+{
+  Variadic(...);
+};
+void variadic(std::string const& object)
+{
+  Variadic first(object);
+  auto second = Variadic(1, object);
+  // warn: use brace initialization 'Variadic{...}'
+  auto third = Variadic(1, 2);
+}
+#pragma clang diagnostic pop
+
+// An implicit copy also uses the copy constructors of the members, which can leave something unset.
+struct Leaf
+{
+  int value;
+  constexpr Leaf() : value{42} {}
+  constexpr Leaf(Leaf const&) {}
+};
+struct Grown
+{
+  int value = 42;
+  constexpr Grown() = default;
+  template<class Other>
+  constexpr Grown(Other&&)
+  {
+  }
+  constexpr ~Grown() {}
+};
+struct Copied
+{
+  int value = 42;
+};
+template<class Member> struct Boxed
+{
+  Member leaf;
+};
+constexpr Boxed<Leaf> leafSource{};
+constexpr Boxed<Leaf[2]> elementsSource{};
+constexpr std::pair<Leaf, int> pairSource{};
+constexpr Boxed<Copied> copiedSource{};
+struct CopiesLeaf
+{
+  Boxed<Leaf> copy = leafSource;
+};
+struct CopiesElements
+{
+  Boxed<Leaf[2]> copy = elementsSource;
+};
+struct CopiesPair
+{
+  std::pair<Leaf, int> copy = pairSource;
+};
+auto const capture = [leaf = leafSource] {};
+struct CopiesCapture
+{
+  std::remove_const_t<decltype(capture)> copy = capture;
+};
+Boxed<Grown> grownSource{};
+struct MovesGrown
+{
+  Boxed<Grown> copy = std::move(grownSource);
+};
+struct CopiesGrown
+{
+  Boxed<Grown> copy = grownSource;
+};
+struct CopiesAll
+{
+  Boxed<Copied> copy = copiedSource;
+};
+constexpr bool copiesLeaf()
+{
+  auto cleared = CopiesLeaf();
+  return cleared.copy.leaf.value == 0;
+}
+static_assert(copiesLeaf());
+static_assert(__builtin_constant_p(CopiesLeaf().copy.leaf.value));
+static_assert(!__builtin_constant_p(CopiesLeaf{}.copy.leaf.value));
+void copies()
+{
+  auto elements = CopiesElements();
+  auto pair = CopiesPair();
+  auto closure = CopiesCapture();
+  auto grown = MovesGrown();
+  // warn: use brace initialization 'CopiesGrown{...}' instead of parentheses
+  auto trivial = CopiesGrown();
+  // warn: use brace initialization 'CopiesAll{...}' instead of parentheses
+  auto all = CopiesAll();
 }

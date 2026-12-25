@@ -138,3 +138,32 @@ constexpr int next()
   return steps[1];
 }
 static_assert(next() == 2);
+
+// A single field can take the place of each element, but to_array does not see the element then.
+struct Single
+{
+  int value;
+};
+struct Named
+{
+  int value;
+};
+void ownName()
+{
+  // A variable with a deduced type cannot appear in its own initializer.
+  std::array<int, 1> size{static_cast<int>(sizeof(decltype(size)))};
+  std::array<int, 1> value{std::integral_constant<int, sizeof(value)>::value};
+  // warn: use std::to_array
+  std::array<int, 1> other{static_cast<int>(sizeof(decltype(size)))};
+  std::array<Named, 1> Named{{{1}}};
+}
+void elidedFields()
+{
+  std::array<Single, 2> flat{1, 2};
+  std::array<Single, 2> nested{{1, 2}};
+  std::array<Single, 2> mixed{{{1}, 2}};
+  // warn: use std::to_array<T>
+  std::array<Single, 2> braced{{{1}, {2}}};
+  // warn: use std::to_array<T>
+  std::array<Single, 2> named{Single{1}, Single{2}};
+}

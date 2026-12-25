@@ -61,7 +61,9 @@ namespace clang::tidy::aobus
 
   void IdentifierNamingExtensionsCheck::registerMatchers(MatchFinder* finder)
   {
-    finder->addMatcher(fieldDecl(hasDeclContext(cxxRecordDecl(isDefinition()).bind("record"))).bind("field"), this);
+    finder->addMatcher(
+      fieldDecl(hasDeclContext(cxxRecordDecl(isDefinition()).bind("record")), unless(isInstantiated())).bind("field"),
+      this);
   }
 
   void IdentifierNamingExtensionsCheck::check(MatchFinder::MatchResult const& result)

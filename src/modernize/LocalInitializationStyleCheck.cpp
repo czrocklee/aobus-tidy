@@ -4,6 +4,8 @@
 #include "LocalInitializationStyleCheck.h"
 
 #include "InitializationHelpers.h"
+#include "semantics/Equivalence.h"
+#include "semantics/Initialization.h"
 #include "support/Conversions.h"
 
 #include <clang-tidy/ClangTidyCheck.h>
@@ -13,6 +15,7 @@
 #include <clang/AST/DeclBase.h>
 #include <clang/AST/DeclCXX.h>
 #include <clang/AST/DeclTemplate.h>
+#include <clang/AST/DeclarationName.h>
 #include <clang/AST/Expr.h>
 #include <clang/AST/ExprCXX.h>
 #include <clang/AST/OperationKinds.h>
@@ -35,6 +38,7 @@
 #include <llvm/ADT/STLFunctionalExtras.h>
 #include <llvm/ADT/StringRef.h>
 
+#include <algorithm>
 #include <cstdint>
 
 using clang::ast_matchers::MatchFinder;
@@ -114,7 +118,9 @@ namespace clang::tidy::aobus
         auto const* literal = dyn_cast<StringLiteral>(ctor->getArg(0)->IgnoreImplicit());
 
         // A suffix cannot follow a macro such as __FILE__.
-        if (literal == nullptr || literal->getBeginLoc().isMacroID() ||
+        if (literal == nullptr ||
+            std::any_of(
+              literal->tokloc_begin(), literal->tokloc_end(), [](SourceLocation token) { return token.isMacroID(); }) ||
             (ctor->getNumArgs() > 1 && !ctor->getArg(1)->isDefaultArgument()))
         {
           return false;
@@ -306,36 +312,6 @@ namespace clang::tidy::aobus
       return conversion != nullptr && conversion->isExplicit();
     }
 
-    // T x = y; ignores explicit constructors, but T{y} doesn't. Standard classes keep both forms consistent.
-    bool canExplicitConstructorWin(VarDecl const& var, Expr const& init, ASTContext const& context)
-    {
-      auto const* construct = dyn_cast<CXXConstructExpr>(init.IgnoreImplicit());
-
-      if (var.getInitStyle() != VarDecl::CInit || construct == nullptr || construct->getNumArgs() == 0 ||
-          construct->isListInitialization() || isa<CXXTemporaryObjectExpr>(construct))
-      {
-        return false;
-      }
-
-      auto const& record = *construct->getConstructor()->getParent();
-      auto const& source = *construct->getArg(0)->IgnoreUnlessSpelledInSource();
-      return !record.isInStdNamespace() &&
-             llvm::any_of(record.decls(),
-                          [&](Decl const* member)
-                          {
-                            if (auto const* inherited = dyn_cast<ConstructorUsingShadowDecl>(member);
-                                inherited != nullptr)
-                            {
-                              member = inherited->getTargetDecl();
-                            }
-
-                            auto const* ctor = dyn_cast_or_null<CXXConstructorDecl>(member->getAsFunction());
-                            return ctor != nullptr && ctor->getNumParams() != 0 &&
-                                   ctor->getMinRequiredArguments() <= 1 && ctor->getExplicitSpecifier().isSpecified() &&
-                                   canConvertImplicitly(source, ctor->getParamDecl(0)->getType(), context);
-                          });
-    }
-
     // In T x{y};, a temporary can live as long as x. Clang ends it early in auto x = T{y};.
     bool canShortenLifetime(VarDecl const& var, Expr const& init)
     {
@@ -377,6 +353,26 @@ namespace clang::tidy::aobus
                           });
     }
 
+    bool canHideTypeName(DeclContext const& scope, DeclarationName name)
+    {
+      auto const isOther = [name](Decl const* member)
+      {
+        auto const* other = dyn_cast<NamedDecl>(member);
+        return other != nullptr && other->getDeclName() == name && !isa<TypeDecl>(other);
+      };
+
+      // The names of blocks are not visible in the function.
+      if (scope.isFunctionOrMethod())
+      {
+        return llvm::any_of(scope.decls(), isOther);
+      }
+
+      auto const found = scope.lookup(name);
+      auto const* record = dyn_cast<CXXRecordDecl>(&scope);
+      return llvm::any_of(found, isOther) ||
+             (found.empty() && record != nullptr && record->hasDefinition() && record->hasMemberName(name));
+    }
+
     // Without its keyword, a class name can be hidden by a function or a variable. An unnamed class has none.
     bool hasUsableTypeName(VarDecl const& var)
     {
@@ -388,10 +384,22 @@ namespace clang::tidy::aobus
       }
 
       auto const& declaration = *tag.getDecl();
-      return declaration.getIdentifier() != nullptr &&
-             (tag.getElaboratedKeywordLoc().isInvalid() ||
-              llvm::all_of(declaration.getDeclContext()->getRedeclContext()->lookup(declaration.getDeclName()),
-                           [](NamedDecl const* other) { return isa<TypeDecl>(other); }));
+      auto const name = declaration.getDeclName();
+
+      if (name.isEmpty() || tag.getElaboratedKeywordLoc().isInvalid())
+      {
+        return !name.isEmpty();
+      }
+
+      auto const* scope = var.getDeclContext()->getRedeclContext();
+      auto const* outermost = declaration.getDeclContext()->getRedeclContext();
+
+      while (!canHideTypeName(*scope, name) && !scope->Equals(outermost) && scope->getParent() != nullptr)
+      {
+        scope = scope->getParent()->getRedeclContext();
+      }
+
+      return !canHideTypeName(*scope, name);
     }
 
     bool shouldDiagnosePrimitiveAutoInitializer(Expr const* init)
@@ -515,11 +523,56 @@ namespace clang::tidy::aobus
       bool shouldSkip{false};
     };
 
-    // T x = T(y); initializes x from y.
-    Expr const* writtenInitializer(Expr const& init)
+    // T x = T(y); names the type twice, so auto x = T(y); keeps the second one.
+    DynTypedNode writtenInitialization(VarDecl const& var)
     {
-      auto const* cast = dyn_cast<CXXFunctionalCastExpr>(init.IgnoreImplicit());
-      return cast != nullptr ? cast->getSubExpr() : &init;
+      auto const* expression = var.getInit()->IgnoreImplicit();
+      return var.getInitStyle() == VarDecl::CInit && isa<CXXFunctionalCastExpr, CXXTemporaryObjectExpr>(expression)
+               ? DynTypedNode::create(*expression)
+               : DynTypedNode::create(var);
+    }
+
+    enum class Suggestion : std::uint8_t
+    {
+      None,
+      Braces,
+      Parentheses,
+    };
+
+    // Clang cannot analyze an initialization that depends on a template parameter.
+    Suggestion suggestInTemplate(VarDecl const& var, Expr const& init, InitInfo const& info, ASTContext const& context)
+    {
+      auto const* record = sourceKnownRecord(var.getType());
+      bool const needsParentheses =
+        record != nullptr && !info.isListInit && !info.isEmptyInit &&
+        (var.getType()->isDependentType() ? hasInitializerListConstructor(*record)
+                                          : !canUseBracesInTemplate(var.getType(), init, context));
+      return needsParentheses ? Suggestion::Parentheses : Suggestion::Braces;
+    }
+
+    Suggestion suggestInitialization(VarDecl const& var, InitInfo const& info, ASTContext& context)
+    {
+      auto const& init = *var.getInit();
+
+      if (var.getType()->isDependentType() || init.isTypeDependent())
+      {
+        return suggestInTemplate(var, init, info, context);
+      }
+
+      auto const node = writtenInitialization(var);
+
+      if ((info.isListInit ||
+           (canSuggestBraces(var.getTypeSourceInfo()->getType(), init) && !canExtendTemporary(init))) &&
+          compareInitialization(node, InitializationForm::Braces, context) == Equivalence::Same)
+      {
+        return Suggestion::Braces;
+      }
+
+      // T(...) is no improvement over a declaration without an initializer.
+      return !info.isListInit && (!info.isEmptyInit || var.getInitStyle() == VarDecl::CInit) &&
+                 compareInitialization(node, InitializationForm::Parentheses, context) == Equivalence::Same
+               ? Suggestion::Parentheses
+               : Suggestion::None;
     }
 
     InitInfo analyzeInitialization(Expr const* init, QualType type)
@@ -575,63 +628,28 @@ namespace clang::tidy::aobus
       return info;
     }
 
-    void diagnoseExplicitType(ClangTidyCheck& check,
-                              VarDecl const& var,
-                              Expr const* init,
-                              ASTContext& context,
-                              llvm::function_ref<bool()> isSourceDeclaration)
+    // Whether 'auto x = T{...};' could replace the declaration, as far as its source tells.
+    bool canUseAuto(VarDecl const& var, ASTContext& context, llvm::function_ref<bool()> isSourceDeclaration)
     {
+      auto const* init = var.getInit();
       auto const info = analyzeInitialization(init, var.getType());
 
-      if (info.shouldSkip || !hasUsableTypeName(var))
+      if (info.shouldSkip || containsOwnName(var) || !hasUsableTypeName(var))
       {
-        return;
+        return false;
       }
 
-      auto const* record = sourceKnownRecord(var.getType());
-      bool const isPlainDeclaration = var.getInitStyle() == VarDecl::CallInit && info.isEmptyInit;
-
-      if (isPlainDeclaration && record != nullptr &&
-          (canLeaveMembersUninitialized(*record) || !canInitializeFromEmptyBraces(*record)))
+      // In a template, T{} could need access to a member of an aggregate.
+      if (auto const* record = sourceKnownRecord(var.getType());
+          var.getInitStyle() == VarDecl::CallInit && info.isEmptyInit && record != nullptr &&
+          (canLeaveMembersUninitialized(*record) || (init == nullptr && record->isAggregate())))
       {
-        return;
+        return false;
       }
 
-      if (init != nullptr && (canExplicitConstructorWin(var, *init, context) || containsReferenceTo(var, *init) ||
-                              canShortenLifetime(var, *init)))
-      {
-        return;
-      }
-
-      if (!isOnlyDeclarator(var, context) || !isSourceDeclaration())
-      {
-        return;
-      }
-
-      bool const needsParentheses =
-        record != nullptr && !info.isListInit && !info.isEmptyInit &&
-        (var.getType()->isDependentType()
-           ? hasInitializerListConstructor(*record)
-           : !canUseBraces(var.getTypeSourceInfo()->getType(), *writtenInitializer(*init), context));
-
-      if (auto const suffix = literalSuffix(record); !suffix.empty() && hasStringLiteralArgument(init))
-      {
-        check.diag(var.getLocation(),
-                   "prefer standard literals 'auto %0 = \"...\"%1' over explicit string construction; "
-                   "the suffix needs 'using namespace std::%2'")
-          << var.getName() << suffix << (suffix == "s" ? "string_literals" : "string_view_literals");
-      }
-      else if (needsParentheses)
-      {
-        check.diag(
-          var.getLocation(), "use 'auto %0 = Type(...)'; braces could select another constructor or narrow an argument")
-          << var.getName();
-      }
-      else
-      {
-        check.diag(var.getLocation(), "use 'auto %0 = Type{...}' instead of explicit type initialization")
-          << var.getName();
-      }
+      // auto would drop volatile.
+      return (init == nullptr || (!containsReferenceTo(var, *init) && !canShortenLifetime(var, *init))) &&
+             !var.getType().isVolatileQualified() && isOnlyDeclarator(var, context) && isSourceDeclaration();
     }
   } // namespace
 
@@ -674,9 +692,10 @@ namespace clang::tidy::aobus
 
     if (!isPrimitiveType(varType))
     {
-      if (!hasAuto)
+      if (!hasAuto && canUseAuto(*var, *result.Context, isSourceDeclaration))
       {
-        diagnoseExplicitType(*this, *var, init, *result.Context, isSourceDeclaration);
+        _context = result.Context;
+        _candidates.push_back(var);
       }
     }
     else if (hasAuto)
@@ -691,5 +710,43 @@ namespace clang::tidy::aobus
     {
       diag(loc, "primitive type should use assignment-style initialization 'Type %0 = ...'") << var->getName();
     }
+  }
+
+  void LocalInitializationStyleCheck::onEndOfTranslationUnit()
+  {
+    for (auto const* var : _candidates)
+    {
+      auto const* init = var->getInit();
+      auto const suggestion = init != nullptr
+                                ? suggestInitialization(*var, analyzeInitialization(init, var->getType()), *_context)
+                                : Suggestion::Braces;
+
+      if (suggestion == Suggestion::None)
+      {
+        continue;
+      }
+
+      if (auto const suffix = literalSuffix(sourceKnownRecord(var->getType()));
+          !suffix.empty() && hasStringLiteralArgument(init))
+      {
+        diag(var->getLocation(),
+             "prefer standard literals 'auto %0 = \"...\"%1' over explicit string construction; "
+             "the suffix needs 'using namespace std::%2'")
+          << var->getName() << suffix << (suffix == "s" ? "string_literals" : "string_view_literals");
+      }
+      else if (suggestion == Suggestion::Parentheses)
+      {
+        diag(var->getLocation(),
+             "use 'auto %0 = Type(...)'; braces could select another constructor, narrow an argument or "
+             "leave a member unset")
+          << var->getName();
+      }
+      else
+      {
+        diag(var->getLocation(), "use 'auto %0 = Type{...}' instead of explicit type initialization") << var->getName();
+      }
+    }
+
+    _candidates.clear();
   }
 } // namespace clang::tidy::aobus

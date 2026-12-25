@@ -134,6 +134,7 @@ def verify(
         expected.clear()
     output = run(
         f"--config={fixture_config(source, omit)}",
+        "--header-filter=.*",
         str(source),
         "--",
         "-xc++",

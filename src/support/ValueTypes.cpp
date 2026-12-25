@@ -11,6 +11,9 @@
 #include <clang/AST/Type.h>
 #include <clang/Basic/LLVM.h>
 #include <llvm/ADT/STLExtras.h>
+#include <llvm/ADT/STLFunctionalExtras.h>
+#include <llvm/ADT/SmallPtrSet.h>
+#include <llvm/ADT/SmallVector.h>
 #include <llvm/ADT/StringSwitch.h>
 
 #include <cstddef>
@@ -33,6 +36,25 @@ namespace clang::tidy::aobus
 
       auto const optValue = argument.getAsExpr()->getIntegerConstantExpr(context);
       return optValue && optValue->isZero();
+    }
+
+    // Remembers the classes that it has seen, because nested classes can share their members, as in pair<T, T>.
+    bool containsClass(QualType type,
+                       llvm::function_ref<bool(CXXRecordDecl const&)> isWanted,
+                       llvm::SmallPtrSetImpl<CXXRecordDecl const*>& visited)
+    {
+      auto const* record = type->getBaseElementTypeUnsafe()->getAsCXXRecordDecl();
+
+      if (record == nullptr || !visited.insert(record->getCanonicalDecl()).second)
+      {
+        return false;
+      }
+
+      auto const search = [&](QualType part) { return containsClass(part, isWanted, visited); };
+      return isWanted(*record) ||
+             (record->hasDefinition() &&
+              (llvm::any_of(record->bases(), [&](CXXBaseSpecifier const& base) { return search(base.getType()); }) ||
+               llvm::any_of(record->fields(), [&](FieldDecl const* field) { return search(field->getType()); })));
     }
   } // namespace
 
@@ -75,5 +97,30 @@ namespace clang::tidy::aobus
                          .Cases({"tuple", "variant"}, arguments.size())
                          .Default(0);
     return arguments.take_front(count);
+  }
+
+  SmallVector<QualType, 4> typeArguments(ArrayRef<TemplateArgument> arguments)
+  {
+    auto types = SmallVector<QualType, 4>{};
+
+    for (auto const& argument : arguments)
+    {
+      if (argument.getKind() == TemplateArgument::Type)
+      {
+        types.push_back(argument.getAsType());
+      }
+      else if (argument.getKind() == TemplateArgument::Pack)
+      {
+        types.append(typeArguments(argument.pack_elements()));
+      }
+    }
+
+    return types;
+  }
+
+  bool containsClass(QualType type, llvm::function_ref<bool(CXXRecordDecl const&)> isWanted)
+  {
+    auto visited = llvm::SmallPtrSet<CXXRecordDecl const*, 8>{};
+    return containsClass(type, isWanted, visited);
   }
 } // namespace clang::tidy::aobus

@@ -272,3 +272,42 @@ SCENARIO(generated)
   {
   }
 }
+
+// Nothing outside an unnamed class can name its functions.
+inline struct
+{
+  int read(int x)
+  {
+    ++x;
+    return x;
+  }
+  struct Named
+  {
+    int read(int x)
+    {
+      ++x;
+      return x;
+    }
+  } nested;
+} unnamed;
+typedef struct Tagged
+{
+  // warn: move non-trivial function definition
+  int read(int x)
+  {
+    ++x;
+    return x;
+  }
+} Alias;
+namespace
+{
+  struct Internal
+  {
+    // warn: move non-trivial function definition
+    int read(int x)
+    {
+      ++x;
+      return x;
+    }
+  };
+} // namespace

@@ -6,6 +6,7 @@
 #include <clang-tidy/ClangTidyCheck.h>
 #include <clang-tidy/ClangTidyDiagnosticConsumer.h>
 #include <clang-tidy/ClangTidyOptions.h>
+#include <clang/AST/Expr.h>
 #include <clang/ASTMatchers/ASTMatchFinder.h>
 #include <clang/Basic/LLVM.h>
 
@@ -27,7 +28,7 @@ namespace clang::tidy::aobus
     void check(ast_matchers::MatchFinder::MatchResult const& result) override;
 
   private:
-    bool hasManagedPointerResult(CallExpr const& call) const;
+    bool isManagedPointer(Expr const& initializer) const;
 
     std::vector<StringRef> _managedPointerTypes;
     std::vector<StringRef> _hungarianPrefixes;

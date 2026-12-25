@@ -9,6 +9,10 @@
 #include <clang/AST/DeclBase.h>
 #include <clang/AST/DeclCXX.h>
 #include <clang/AST/DeclTemplate.h>
+#include <clang/AST/ExprCXX.h>
+#include <clang/AST/ExprConcepts.h>
+#include <clang/AST/TemplateBase.h>
+#include <clang/AST/TemplateName.h>
 #include <clang/AST/Type.h>
 #include <clang/ASTMatchers/ASTMatchFinder.h>
 #include <clang/ASTMatchers/ASTMatchers.h>
@@ -16,8 +20,10 @@
 #include <clang/Basic/Diagnostic.h>
 #include <clang/Basic/LLVM.h>
 #include <clang/Basic/SourceLocation.h>
+#include <clang/Basic/SourceManager.h>
 #include <clang/Basic/Specifiers.h>
 #include <clang/Basic/TypeTraits.h>
+#include <llvm/ADT/STLExtras.h>
 
 #include <algorithm>
 
@@ -93,8 +99,11 @@ namespace clang::tidy::aobus
   {
     // NOLINTNEXTLINE(misc-include-cleaner) -- ASTMatchers.h declares its own matchers this way.
     static ast_matchers::internal::VariadicDynCastAllOfMatcher<Stmt, TypeTraitExpr> const kTypeTraitExpr;
+    // NOLINTNEXTLINE(misc-include-cleaner) -- ASTMatchers.h declares its own matchers this way.
+    static ast_matchers::internal::VariadicDynCastAllOfMatcher<Stmt, ConceptSpecializationExpr> const kConstraintExpr;
     finder->addMatcher(cxxRecordDecl(isDefinition()).bind("record"), this);
     finder->addMatcher(kTypeTraitExpr().bind("trait"), this);
+    finder->addMatcher(kConstraintExpr().bind("constraint"), this);
   }
 
   void ConcreteFinalCheck::check(MatchFinder::MatchResult const& result)
@@ -105,9 +114,17 @@ namespace clang::tidy::aobus
     {
       if (trait->getTrait() == UTT_IsFinal)
       {
-        exempt(trait->getArg(0)->getType());
+        auto const type = trait->getArg(0)->getType();
+        _hasDependentQuery |= type->isDependentType();
+        exempt(type);
       }
 
+      return;
+    }
+
+    if (auto const* constraint = result.Nodes.getNodeAs<ConceptSpecializationExpr>("constraint"); constraint != nullptr)
+    {
+      _constraints.push_back(constraint);
       return;
     }
 
@@ -167,6 +184,40 @@ namespace clang::tidy::aobus
       {
         _bases.insert(declaration->getTemplatedDecl()->getCanonicalDecl());
       }
+      else if (auto const* dependent = specialization->getTemplateName().getAsDependentTemplateName();
+               dependent != nullptr)
+      {
+        _dependentNames.insert(dependent->getName().getIdentifier());
+      }
+    }
+    else if (auto const* dependent = type->getAs<DependentNameType>(); dependent != nullptr)
+    {
+      _dependentNames.insert(dependent->getIdentifier());
+    }
+  }
+
+  // A constraint does not tell which types it was checked with. No library asks for a concept of the project.
+  void ConcreteFinalCheck::exemptConstrained(TemplateDecl const& declaration, ArrayRef<TemplateArgument> arguments)
+  {
+    if (_hasDependentQuery &&
+        !declaration.getASTContext().getSourceManager().isInSystemHeader(declaration.getLocation()))
+    {
+      exemptArguments(arguments);
+    }
+  }
+
+  void ConcreteFinalCheck::exemptArguments(ArrayRef<TemplateArgument> arguments)
+  {
+    for (auto const& argument : arguments)
+    {
+      if (argument.getKind() == TemplateArgument::Type)
+      {
+        exempt(argument.getAsType());
+      }
+      else if (argument.getKind() == TemplateArgument::Pack)
+      {
+        exemptArguments(argument.pack_elements());
+      }
     }
   }
 
@@ -181,6 +232,8 @@ namespace clang::tidy::aobus
 
         for (auto const* specialization : classTemplate->specializations())
         {
+          exemptConstrained(*classTemplate, specialization->getTemplateArgs().asArray());
+
           if (isQuery)
           {
             exempt(specialization->getTemplateArgs()[0].getAsType());
@@ -206,6 +259,7 @@ namespace clang::tidy::aobus
       {
         for (auto const* specialization : functionTemplate->specializations())
         {
+          exemptConstrained(*functionTemplate, specialization->getTemplateSpecializationArgs()->asArray());
           collectNestedBases(*specialization);
         }
       }
@@ -226,12 +280,15 @@ namespace clang::tidy::aobus
   {
     if (!_candidates.empty())
     {
+      llvm::for_each(_constraints,
+                     [this](ConceptSpecializationExpr const* constraint)
+                     { exemptConstrained(*constraint->getNamedConcept(), constraint->getTemplateArguments()); });
       collectNestedBases(*_candidates.front()->getASTContext().getTranslationUnitDecl());
     }
 
     for (auto const* record : _candidates)
     {
-      if (!_bases.contains(sourceDeclaration(*record)))
+      if (!_bases.contains(sourceDeclaration(*record)) && !_dependentNames.contains(record->getIdentifier()))
       {
         diag(record->getLocation(), "concrete %0 %1 should be marked 'final'")
           << (record->isClass() ? "class" : "struct") << record;
@@ -240,5 +297,8 @@ namespace clang::tidy::aobus
 
     _candidates.clear();
     _bases.clear();
+    _dependentNames.clear();
+    _constraints.clear();
+    _hasDependentQuery = false;
   }
 } // namespace clang::tidy::aobus

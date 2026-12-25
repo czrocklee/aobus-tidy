@@ -3,7 +3,9 @@
 
 #include "CalleeQualificationHelpers.h"
 
-#include "support/QualifiedNames.h"
+#include "semantics/QualifiedCall.h"
+#include "support/Declarations.h"
+#include "support/LookupIndex.h"
 
 #include <clang/AST/ASTContext.h>
 #include <clang/AST/Decl.h>
@@ -60,41 +62,6 @@ namespace clang::tidy::aobus
       return import != nullptr && !sm.isInSystemHeader(import->getLocation()) && isStdNamespace(import->getQualifier());
     }
 
-    // Argument-dependent lookup during substitution could find another function
-    // for a value, or for a pointer if some namespace declares one.
-    bool canSubstitutionSelectAnother(CallExpr const& call, FunctionDecl const& function)
-    {
-      if (!call.isTypeDependent() &&
-          llvm::none_of(call.arguments(), [](Expr const* argument) { return argument->isTypeDependent(); }))
-      {
-        return false;
-      }
-
-      if (hasNamespaceMember(function.getASTContext(),
-                             function.getDeclName(),
-                             [&](NamedDecl const& found)
-                             {
-                               auto const* other = found.getUnderlyingDecl()->getAsFunction();
-                               return other != nullptr && !declaresSameEntity(other, &function);
-                             }))
-      {
-        return true;
-      }
-
-      return llvm::any_of(llvm::enumerate(call.arguments()),
-                          [&function](auto const& item)
-                          {
-                            auto const& [index, argument] = item;
-                            auto const* source = argument->IgnoreParenImpCasts();
-                            auto const* address = dyn_cast<UnaryOperator>(source);
-                            bool const isPointer = source->getType()->isPointerType() ||
-                                                   (address != nullptr && address->getOpcode() == UO_AddrOf);
-                            return argument->isTypeDependent() &&
-                                   (!isPointer || index >= function.getNumParams() ||
-                                    !function.getParamDecl(index)->getType()->isVoidPointerType());
-                          });
-    }
-
     DeclContextLookupResult lookupInStd(DeclarationName name, ASTContext const& context)
     {
       auto const identifier = context.Idents.find("std");
@@ -113,6 +80,45 @@ namespace clang::tidy::aobus
       }
 
       return {};
+    }
+
+    // Argument-dependent lookup during substitution could find another function
+    // for a value, or for a pointer if some namespace declares one.
+    bool canSubstitutionSelectAnother(CallExpr const& call, FunctionDecl const& function, LookupIndex& index)
+    {
+      if (!isTypeDependentCall(call))
+      {
+        return false;
+      }
+
+      auto const& context = function.getASTContext();
+      auto const name = function.getDeclName();
+      auto const isAnother = [&function](NamedDecl const& found)
+      {
+        auto const* other = found.getUnderlyingDecl()->getAsFunction();
+        return other != nullptr && !declaresSameEntity(other, &function);
+      };
+
+      // Namespace std has overloads of its own C functions, which its check examines.
+      if (index.hasNamespaceMember(context, name, isAnother) || index.hasTemplateFriend(context, name, isAnother) ||
+          (!isCStandardLibraryFunction(function.getName()) &&
+           llvm::any_of(lookupInStd(name, context), [&](NamedDecl const* found) { return isAnother(*found); })))
+      {
+        return true;
+      }
+
+      return llvm::any_of(llvm::enumerate(call.arguments()),
+                          [&function](auto const& item)
+                          {
+                            auto const& [index, argument] = item;
+                            auto const* source = argument->IgnoreParenImpCasts();
+                            auto const* address = dyn_cast<UnaryOperator>(source);
+                            bool const isPointer = source->getType()->isPointerType() ||
+                                                   (address != nullptr && address->getOpcode() == UO_AddrOf);
+                            return argument->isTypeDependent() &&
+                                   (!isPointer || index >= function.getNumParams() ||
+                                    !function.getParamDecl(index)->getType()->isVoidPointerType());
+                          });
     }
   } // namespace
 
@@ -189,7 +195,7 @@ namespace clang::tidy::aobus
       name);
   }
 
-  std::optional<ExternalCall> externalCall(CallExpr const& call, ASTContext const& context)
+  std::optional<ExternalCall> externalCall(CallExpr const& call, ASTContext const& context, LookupIndex& index)
   {
     auto const& sm = context.getSourceManager();
     auto result = ExternalCall{};
@@ -224,11 +230,16 @@ namespace clang::tidy::aobus
     }
 
     // Only a system header declares a C library function without C linkage: glibc
-    // overloads strchr for const char*, with the C function's symbol.
-    if (auto const* scope = result.function->getDeclContext()->getRedeclContext();
-        result.function->isExternC()
-          ? !scope->isTranslationUnit() && !scope->isStdNamespace()
-          : !scope->isTranslationUnit() || !sm.isInSystemHeader(result.function->getLocation()))
+    // overloads strchr for const char*, with the C function's symbol. <stdlib.h>
+    // can also import the C++ overloads of a C function, and templates such as the
+    // abs of std::complex, which has no counterpart in C.
+    auto const* scope = result.function->getDeclContext()->getRedeclContext();
+    bool const isImported = isa<UsingShadowDecl>(found) && !result.function->isTemplateInstantiation() &&
+                            isCStandardLibraryFunction(result.function->getName()) && isFromStd(*result.function);
+
+    if (bool const isGlobal = scope->isTranslationUnit() && sm.isInSystemHeader(result.function->getLocation());
+        result.function->isExternC() ? !scope->isTranslationUnit() && !scope->isStdNamespace()
+                                     : !isGlobal && !isImported)
     {
       return std::nullopt;
     }
@@ -249,7 +260,7 @@ namespace clang::tidy::aobus
       return std::nullopt;
     }
 
-    if (!result.qualifier && canSubstitutionSelectAnother(call, *result.function))
+    if (!result.qualifier && canSubstitutionSelectAnother(call, *result.function, index))
     {
       return std::nullopt;
     }
@@ -291,15 +302,17 @@ namespace clang::tidy::aobus
         continue;
       }
 
-      // A class can have several conversion functions.
-      auto type = call.getArg(index)->IgnoreUnlessSpelledInSource()->getType();
+      // A class can have several conversion functions, and a braced argument has no type of its own.
+      auto const& argument = *call.getArg(index)->IgnoreUnlessSpelledInSource();
+      auto type = argument.getType();
 
       if (!type->isDependentType() && context.isPromotableIntegerType(type))
       {
         type = context.getPromotedIntegerType(type);
       }
 
-      if (!ASTContext::hasSameUnqualifiedType(type, parameter) && isOverloadedOn(index))
+      if ((isa<InitListExpr>(argument) || !ASTContext::hasSameUnqualifiedType(type, parameter)) &&
+          isOverloadedOn(index))
       {
         return true;
       }

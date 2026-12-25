@@ -148,3 +148,45 @@ constexpr bool converted()
 }
 static_assert(converted());
 #endif
+
+void receivers(Values* pointer, Values* other, Store& holder, int state)
+{
+  // warn: use std::erase instead of erase-remove idiom
+  pointer->erase(std::remove(pointer->begin(), pointer->end(), 1), pointer->end());
+  pointer->erase(std::remove(other->begin(), other->end(), 1), pointer->end());
+  if (state > 0)
+  {
+    goto last;
+  }
+  // warn: use std::erase instead of erase-remove idiom
+  [[likely]] holder.items.erase(std::remove(holder.items.begin(), holder.items.end(), 1), holder.items.end());
+last:
+  // warn: use std::erase_if instead of erase-remove_if idiom
+  pointer->erase(std::remove_if(pointer->begin(), pointer->end(), negative), pointer->end());
+}
+
+// std::erase does not accept the other container.
+struct Sequence
+{
+  int* begin();
+  int* end();
+  int* erase(int* first, int* last);
+};
+template<class Container>
+void eraseFrom(Container& container)
+{
+  container.erase(std::remove(container.begin(), container.end(), 1), container.end());
+}
+template<class Container>
+void eraseFromVector(Container& container)
+{
+  // warn: use std::erase instead of erase-remove idiom
+  container.erase(std::remove(container.begin(), container.end(), 1), container.end());
+}
+void eraseFromBoth(Values& values, std::vector<long>& others, Sequence& sequence)
+{
+  eraseFrom(values);
+  eraseFrom(sequence);
+  eraseFromVector(values);
+  eraseFromVector(others);
+}
