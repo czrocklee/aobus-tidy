@@ -1,5 +1,0 @@
-{
-  "RaiiTypes": "::pool::Slot",
-  "RaiiSuffixes": "Lease;Permit",
-  "AllowedNodiscardTypes": "pool::Status;::pool::Reply"
-}

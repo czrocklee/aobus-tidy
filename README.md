@@ -43,7 +43,7 @@ cmake --preset dev
 cmake --build --preset dev
 ctest --preset dev
 clang-tidy --load="$PWD/build/dev/libAobusTidy.so" --config='{}' \
-  --checks='-*,aobus-modernize-lambda-params' test/aobus-modernize-lambda-params.cpp -- -std=c++23
+  --checks='-*,aobus-modernize-lambda-params' test/modernize/aobus-modernize-lambda-params.cpp -- -std=c++23
 ```
 
 The last command should report `omit empty parameter list '()' in lambda` on `[]() mutable`, the `()` after the template constraint and some others, but not on `[](...)` or before a trailing `requires` clause. Change `-std=c++23` to `-std=c++20` and the same input should have no warnings. To list all registered aliases, use `--checks='-*,aobus-*' --list-checks` instead of the check name, file and compiler flags.
@@ -82,7 +82,8 @@ For a shorter feedback cycle, choose the relevant command:
 ```sh
 cmake --build --preset lint             # rebuild, then self-lint all files
 cmake --build --preset dev              # rebuild before using the driver directly
-python3 script/lint.py src/modernize/UseCtadCheck.cpp src/modernize/UseCtadCheck.h
+python3 script/lint.py src/check/initialization/UseCtadCheck.cpp src/check/initialization/UseCtadCheck.h
+ctest --preset dev -L '^aobus-modernize-use-ctad$'  # all tests for this check
 ctest --preset dev                      # behavior, options, language gates and registry
 ```
 

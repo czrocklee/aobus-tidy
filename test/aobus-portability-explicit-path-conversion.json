@@ -1,7 +1,0 @@
-{
-  "SourceRoots": "[\"@FIXTURE_DIR@/..\", \"@FIXTURE_DIR@\"]",
-  "ExcludedPathPattern": ".*",
-  "IncludedPathPattern": "^[^/]+\\.cpp$",
-  "ConstructionAdvice": "use decode_filename()",
-  "ConversionAdvice": "use encode_filename()"
-}

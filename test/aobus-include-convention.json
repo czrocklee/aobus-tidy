@@ -1,6 +1,0 @@
-{
-  "SpellingMap": "@FIXTURE_DIR@/headers/include-map.json",
-  "ProjectIncludePrefixes": "public/;headers/project/",
-  "IgnoredIncludes": "generated.h;headers/block.h",
-  "IgnoredIncludeSuffixes": ".inc"
-}

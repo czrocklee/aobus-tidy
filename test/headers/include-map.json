@@ -1,8 +1,0 @@
-{
-  "roots": ["."],
-  "paths": {
-    "block.h": "headers/block.h",
-    "entry.h": "api/entry.h",
-    "system/mapped.h": "mapped.h"
-  }
-}

@@ -9,6 +9,8 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from verify import check_inputs
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -86,9 +88,7 @@ def main() -> int:
     if "readability-braces-around-statements" not in enabled:
         sys.exit("Self-lint must enforce readability-braces-around-statements")
     checks = {name for name in enabled if name.startswith("aobus-")}
-    expected = {
-        p.stem for p in (ROOT / "test").glob("aobus-*") if p.suffix in {".cpp", ".h"}
-    }
+    expected = {path.stem for path in check_inputs()}
     if not checks or checks != expected:
         sys.exit(f"Unexpected self-lint checks: {sorted(checks ^ expected)}")
 
