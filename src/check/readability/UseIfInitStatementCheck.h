@@ -28,9 +28,6 @@ namespace clang::tidy::aobus
     void check(ast_matchers::MatchFinder::MatchResult const& result) override;
 
   private:
-    void handleImplicitIf(ast_matchers::MatchFinder::MatchResult const& result);
-    void handleExplicitBlock(ast_matchers::MatchFinder::MatchResult const& result);
-
     RaiiHeuristics _raii;
     ConditionalCode _conditionalCode;
     std::uint32_t const _maxDeclarationLength;

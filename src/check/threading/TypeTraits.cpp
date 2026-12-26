@@ -55,7 +55,7 @@ namespace clang::tidy::aobus
     auto const trait = sema->CheckTemplateIdType(
       ElaboratedTypeKeyword::None, TemplateName{declaration}, location, written, nullptr, false);
 
-    if (trait.isNull() || !sema->isCompleteType(location, trait) || trait->getAsCXXRecordDecl() == nullptr)
+    if (trait.isNull() || !sema->isCompleteType(location, trait))
     {
       return std::nullopt;
     }

@@ -175,6 +175,41 @@ namespace query
 bool missing(std::optional<void (*)(query::Argument)> const& optFunction) { return !optFunction.has_value(); }
 bool missing(std::optional<int query::Argument::*> const& optMember) { return !optMember.has_value(); }
 
+=== null_pointer_constants
+--- main.cpp
+#include <optional>
+struct Item {};
+using Opt = std::optional<Item>;
+constexpr bool operator&&(Opt, char const*) { return true; }
+constexpr bool zero(Opt opt) { return opt.has_value() && (0); }
+constexpr bool null(Opt opt) { return opt.has_value() && nullptr; }
+static_assert(!zero({}) && (Opt{} && 0));
+static_assert(!null({}) && (Opt{} && nullptr));
+// warn: prefer concise boolean conversion for named optional variables and fields
+bool test(Opt opt, int flag) { return opt.has_value() && flag; }
+
+=== inherited_member_operators
+--- main.cpp
+#include <optional>
+struct Item {};
+using Opt = std::optional<Item>;
+struct Base
+{
+  constexpr explicit operator bool() const { return true; }
+  constexpr bool operator&&(Opt) const { return false; }
+};
+template <class T> struct Flag : Base {};
+template <class T> struct Derived : T {};
+template <class T> constexpr bool test(Flag<T> flag, Opt opt) { return flag && opt.has_value(); }
+template <class T> constexpr bool test(Derived<T> flag, Opt opt) { return flag && opt.has_value(); }
+static_assert(test(Flag<int>{}, Item{}) && !(Flag<int>{} && Opt{Item{}}));
+static_assert(test(Derived<Base>{}, Item{}) && !(Derived<Base>{} && Opt{Item{}}));
+template <class T> struct Plain { explicit operator bool() const; };
+// warn: prefer concise boolean conversion for named optional variables and fields
+template <class T> bool test(Plain<T> flag, Opt opt) { return flag && opt.has_value(); }
+// warn: prefer concise boolean conversion for named optional variables and fields
+bool test(bool flag, Opt opt) { return flag && opt.has_value(); }
+
 === member_operators
 --- main.cpp
 #include <optional>
@@ -196,6 +231,47 @@ bool cast(Flag flag, std::optional<int> const& optLevel) { return flag && static
 // warn: prefer concise boolean conversion for named optional variables and fields
 bool both(Plain plain, std::optional<int> const& optLevel) { return plain && optLevel.has_value(); }
 template <class T> bool both(T flag, std::optional<int> const& optLevel) { return flag && optLevel.has_value(); }
+
+=== explicit_object_and_local_operators
+--- main.cpp
+#include <optional>
+struct Item {};
+struct Flag
+{
+  constexpr explicit operator bool() const { return true; }
+  constexpr bool operator&&(this Flag, std::optional<Item>) { return false; }
+};
+constexpr bool both(std::optional<Item> opt)
+{
+  return Flag{} && opt.has_value();
+}
+static_assert(both(Item{}) && !(Flag{} && std::optional{Item{}}));
+
+constexpr bool either(std::optional<Item> opt)
+{
+  struct Local
+  {
+    constexpr explicit operator bool() const { return true; }
+    constexpr bool operator||(std::optional<Item>) const { return false; }
+  };
+  struct Derived : Local {};
+  static_assert(!(Local{} || std::optional{Item{}}));
+  return (Local{} || opt.has_value()) && (Derived{} || opt.has_value());
+}
+static_assert(either(Item{}));
+
+bool unrelated(std::optional<Item> opt)
+{
+  struct Plain
+  {
+    explicit operator bool() const { return true; }
+    bool operator||(Item) const { return false; }
+  };
+  // warn: prefer concise boolean conversion for named optional variables and fields
+  bool const first = Plain{} && opt.has_value();
+  // warn: prefer concise boolean conversion for named optional variables and fields
+  return first && (Plain{} || opt.has_value());
+}
 
 === friend_of_a_template
 --- main.cpp
@@ -245,6 +321,30 @@ std::optional<int> options;
 std::optional<int> OPT_LEVEL;
 std::optional<int> OPTLevel;
 std::optional<int> optLevel;
+
+=== overlapping_prefixes
+option: IgnoredPrefix=O
+--- main.cpp
+#include <optional>
+using Lookup = std::optional<int>;
+void read(Lookup OptKey, Lookup OoptKey);
+constexpr Lookup kOptKey;
+constexpr Lookup kOoptKey;
+constexpr Lookup OkOptKey;
+// warn: std::optional variable 'OkOoptKey' should start with 'opt'
+constexpr Lookup OkOoptKey;
+// warn: std::optional variable 'Options' should start with 'opt'
+void reject(Lookup Options);
+
+=== no_ignored_prefix
+option: IgnoredPrefix=
+--- main.cpp
+#include <optional>
+constexpr std::optional<int> kOptKey;
+// warn: std::optional variable 'k_opt_key' should start with 'opt'
+constexpr std::optional<int> k_opt_key;
+// warn: std::optional variable '_optKey' should start with 'opt'
+void read(std::optional<int> _optKey);
 
 === placeholders
 flags: -std=c++26

@@ -10,6 +10,7 @@
 #include "analysis/ClassFinder.h"
 #include "analysis/QualifiedNames.h"
 #include "analysis/SemaQuery.h"
+#include "analysis/SourceLocations.h"
 #include "analysis/ValueTypes.h"
 
 #include <clang-tidy/ClangTidyCheck.h>
@@ -32,30 +33,28 @@
 #include <clang/AST/TypeLoc.h>
 #include <clang/ASTMatchers/ASTMatchFinder.h>
 #include <clang/ASTMatchers/ASTMatchers.h>
-#include <clang/Basic/CharInfo.h>
 #include <clang/Basic/FileEntry.h>
+#include <clang/Basic/FileManager.h>
 #include <clang/Basic/LLVM.h>
 #include <clang/Basic/SourceLocation.h>
 #include <clang/Basic/SourceManager.h>
 #include <clang/Basic/Specifiers.h>
+#include <clang/Lex/Preprocessor.h>
 #include <clang/Sema/Sema.h>
 #include <llvm/ADT/ArrayRef.h>
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/MapVector.h>
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/STLForwardCompat.h>
-#include <llvm/ADT/STLFunctionalExtras.h>
 #include <llvm/ADT/SetVector.h>
-#include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/SmallVector.h>
+#include <llvm/ADT/StringExtras.h>
 #include <llvm/ADT/Twine.h>
 #include <llvm/Support/raw_ostream.h>
 
 #include <cstdint>
-#include <optional>
 #include <string>
 #include <utility>
-#include <vector>
 
 using clang::ast_matchers::MatchFinder;
 
@@ -63,15 +62,8 @@ namespace clang::tidy::aobus
 {
   namespace
   {
-    // Each attempt takes about as long as the original compilation. The first one finds most classes that have to stay
-    // complete, and the second one usually succeeds. An attempt compares the other files only if nothing else is wrong.
+    // Each trial reparses the whole translation unit.
     constexpr std::int32_t kMaxCompilations = 4;
-
-    struct Suggestion final
-    {
-      DeclaratorDecl const* declaration;
-      CXXRecordDecl const* record;
-    };
 
     // Canonical types erase aliases. Check the original declaration
     // so HandleList<Item> qualifies but unique_ptr<ItemAlias> does not.
@@ -105,11 +97,6 @@ namespace clang::tidy::aobus
         { return argument.getKind() == TemplateArgument::Type && hasWrittenRecord(argument.getAsType(), record); });
     }
 
-    bool isHeaderName(StringRef name)
-    {
-      return name.ends_with(".h") || name.ends_with(".hpp");
-    }
-
     // Finds the declarations that might only need the name of a class, and what else the main file uses. The compiler
     // decides about the former. The latter avoids attempts that cannot succeed, and covers what the compiler cannot
     // see: a template can need more where it is instantiated.
@@ -125,7 +112,7 @@ namespace clang::tidy::aobus
       {
       }
 
-      ArrayRef<Suggestion> getSuggestions() const { return _suggestions; }
+      ArrayRef<CXXRecordDecl const*> getCandidates() const { return _candidates.getArrayRef(); }
 
       // The files that declare each entity that the main file names but does not declare.
       auto const& getMentions() const { return _mentions; }
@@ -190,7 +177,7 @@ namespace clang::tidy::aobus
       {
         if (function->getReturnType()->isDependentType() && function->isThisDeclarationADefinition())
         {
-          needReturnedValues(function->getReturnType(), function->getBody());
+          needReturnedValues(function->getBody());
         }
 
         // The base class omits the condition of explicit.
@@ -374,12 +361,9 @@ namespace clang::tidy::aobus
 
         auto const suggestClass = [&](CXXRecordDecl const& record)
         {
-          if (hasWrittenRecord(declaration.getType(), record) &&
-              llvm::none_of(_suggestions,
-                            [&](Suggestion const& other)
-                            { return other.declaration == &declaration && declaresSameEntity(other.record, &record); }))
+          if (hasWrittenRecord(declaration.getType(), record))
           {
-            _suggestions.push_back({.declaration = &declaration, .record = &record});
+            _candidates.insert(record.getCanonicalDecl());
           }
         };
 
@@ -502,7 +486,7 @@ namespace clang::tidy::aobus
         }
       }
 
-      void needReturnedValues(QualType returnType, Stmt const* statement)
+      void needReturnedValues(Stmt const* statement)
       {
         if (statement == nullptr || isa<LambdaExpr>(statement))
         {
@@ -511,18 +495,18 @@ namespace clang::tidy::aobus
 
         if (auto const* returned = dyn_cast<ReturnStmt>(statement); returned != nullptr)
         {
-          needOperand(returnType, returned->getRetValue());
+          needOperand(returned->getRetValue());
         }
 
         for (auto const* child : statement->children())
         {
-          needReturnedValues(returnType, child);
+          needReturnedValues(child);
         }
       }
 
       SourceManager const& _sources;
       ArrayRef<StringRef> _customSmartPointerNames;
-      std::vector<Suggestion> _suggestions;
+      llvm::SetVector<CXXRecordDecl const*> _candidates;
       llvm::MapVector<Decl const*, SmallVector<FileEntry const*, 1>> _mentions;
       llvm::SetVector<CXXRecordDecl const*> _completeClasses;
     };
@@ -551,33 +535,12 @@ namespace clang::tidy::aobus
         }
       }
 
-      return text + '\n';
-    }
-
-    bool containsWord(StringRef text, StringRef word)
-    {
-      for (auto position = text.find(word); position != StringRef::npos; position = text.find(word, position + 1))
-      {
-        if (auto const end = position + word.size();
-            (position == 0 || !isAsciiIdentifierContinue(text[position - 1])) &&
-            (end == text.size() || !isAsciiIdentifierContinue(text[end])))
-        {
-          return true;
-        }
-      }
-
-      return false;
+      return text;
     }
 
     FileEntry const* fileOf(SourceManager const& sources, Decl const& declaration)
     {
       return sources.getFileEntryForID(sources.getFileID(sources.getExpansionLoc(declaration.getLocation())));
-    }
-
-    std::string pathOf(SourceManager const& sources, Decl const& declaration)
-    {
-      auto const file = sources.getFileID(sources.getExpansionLoc(declaration.getLocation()));
-      return sources.getFileEntryRefForID(file)->getName().str();
     }
 
     // The header that a forward declaration of the class would replace, or null.
@@ -598,181 +561,74 @@ namespace clang::tidy::aobus
       }
 
       auto const* file = fileOf(sources, *definition);
-      return includes.hasInclude(mainFile, file) ? file : nullptr;
+      return includes.directInclude(file).isValid() ? file : nullptr;
     }
 
     using ClassesByFile = llvm::MapVector<FileEntry const*, SmallVector<CXXRecordDecl const*, 2>>;
 
-    // What goes wrong if forward declarations replace the text of the files. Nothing if Clang cannot tell.
-    std::optional<std::vector<std::string>> findProblems(ASTContext& context,
-                                                         ClassesByFile const& classes,
-                                                         ArrayRef<FileEntry const*> files)
+    bool canReplaceInclude(Sema& sema,
+                           CharSourceRange directive,
+                           ArrayRef<CXXRecordDecl const*> records,
+                           std::string const& declarations,
+                           std::int32_t& remaining)
     {
+      auto const& context = sema.getASTContext();
       auto const& sources = context.getSourceManager();
-      auto replaced = Replaced{};
-      auto replacements = std::vector<FileReplacement>{};
-
-      for (auto const* file : files)
+      auto const main = sources.getMainFileID();
+      auto const provider = sources.getFileEntryRefForID(
+        sources.getFileID(sources.getExpansionLoc(records.front()->getDefinition()->getLocation())));
+      auto const names =
+        llvm::to_vector(llvm::map_range(records, [](auto const* record) { return qualifiedName(*record); }));
+      auto const agrees = [&](Sema& variant)
       {
-        auto& replacement = replacements.emplace_back();
-        auto const& records = classes.find(file)->second;
-        replacement.path = pathOf(sources, *records.front()->getDefinition());
-        replaced.files.push_back(replacement.path);
+        auto const compare = [&](Extent extent)
+        { return hasSameMeaning(takeSnapshot(sema, names, extent), takeSnapshot(variant, names, extent)); };
+        return !hasIncompleteElements(variant.getASTContext(), names) && compare(Extent::MainFile) &&
+               compare(Extent::AllFiles);
+      };
 
-        for (auto const* record : records)
-        {
-          replaced.classNames.push_back(qualifiedName(*record));
-          replacement.text += forwardDeclaration(*record);
-        }
+      auto const begin = sources.getFileOffset(directive.getBegin());
+      auto const end = sources.getFileOffset(directive.getEnd());
+      auto text = sources.getBufferData(main).str();
+      text.replace(begin, end - begin, declarations);
+      auto const length = static_cast<std::uint32_t>(declarations.size());
+      auto const edit = FileReplacement{
+        .path = sources.getFileEntryRefForID(main)->getName().str(),
+        .text = std::move(text),
+        .declarationOffset = begin,
+        .declarationLength = length,
+      };
+      bool stillIncluded = false;
+      --remaining;
+
+      if (!isAcceptableVariant(context,
+                               edit,
+                               [&](Sema& variant)
+                               {
+                                 auto const& pp = variant.getPreprocessor();
+                                 auto const file = pp.getFileManager().getOptionalFileRef(provider->getName());
+                                 stillIncluded = file && pp.alreadyIncluded(*file);
+                                 return file && agrees(variant);
+                               }))
+      {
+        return false;
       }
 
-      auto* sema = semaFor(context);
-
-      if (sema == nullptr)
+      // A transitive include in the edited program can hide a need for the complete type.
+      if (!stillIncluded || remaining == 0)
       {
-        return std::nullopt;
+        return !stillIncluded;
       }
 
-      auto problems = std::vector<std::string>{};
-      auto optErrors = compileVariant(
-        context,
-        replacements,
-        [&](Sema& variant)
-        {
-          auto const compare = [&](Extent extent)
-          {
-            llvm::append_range(
-              problems,
-              findDifferences(takeSnapshot(*sema, replaced, extent), takeSnapshot(variant, replaced, extent)));
-          };
-          compare(Extent::MainFile);
-          llvm::append_range(problems, findIncompleteElements(variant.getASTContext(), replaced.classNames));
-
-          // The other files take longer, so look at them last.
-          if (problems.empty())
-          {
-            compare(Extent::AllFiles);
-          }
-        });
-
-      if (!optErrors)
-      {
-        return std::nullopt;
-      }
-
-      llvm::append_range(problems, *optErrors);
-      return problems;
-    }
-
-    // How a problem names a class, from the clearest to the vaguest. The first line of a problem names its cause, if
-    // anything does. It can omit the namespaces, and then other lines often have them. Another declaration from the
-    // file of the class counts like the class.
-    enum class Relevance : std::uint8_t
-    {
-      QualifiedCause,
-      Cause,
-      UnqualifiedCause,
-      QualifiedDetail,
-      UnqualifiedDetail,
-      None,
-    };
-
-    Relevance findRelevance(StringRef problem, CXXRecordDecl const& record)
-    {
-      auto const cause = problem.split('\n').first;
-      auto const name = qualifiedName(record);
-
-      if (containsWord(cause, name))
-      {
-        return Relevance::QualifiedCause;
-      }
-
-      auto const path = pathOf(record.getASTContext().getSourceManager(), *record.getDefinition());
-      bool const isQualified = containsWord(problem, name) || problem.contains(path);
-
-      if (containsWord(cause, record.getName()))
-      {
-        return isQualified ? Relevance::Cause : Relevance::UnqualifiedCause;
-      }
-
-      if (isQualified)
-      {
-        return Relevance::QualifiedDetail;
-      }
-
-      return containsWord(problem, record.getName()) ? Relevance::UnqualifiedDetail : Relevance::None;
-    }
-
-    using FileSet = llvm::SmallPtrSet<FileEntry const*, 8>;
-
-    // For each problem, the files with the classes that it names most clearly. If this is certain for one problem, the
-    // next attempt can tell about the others.
-    FileSet findBlamedFiles(ArrayRef<std::string> problems,
-                            ClassesByFile const& classes,
-                            ArrayRef<FileEntry const*> files)
-    {
-      auto certain = FileSet{};
-      auto possible = FileSet{};
-
-      for (auto const& problem : problems)
-      {
-        auto best = Relevance::None;
-        auto named = FileSet{};
-
-        for (auto const* file : files)
-        {
-          for (auto const* record : classes.find(file)->second)
-          {
-            if (auto const relevance = findRelevance(problem, *record); relevance < best)
-            {
-              best = relevance;
-              named.clear();
-              named.insert(file);
-            }
-            else if (relevance == best && best != Relevance::None)
-            {
-              named.insert(file);
-            }
-          }
-        }
-
-        bool const isUnqualified = best == Relevance::UnqualifiedCause || best == Relevance::UnqualifiedDetail;
-        (isUnqualified && named.size() > 1 ? possible : certain).insert_range(named);
-      }
-
-      return certain.empty() ? possible : certain;
-    }
-
-    // Drops the files that forward declarations cannot replace. Whether the compiler has confirmed the others.
-    bool tryReplacing(ASTContext& context,
-                      ClassesByFile const& classes,
-                      IncludeGraph const& includes,
-                      SmallVectorImpl<FileEntry const*>& files)
-    {
-      auto const& sources = context.getSourceManager();
-
-      for (std::int32_t attempt = 0; attempt < kMaxCompilations; ++attempt)
-      {
-        includes.removeNeeded(sources.getFileEntryForID(sources.getMainFileID()), files);
-        auto const optProblems = files.empty() ? std::nullopt : findProblems(context, classes, files);
-
-        if (!optProblems || optProblems->empty())
-        {
-          return optProblems.has_value();
-        }
-
-        if (auto const blamed = findBlamedFiles(*optProblems, classes, files); !blamed.empty())
-        {
-          llvm::erase_if(files, [&](FileEntry const* file) { return blamed.contains(file); });
-        }
-        // Something else is missing that one of the files supplies.
-        else
-        {
-          files.truncate(files.size() / 2);
-        }
-      }
-
-      return false;
+      --remaining;
+      return isAcceptableVariant(context,
+                                 {
+                                   .path = provider->getName().str(),
+                                   .text = declarations,
+                                   .declarationOffset = 0,
+                                   .declarationLength = length,
+                                 },
+                                 agrees);
     }
   } // namespace
 
@@ -798,7 +654,10 @@ namespace clang::tidy::aobus
                                                           Preprocessor* preprocessor,
                                                           Preprocessor* /*moduleExpander*/)
   {
-    _includes.observe(sources, *preprocessor);
+    if (sources.getMainFileID().isInvalid() || isHeaderMainFile(sources, getHeaderFileExtensions()))
+    {
+      _includes.observe(sources, *preprocessor);
+    }
   }
 
   void StrictForwardDeclarationCheck::check(MatchFinder::MatchResult const& result)
@@ -822,7 +681,7 @@ namespace clang::tidy::aobus
   {
     auto const& sources = context.getSourceManager();
 
-    if (!isHeaderName(sources.getFilename(sources.getLocForStartOfFile(sources.getMainFileID()))))
+    if (!isHeaderMainFile(sources, getHeaderFileExtensions()))
     {
       return;
     }
@@ -832,20 +691,18 @@ namespace clang::tidy::aobus
     auto classes = ClassesByFile{};
     auto headerFor = llvm::DenseMap<Decl const*, FileEntry const*>{};
 
-    for (auto const& suggestion : visitor.getSuggestions())
+    for (auto const* record : visitor.getCandidates())
     {
-      auto const* record = suggestion.record->getCanonicalDecl();
-
-      if (headerFor.contains(record))
-      {
-        continue;
-      }
-
-      if (auto const* file = findReplaceableHeader(*suggestion.record, sources, _includes); file != nullptr)
+      if (auto const* file = findReplaceableHeader(*record, sources, _includes); file != nullptr)
       {
         headerFor.insert({record, file});
         classes[file].push_back(record);
       }
+    }
+
+    if (classes.empty())
+    {
+      return;
     }
 
     auto const* mainFile = sources.getFileEntryForID(sources.getMainFileID());
@@ -866,19 +723,35 @@ namespace clang::tidy::aobus
       }
     }
 
-    auto files = SmallVector<FileEntry const*, 8>{llvm::make_first_range(classes)};
+    auto* sema = semaFor(context);
 
-    if (!tryReplacing(context, classes, _includes, files))
+    if (sema == nullptr)
     {
       return;
     }
 
-    for (auto const& [declaration, record] : visitor.getSuggestions())
+    auto remaining = kMaxCompilations;
+
+    for (auto const& [file, records] : classes)
     {
-      if (llvm::is_contained(files, headerFor.lookup(record->getCanonicalDecl())))
+      if (remaining == 0)
       {
-        diag(declaration->getLocation(), "use forward declaration instead of including the header for %1 '%0'")
-          << qualifiedName(*record) << record->getKindName();
+        break;
+      }
+
+      if (_includes.isNeeded(mainFile, file))
+      {
+        continue;
+      }
+
+      auto const directive = _includes.directInclude(file);
+      auto const declarations =
+        llvm::join(llvm::map_range(records, [](auto const* record) { return forwardDeclaration(*record); }), " ");
+
+      if (canReplaceInclude(*sema, directive, records, declarations, remaining))
+      {
+        diag(directive.getBegin(), "replace this include with forward declaration%plural{1:|:s}0: %1")
+          << static_cast<std::uint32_t>(records.size()) << declarations;
       }
     }
   }

@@ -6,8 +6,10 @@
 #include <clang/Basic/FileEntry.h>
 #include <llvm/ADT/SmallString.h>
 #include <llvm/ADT/StringRef.h>
+#include <llvm/Support/Error.h>
 
 #include <cstddef>
+#include <string>
 
 namespace clang
 {
@@ -18,6 +20,9 @@ namespace clang::tidy::aobus
 {
   constexpr std::size_t kInlinePathCapacity = 256;
   using PathBuffer = llvm::SmallString<kInlinePathCapacity>;
+
+  // Expand ${NAME} in a configured path once. $${ escapes the opening delimiter.
+  llvm::Expected<std::string> expandPathVariables(llvm::StringRef path);
 
   // Whether a component of the path is "..". After a symbolic link, it does not lead back to the previous component.
   bool containsParentDirectory(llvm::StringRef path);

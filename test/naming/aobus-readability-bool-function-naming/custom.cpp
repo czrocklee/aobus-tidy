@@ -41,6 +41,10 @@ bool willow();
 bool readyNow();
 // warn: bool function 'isOpen' must use a configured predicate prefix
 bool isOpen();
+// warn: bool function 'allowsAccess' must use a configured predicate prefix
+bool allowsAccess();
+// warn: bool function 'mustRetry' must use a configured predicate prefix
+bool mustRetry();
 
 #define DECLARE_BOOL(name) bool name();
 // warn: bool function 'macroPredicate'
@@ -264,6 +268,8 @@ template <class T> struct Visitor : clang::RecursiveASTVisitor<Visitor<T>>
   bool VisitDecl(int);
   // warn: bool function 'TraverseDecl'
   bool TraverseDecl(clang::Decl*) const;
+  // warn: bool function 'VisitDecl'
+  bool VisitDecl(clang::Decl*) volatile;
   // warn: bool function 'VisitCache'
   bool VisitCache(clang::Decl*);
 };
@@ -456,6 +462,15 @@ template <class T> struct DerivedFromKnown : Known<T>
   bool known();
   // warn: bool function 'unrelated'
   bool unrelated();
+};
+
+// Visiting the same base on two different paths does not make it unknown.
+template <class T> struct Left : Known<T> {};
+template <class T> struct Right : Known<T> {};
+template <class T> struct Diamond : Left<T>, Right<T>
+{
+  // warn: bool function 'drawn'
+  bool drawn();
 };
 
 // co_await converts the handle for the parameter.

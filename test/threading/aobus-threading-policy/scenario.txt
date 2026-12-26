@@ -6,13 +6,75 @@ invalid: warning: unknown threading rule 'Jthreads'
 --- main.cpp
 int value;
 
+=== volatile_disabled
+option: Rules=Jthread;ScopedLock
+--- main.cpp
+#include <thread>
+volatile int status;
+struct Worker
+{
+  volatile bool ready;
+  // warn at worker: prefer std::jthread over std::thread
+  std::thread worker;
+};
+
+=== exact_record_scope
+option: IgnoredVolatileRecords=::Registers;hw::Bank
+--- main.cpp
+struct Registers { volatile int port; };
+namespace {
+struct Registers {
+  // warn at stop: 'stop' is volatile
+  volatile bool stop;
+};
+}
+namespace hw { inline namespace v1 {
+struct Bank { volatile int data; };
+} }
+
+=== user_signal_name
+--- main.cpp
+using sig_atomic_t = int;
+// warn at status: 'status' is volatile
+volatile sig_atomic_t status;
+
 === private_header_type
+system-headers: true
+--- system.h
+#pragma clang system_header
+namespace device { using sig_atomic_t = int*; }
+struct SystemRegisters
+{
+  volatile int data;
+};
 --- worker.h
 #include <thread>
 struct Worker
 {
+  // warn at ready: 'ready' is volatile
+  volatile bool ready;
+  // warn at address: 'address' is volatile
+  volatile device::sig_atomic_t address;
   // warn at worker: prefer std::jthread over std::thread for 'worker'
   std::thread worker;
 };
 --- main.cpp
+#include "system.h"
 #include "worker.h"
+
+=== external_system_subscript
+std: 20
+--- pool.h
+#pragma clang system_header
+#include <thread>
+namespace vendor {
+struct Pool { std::thread& operator[](int); };
+}
+--- main.cpp
+#include "pool.h"
+void exchange(vendor::Pool& pool) {
+  std::thread external;
+  external.swap(pool[0]);
+  // warn at local: prefer std::jthread over std::thread
+  std::thread local;
+}

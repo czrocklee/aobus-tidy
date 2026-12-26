@@ -7,12 +7,18 @@
 #include <clang/AST/Type.h>
 #include <clang/Basic/LLVM.h>
 #include <clang/Basic/SourceManager.h>
+#include <llvm/ADT/STLFunctionalExtras.h>
 #include <llvm/ADT/SmallVector.h>
 
 namespace clang
 {
   class CallExpr;
 } // namespace clang
+
+namespace clang::tidy::aobus
+{
+  class LookupIndex;
+} // namespace clang::tidy::aobus
 
 namespace clang::tidy::aobus::function_naming
 {
@@ -32,6 +38,8 @@ namespace clang::tidy::aobus::function_naming
   {
     llvm::SmallVector<FunctionDecl const*> functions;
     bool hasOpenCandidates = false;
+
+    bool hasMatchingReturns(CallExpr const& call, LookupIndex& index, llvm::function_ref<bool(QualType)> matches) const;
   };
   CallCandidates callCandidates(CallExpr const& call);
 

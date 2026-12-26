@@ -24,6 +24,9 @@
 #include <clang/Basic/Module.h>
 #include <clang/Basic/SourceLocation.h>
 #include <clang/Basic/SourceManager.h>
+#include <clang/Lex/HeaderSearch.h>
+#include <clang/Lex/MacroArgs.h>
+#include <clang/Lex/MacroInfo.h>
 #include <clang/Lex/PPCallbacks.h>
 #include <clang/Lex/Preprocessor.h>
 #include <clang/Lex/Token.h>
@@ -54,12 +57,11 @@ namespace clang::tidy::aobus
       }
 
       auto const& sm = Finder->getASTContext().getSourceManager();
-      auto const loc = sm.getExpansionLoc(Node.getLocation());
-      // Both locations must be in the main file, so address order can reject
-      // later declarations before the file lookup. The begin location has a
-      // separate presumed-file requirement, including for split declarations.
-      return loc.isValid() && sm.isBeforeInSLocAddrSpace(loc, *lastInclude) && sm.isWrittenInMainFile(loc) &&
-             sm.isInMainFile(sm.getExpansionLoc(Node.getBeginLoc()));
+      // An include can supply part of a declaration before its name. Both the start and the include must be in the
+      // main file, so address order can reject later declarations before the file lookup.
+      auto const begin = sm.getExpansionLoc(Node.getBeginLoc());
+      return begin.isValid() && sm.isBeforeInSLocAddrSpace(begin, *lastInclude) && sm.isWrittenInMainFile(begin) &&
+             sm.isInMainFile(begin);
     }
 
     class IncludeConventionPPCallbacks final : public PPCallbacks
@@ -68,6 +70,17 @@ namespace clang::tidy::aobus
       explicit IncludeConventionPPCallbacks(IncludeConventionCheck& check, Preprocessor& pp)
         : _check{check}, _pp{pp}
       {
+      }
+
+      void MacroExpands(Token const& name,
+                        MacroDefinition const& /*macro*/,
+                        SourceRange /*range*/,
+                        MacroArgs const* /*args*/) override
+      {
+        if (name.getIdentifierInfo()->isStr("__has_include_next"))
+        {
+          _check.noteIncludeNext(name.getLocation(), _pp.getSourceManager());
+        }
       }
 
       void InclusionDirective(SourceLocation hashLoc,
@@ -101,26 +114,52 @@ namespace clang::tidy::aobus
       Preprocessor& _pp;
     };
 
-    // The other delimiter searches other directories, so it can find another file or none.
-    // Through a link in another directory, the file could include other neighbors.
-    bool isSameFileWithOtherDelimiter(IncludeConventionCheck::Directive const& directive, Preprocessor& pp)
+    enum class LookupMatch : std::uint8_t
     {
-      auto const optOther = pp.LookupFile(directive.filenameRange.getBegin(),
-                                          directive.fileName,
-                                          !directive.isAngled,
-                                          nullptr,
-                                          nullptr,
-                                          nullptr,
-                                          nullptr,
-                                          nullptr,
-                                          nullptr,
-                                          nullptr,
-                                          nullptr,
-                                          /*SkipCache=*/true,
-                                          /*OpenFile=*/false,
-                                          /*CacheFailures=*/false);
-      return optOther && *optOther == *directive.file &&
-             &optOther->getDir().getDirEntry() == &directive.file->getDir().getDirEntry();
+      None,
+      SameFile,
+      SameSearchPosition,
+    };
+
+    LookupMatch compareDelimiters(IncludeConventionCheck::Directive const& directive, Preprocessor& pp)
+    {
+      // LookupFile takes a bare name and cannot tell where the preprocessor would end it.
+      if (directive.fileName.contains(directive.isAngled ? '"' : '>'))
+      {
+        return LookupMatch::None;
+      }
+
+      auto const lookup = [&](bool isAngled, ConstSearchDirIterator& position)
+      {
+        return pp.LookupFile(directive.filenameRange.getBegin(),
+                             directive.fileName,
+                             isAngled,
+                             nullptr,
+                             nullptr,
+                             &position,
+                             nullptr,
+                             nullptr,
+                             nullptr,
+                             nullptr,
+                             nullptr,
+                             /*SkipCache=*/true,
+                             /*OpenFile=*/false,
+                             /*CacheFailures=*/false);
+      };
+
+      // Through a link in another directory, the file could include other neighbors.
+      auto other = ConstSearchDirIterator{nullptr};
+
+      if (auto const file = lookup(!directive.isAngled, other);
+          !file || *file != *directive.file || &file->getDir().getDirEntry() != &directive.file->getDir().getDirEntry())
+      {
+        return LookupMatch::None;
+      }
+
+      // A quoted lookup beside the includer can bypass a matching -I entry.
+      auto original = ConstSearchDirIterator{nullptr};
+      return lookup(directive.isAngled, original) && original == other ? LookupMatch::SameSearchPosition
+                                                                       : LookupMatch::SameFile;
     }
   } // namespace
 
@@ -168,17 +207,21 @@ namespace clang::tidy::aobus
   void IncludeConventionCheck::check(MatchFinder::MatchResult const& result)
   {
     auto const* decl = result.Nodes.getNodeAs<Decl>("decl");
-    auto const loc = result.SourceManager->getExpansionLoc(decl->getLocation());
+    auto const& sm = *result.SourceManager;
+    auto const range = sm.getExpansionRange(decl->getSourceRange());
 
-    if (_firstMainFileDeclarationLoc.isInvalid() || loc < _firstMainFileDeclarationLoc)
+    if (_firstMainFileDeclarationLoc.isInvalid() || range.getBegin() < _firstMainFileDeclarationLoc)
     {
-      _firstMainFileDeclarationLoc = loc;
+      _firstMainFileDeclarationLoc = range.getBegin();
     }
 
-    // An include inside a declaration, such as a namespace or a list of enumerators, belongs to it.
-    auto const range = result.SourceManager->getExpansionRange(decl->getSourceRange());
-    llvm::erase_if(_mainFileIncludeLocs,
-                   [range](SourceLocation include) { return range.getBegin() < include && include < range.getEnd(); });
+    // The declaration can end in an included file, before another include in the main file.
+    if (range.isValid())
+    {
+      llvm::erase_if(_mainFileIncludeLocs,
+                     [&](SourceLocation include)
+                     { return sm.isPointWithin(include, range.getBegin(), range.getEnd()); });
+    }
   }
 
   void IncludeConventionCheck::onEndOfTranslationUnit()
@@ -194,6 +237,12 @@ namespace clang::tidy::aobus
       }
     }
 
+    for (auto const& warning : _pendingDelimiters)
+    {
+      warnDelimiter(warning.loc, warning.fileName, warning.isAngled, warning.isSystem);
+    }
+
+    _pendingDelimiters.clear();
     _mainFileIncludeLocs.clear();
     _firstMainFileDeclarationLoc = SourceLocation{};
     _lastMainFileIncludeLoc = SourceLocation{};
@@ -220,7 +269,13 @@ namespace clang::tidy::aobus
       _lastMainFileIncludeLoc = std::max(_lastMainFileIncludeLoc, includeLoc);
     }
 
-    if (directive.filenameRange.isInvalid() || directive.isNext || !directive.file)
+    if (directive.isNext)
+    {
+      noteIncludeNext(includeLoc, sm);
+      return;
+    }
+
+    if (directive.filenameRange.isInvalid() || !directive.file)
     {
       return;
     }
@@ -245,13 +300,39 @@ namespace clang::tidy::aobus
       llvm::any_of(_projectIncludePrefixes, [&](StringRef prefix) { return fileName.starts_with(prefix); });
 
     // Only the map can tell that a header found in the angled search path is local.
-    if (bool const isLocal = !isSystem && !isProject;
-        directive.isAngled != isLocal || (isLocal && expected.empty()) || !isSameFileWithOtherDelimiter(directive, pp))
+    if (bool const isLocal = !isSystem && !isProject; directive.isAngled != isLocal || (isLocal && expected.empty()))
     {
       return;
     }
 
+    if (auto const match = compareDelimiters(directive, pp); match == LookupMatch::SameSearchPosition)
+    {
+      warnDelimiter(loc, fileName, directive.isAngled, isSystem);
+    }
+    else if (match == LookupMatch::SameFile)
+    {
+      // Only the header itself can tell whether it continues the search.
+      _pendingDelimiters.push_back({
+        .hashLoc = includeLoc,
+        .loc = loc,
+        .fileName = fileName.str(),
+        .isAngled = directive.isAngled,
+        .isSystem = isSystem,
+      });
+    }
+  }
+
+  void IncludeConventionCheck::noteIncludeNext(SourceLocation loc, SourceManager const& sm)
+  {
+    auto const parent = sm.getIncludeLoc(sm.getFileID(sm.getExpansionLoc(loc)));
+    llvm::erase_if(_pendingDelimiters,
+                   [parent](DelimiterWarning const& warning)
+                   { return warning.hashLoc <= parent && parent <= warning.loc; });
+  }
+
+  void IncludeConventionCheck::warnDelimiter(SourceLocation loc, StringRef fileName, bool isAngled, bool isSystem)
+  {
     diag(loc, "%select{project|system|local}0 include '%1' should use %select{quotes|angle brackets}2")
-      << (directive.isAngled ? 2 : static_cast<std::int32_t>(isSystem)) << fileName << !directive.isAngled;
+      << (isAngled ? 2 : static_cast<std::int32_t>(isSystem)) << fileName << !isAngled;
   }
 } // namespace clang::tidy::aobus

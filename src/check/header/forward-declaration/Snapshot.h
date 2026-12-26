@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <llvm/ADT/ArrayRef.h>
 #include <llvm/ADT/StringMap.h>
 
 #include <cstdint>
@@ -21,16 +22,8 @@ namespace clang::tidy::aobus
   enum class Extent : std::uint8_t
   {
     MainFile,
-    /// Everything but the standard library. This takes longer, and the text only shows whether something differs and
-    /// which of the given classes and files it names.
+    /// Also compare non-system declarations and library instantiations involving user types.
     AllFiles,
-  };
-
-  /// What another version of the source would replace.
-  struct Replaced final
-  {
-    std::vector<std::string> classNames;
-    std::vector<std::string> files;
   };
 
   /// What the code means to Clang, as text that can be compared with another analysis of almost the same source. What
@@ -44,12 +37,13 @@ namespace clang::tidy::aobus
     Entries declarations;
     /// Template instantiations and the declarations of other files. An analysis can lack some that it does not need.
     Entries others;
+    /// Definitions that can run code at startup or exit, in translation unit order across file boundaries.
+    std::vector<std::string> lifetimeEffects;
     /// Whether the description covers everything. The name of a type can be too long to write.
     bool isComplete = true;
   };
 
-  Snapshot takeSnapshot(Sema& sema, Replaced const& replaced, Extent extent);
+  Snapshot takeSnapshot(Sema& sema, llvm::ArrayRef<std::string> classNames, Extent extent);
 
-  /// Both versions of each entry that differs. An incomplete snapshot is a difference.
-  std::vector<std::string> findDifferences(Snapshot const& before, Snapshot const& after);
+  bool hasSameMeaning(Snapshot const& before, Snapshot const& after);
 } // namespace clang::tidy::aobus

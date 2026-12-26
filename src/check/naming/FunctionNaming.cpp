@@ -4,6 +4,7 @@
 #include "FunctionNaming.h"
 
 #include "analysis/ClassFinder.h"
+#include "analysis/LookupIndex.h"
 #include "analysis/QualifiedNames.h"
 #include "analysis/ValueTypes.h"
 
@@ -21,6 +22,8 @@
 #include <clang/Basic/SourceLocation.h>
 #include <clang/Basic/Specifiers.h>
 #include <llvm/ADT/STLExtras.h>
+#include <llvm/ADT/STLFunctionalExtras.h>
+#include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/StringRef.h>
 
 #include <algorithm>
@@ -105,7 +108,8 @@ namespace clang::tidy::aobus::function_naming
 
     bool hasCompatibleParameters(CXXMethodDecl const& method, CXXMethodDecl const& frameworkMethod)
     {
-      if (method.param_size() > frameworkMethod.param_size() || method.isConst() != frameworkMethod.isConst() ||
+      if (method.param_size() > frameworkMethod.param_size() ||
+          method.getMethodQualifiers() != frameworkMethod.getMethodQualifiers() ||
           method.getRefQualifier() != frameworkMethod.getRefQualifier())
       {
         return false;
@@ -347,6 +351,20 @@ namespace clang::tidy::aobus::function_naming
                {"begin", "end", "rbegin", "rend", "cbegin", "cend", "crbegin", "crend", "data"}, function.getName());
     }
 
+    // std::ranges::iter_move looks up a non-member by ADL for class and enumeration arguments.
+    bool isIterMoveCustomization(FunctionDecl const& function)
+    {
+      if (function.getName() != "iter_move" || !function.getASTContext().getLangOpts().CPlusPlus20 ||
+          isa<CXXMethodDecl>(function) || function.param_empty() ||
+          function.getMostRecentDecl()->getMinRequiredArguments() > 1)
+      {
+        return false;
+      }
+
+      auto const type = function.getParamDecl(0)->getType().getNonReferenceType();
+      return type->isRecordType() || type->isEnumeralType() || (type->isDependentType() && !type->isPointerType());
+    }
+
     // A structured binding calls get<0>().
     bool isTupleAccess(FunctionDecl const& function)
     {
@@ -387,8 +405,17 @@ namespace clang::tidy::aobus::function_naming
 
     // Whether a base class can declare a foreign virtual function of that name. The template arguments of the base
     // are not known yet, and it can be a template parameter itself.
-    bool canInheritForeign(CXXRecordDecl const& record, DeclarationName name, SourceManager const& sourceManager)
+    bool canInheritForeign(CXXRecordDecl const& record,
+                           DeclarationName name,
+                           llvm::SmallPtrSetImpl<CXXRecordDecl const*>& path)
     {
+      // Chain<N - 1> leads back to Chain<N> until instantiation reveals the terminating specialization.
+      if (!path.insert(&record).second)
+      {
+        return true;
+      }
+
+      auto const& sourceManager = record.getASTContext().getSourceManager();
       auto const isForeignVirtual = [&](NamedDecl const* member)
       {
         auto const* method = dyn_cast<CXXMethodDecl>(member);
@@ -407,9 +434,11 @@ namespace clang::tidy::aobus::function_naming
         }
 
         known = known->getDefinition();
-        return llvm::any_of(known->lookup(name), isForeignVirtual) || canInheritForeign(*known, name, sourceManager);
+        return llvm::any_of(known->lookup(name), isForeignVirtual) || canInheritForeign(*known, name, path);
       };
-      return llvm::any_of(record.bases(), canInheritFrom);
+      bool const possible = llvm::any_of(record.bases(), canInheritFrom);
+      path.erase(&record);
+      return possible;
     }
 
     // The base class exists only after instantiation. It can be a foreign one.
@@ -451,7 +480,8 @@ namespace clang::tidy::aobus::function_naming
         }
       }
 
-      return !isInstantiated && canInheritForeign(record, method.getDeclName(), sourceManager);
+      auto path = llvm::SmallPtrSet<CXXRecordDecl const*, 8>{};
+      return !isInstantiated && canInheritForeign(record, method.getDeclName(), path);
     }
 
     // An explicit specialization cannot rename what the primary template declares, and users of
@@ -603,10 +633,39 @@ namespace clang::tidy::aobus::function_naming
     return res;
   }
 
+  bool CallCandidates::hasMatchingReturns(CallExpr const& call,
+                                          LookupIndex& index,
+                                          llvm::function_ref<bool(QualType)> matches) const
+  {
+    if (functions.empty() ||
+        !llvm::all_of(functions, [&](FunctionDecl const* function) { return matches(function->getReturnType()); }))
+    {
+      return false;
+    }
+
+    if (!hasOpenCandidates)
+    {
+      return true;
+    }
+
+    // The associated namespaces can change with the template arguments. Other declarations
+    // can disprove a contract, but cannot establish one without a source candidate.
+    auto const& context = functions.front()->getASTContext();
+    auto const name = functions.front()->getDeclName();
+    auto const conflicts = [&](NamedDecl const& declaration)
+    {
+      auto const* function = declaration.getUnderlyingDecl()->getAsFunction();
+      return function != nullptr && acceptsArgumentCount(*function, call) && !matches(function->getReturnType());
+    };
+    return !index.hasNamespaceMember(context, name, conflicts) && !index.hasTemplateFriend(context, name, conflicts) &&
+           llvm::none_of(lookupInStd(name, context), [&](NamedDecl const* found) { return conflicts(*found); });
+  }
+
   bool hasRequiredName(FunctionDecl const& function, SourceManager const& sourceManager)
   {
     auto const* method = dyn_cast<CXXMethodDecl>(&function);
-    return isNamedByPrimaryTemplate(function) || isRangeAccess(function) || isTupleAccess(function) ||
+    return isNamedByPrimaryTemplate(function) || isRangeAccess(function) || isIterMoveCustomization(function) ||
+           isTupleAccess(function) ||
            (method != nullptr &&
             (hasForeignOverride(*method, sourceManager) || canOverrideDependentBase(*method, sourceManager) ||
              isRecursiveAstVisitorCustomization(*method) || isWinrtStandardInterfaceMethod(*method) ||

@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <initializer_list>
 #include <random>
+#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -18,7 +19,7 @@ void work()
   // warn: primitive type should use assignment-style initialization
   int count{1};
   int size = 2;
-  // warn at label: prefer standard literals 'auto label = "..."sv'
+  // warn at label: auto label = Type{...}
   View label{"test"};
   auto other = View{"ok"};
 }
@@ -185,6 +186,31 @@ template <class T> void initialize(T value)
 }
 template void initialize<int>(int);
 template void initialize<short>(short);
+
+template <class T> struct ChoiceBase
+{
+  constexpr ChoiceBase(T) : choice(1) {}
+  constexpr ChoiceBase(std::initializer_list<T>) : choice(2) {}
+  int choice;
+};
+template <class T> struct InheritsConstructors : ChoiceBase<T>
+{
+  using ChoiceBase<T>::ChoiceBase;
+};
+template <class T> struct InheritsMember : ChoiceBase<T>
+{
+  using ChoiceBase<T>::choice;
+  constexpr InheritsMember(T value) : ChoiceBase<T>(value) {}
+};
+template <class T> constexpr int choose(T value)
+{
+  // warn: auto inherited = Type(...)
+  InheritsConstructors<T> inherited(value);
+  // warn: auto own = Type{...}
+  InheritsMember<T> own(value);
+  return inherited.choice + own.choice;
+}
+static_assert(choose(0) == 2 && InheritsConstructors<int>{0}.choice == 2);
 
 // warn: primitive type should use assignment-style initialization
 static int total{0};
@@ -364,6 +390,16 @@ void narrowing(std::vector<int> const& values, char const* text, int length, int
   std::bitset<8> bits(seed);
 }
 
+template <class T> void dependentSizes(T* data, int count, std::size_t size)
+{
+  // The count parameter is size_type even though the iterator type is dependent.
+  // warn: use 'auto const narrowed = Type(...)'
+  std::span<T> const narrowed(data, count);
+  // warn: use 'auto exact = Type{...}'
+  std::span<T> exact(data, size);
+}
+template void dependentSizes<int>(int*, int, std::size_t);
+
 struct Status
 {
   int code;
@@ -424,11 +460,14 @@ void repeatedType()
 
 void sharedPredicate(std::vector<int> const& other, char const* text)
 {
-  // aobus-modernize-braced-initialization accepts braces for these.
   // warn: auto copy = Type{...}
   std::vector<int> copy(other);
-  // warn: auto owned = Type{...}
+  // A library implementation can supply a default allocator argument alongside text.
+  // warn: auto owned = Type
   std::string owned(text);
+  constexpr char const* fixed = "fixed";
+  // warn: auto known = Type{...}
+  std::string known(fixed);
 }
 
 void enumerators()
@@ -445,6 +484,57 @@ struct Level
 {
   operator int() const;
 };
+int mark(int);
+int change(int&);
+extern Level defaultLevel;
+struct WithDefault
+{
+  WithDefault(int, int = defaultLevel);
+};
+struct Coordinates
+{
+  int x, y;
+};
+struct FromNumber { FromNumber(int); };
+template <class> struct TwoArguments { TwoArguments(FromNumber, int); };
+template <class> struct TwoReadings { TwoReadings(int, int); };
+template <class> struct DefaultMarks { DefaultMarks(int = mark(1), int = mark(2)); };
+template <class T> struct DefaultValue { DefaultValue(int, T = 1); };
+template <class T> void unresolvedOrder(int n, volatile int& first, volatile int& second)
+{
+  // warn: auto samples = Type(...)
+  TwoReadings<T> samples(first, second);
+  // Converting even a literal can run user code before reading n.
+  // warn: auto pair = Type(...)
+  TwoArguments<T> pair(1, n);
+  // warn: auto converted = Type(...)
+  DefaultValue<T> converted(mark(1));
+  DefaultMarks<T> marks;
+  // warn: auto braced = Type{...}
+  DefaultMarks<T> braced{};
+}
+void argumentOrder(int& value, int other, Level level, volatile int& first, volatile int& second)
+{
+  // warn: auto calls = Type(...)
+  Pair calls(mark(1), mark(2));
+  // warn: auto changed = Type(...)
+  Pair changed(change(value), value);
+  // warn: auto converted = Type(...)
+  Pair converted(value, level);
+  // warn: auto samples = Type(...)
+  Pair samples(first, second);
+  // warn: auto implicit = Type(...)
+  WithDefault implicit(mark(1));
+  // warn: auto aggregate = Type{...}
+  Coordinates aggregate(mark(1), mark(2));
+  // warn: auto reads = Type{...}
+  Pair reads(value, other);
+  // warn: auto single = Type{...}
+  Pair single(1, mark(2));
+  // warn: auto ordered = Type{...}
+  Pair ordered{mark(1), mark(2)};
+}
+
 void repeatedNarrowing(Level level)
 {
   // The conversion from int to bool cannot be written in braces.
@@ -516,6 +606,141 @@ template <class T> void dependentTemporaries(T value, Token& token)
   // warn: auto lasting = Type{...}
   Both<T> lasting{token, value};
 }
+
+template <class T> struct Row
+{
+  Reference key;
+  T data;
+};
+template <class T> constexpr int readRow(T value)
+{
+  Row<T> row{{Token{nullptr, 42}}, value};
+  return row.key.token.id;
+}
+static_assert(readRow(0) == 42);
+
+template <class T> void nestedReferences(Token const& token, T value)
+{
+  Row<T> designated{.key = {Token{nullptr}}, .data = value};
+  Row<T> elided{Token{nullptr}, value};
+  // warn: auto stable = Type{...}
+  Row<T> stable{{token}, value};
+  // Only the unrelated value is a temporary.
+  // warn: auto separate = Type{...}
+  Row<T> separate{{token}, T{}};
+}
+
+template <class T> struct Keyed
+{
+  T const& key;
+  int tag;
+};
+template <class T, class U> constexpr int readKey(short number, T input, U const& key)
+{
+  // Converting an lvalue to the reference's type can create a temporary.
+  Keyed<U> converted{number, 0};
+  Keyed<U> dependent{input, 0};
+  // warn: auto stable = Type{...}
+  Keyed<U> stable{key, 0};
+  return converted.key + dependent.key + stable.key;
+}
+static_assert(readKey(1, short{2}, 3) == 6);
+
+struct MemberGroup { Member entry; };
+template <class T> struct GroupRow
+{
+  MemberGroup group;
+  T data;
+};
+template <class T> constexpr int readMember(int id, T value)
+{
+  GroupRow<T> nested{42, value};
+  // warn: auto stable = Type{...}
+  GroupRow<T> stable{id, T{}};
+  return nested.group.entry.id + stable.group.entry.id;
+}
+static_assert(readMember(1, 0) == 43);
+
+// Only the active member of the union consumes a clause before the reference.
+template <class T> struct Tagged
+{
+  union Prefix { int first; double other; } prefix;
+  int const& key;
+  T value;
+};
+template <class T> constexpr int readTagged(int key)
+{
+  Tagged<T> flat{1, 42, key};
+  // warn: auto stable = Type{...}
+  Tagged<T> stable{1, key, T{}};
+  return flat.key + stable.key;
+}
+static_assert(readTagged<int>(1) == 43);
+
+template <class T> struct Samples
+{
+  int values[2];
+  T const& key;
+  int count = 0;
+};
+template <class T> constexpr int readSamples(int value, T const& key)
+{
+  // Both array elements precede the reference, even when the last field uses its default.
+  Samples<T> elided{1, value, T{42}};
+  Samples<T> spelled{{1, value}, T{42}};
+  // warn: auto stable = Type{...}
+  Samples<T> stable{{1, value}, key, 2};
+  // warn: auto flat = Type{...}
+  Samples<T> flat{1, value, key};
+  return elided.key + spelled.key + stable.key + flat.key;
+}
+static_assert(readSamples(1, 1) == 86);
+
+template <class T> struct Group
+{
+  T prefix;
+  int const& key;
+};
+template <class T> constexpr int readGroup(int value)
+{
+  Group<T> shifted{1, value, 42};
+  Group<T> nested{{1, value}, value};
+  // warn: auto stable = Type{...}
+  Group<int[2]> stable{{1, value}, value};
+  return shifted.key + nested.key + stable.key;
+}
+static_assert(readGroup<int[2]>(1) == 44);
+
+struct FirstReference { int const& first; int second; };
+template <class T> constexpr int readFirst(int value)
+{
+  Group<T> row{{42, value}, value};
+  return row.prefix.first;
+}
+static_assert(readFirst<FirstReference>(0) == 42);
+
+template <class> struct Amount { int value; };
+template <class Tag> constexpr int amounts(long wide, int exact)
+{
+  // warn: auto narrowed = Type(...)
+  Amount<Tag> narrowed(wide);
+  // warn: auto same = Type{...}
+  Amount<Tag> same(exact);
+  return narrowed.value + same.value;
+}
+static_assert(amounts<void>(3, 4) == 7);
+
+template <class Outer> struct FramedAmount
+{
+  template <class Inner> struct Part { Outer value; };
+  static void store(int n)
+  {
+    // The int in Part<int> is Inner, not the type of the field.
+    // warn: auto narrowed = Type(...)
+    Part<int> narrowed(n);
+  }
+};
+template struct FramedAmount<short>;
 
 // The variable does not have a type yet in 'auto node = Node{&node}'.
 struct Node
@@ -700,8 +925,14 @@ void narrowingOnTheWay(double number)
 void qualified()
 {
   volatile Hidden changing{1};
-  // warn: auto fixed = Type{...}
+  // warn: use 'auto const fixed = Type{...}'
   const Hidden fixed{1};
+  // warn: use 'constexpr auto origin = Type{...}'
+  constexpr Hidden origin{1};
+  static_assert(origin.value == 1);
+  // warn: use 'constexpr auto name = Type{...}'
+  constexpr std::string_view name{"value"};
+  static_assert(name.size() == 5);
 }
 
 // auto cannot name the variable in its own initializer, not even in a type or an unevaluated operand.
@@ -730,7 +961,7 @@ struct Cleared
 static_assert(__builtin_constant_p(Cleared().member.value) && !__builtin_constant_p(Cleared{}.member.value));
 void clearing()
 {
-  // warn: use 'auto cleared = Type(...)'; braces could select another constructor, narrow an argument or leave a member
+  // warn: use 'auto cleared = Type(...)'
   Cleared cleared = Cleared();
   // warn: use 'auto braced = Type{...}'
   Cleared braced = Cleared{};

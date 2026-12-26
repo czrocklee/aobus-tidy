@@ -66,6 +66,7 @@ add_fixture(readability/aobus-readability-use-if-init-statement/default.cpp 14 -
 add_fixture(readability/aobus-readability-use-if-init-statement/default.cpp 17)
 add_fixture(algorithm/aobus-modernize-use-erase-if.cpp 17 --silent)
 add_fixture(algorithm/aobus-modernize-use-ranges-min-max.cpp 17 --silent)
+add_fixture(algorithm/aobus-modernize-use-ranges-projection/default.cpp 23)
 add_fixture(algorithm/aobus-modernize-use-starts-with.cpp 17 --silent)
 add_fixture(initialization/aobus-modernize-use-std-to-array.cpp 17 --silent)
 add_fixture(modernize/aobus-modernize-lambda-params.cpp 20 --silent)
@@ -82,18 +83,33 @@ foreach(source IN LISTS scenarios)
            "${source}" ${CMAKE_CXX_IMPLICIT_INCLUDE_DIRECTORIES})
   set_tests_properties("${alias}/scenario" PROPERTIES LABELS "${alias}")
 endforeach()
+set_property(TEST aobus-strict-forward-declaration/scenario APPEND PROPERTY LABELS
+             aobus-readability-header-function-definition)
+set_property(TEST aobus-readability-std-c-library-qualification/scenario APPEND PROPERTY LABELS
+             aobus-readability-redundant-namespace-qualification)
 add_test(NAME c-input COMMAND Python3::Interpreter "${runner}/scenario.py" ${tidy}
          "${CMAKE_CURRENT_SOURCE_DIR}/c-input.txt" ${CMAKE_CXX_IMPLICIT_INCLUDE_DIRECTORIES})
 
-# Clang leaves the types in this code open, and a check that expects them crashes. The advice shows that all checks ran.
-set(dependent_code_flags -xc++ -std=c++23 -ferror-limit=0)
+set(cxx23_flags -xc++ -std=c++23 -ferror-limit=0)
 foreach(directory IN LISTS CMAKE_CXX_IMPLICIT_INCLUDE_DIRECTORIES)
-  list(APPEND dependent_code_flags "-isystem${directory}")
+  list(APPEND cxx23_flags "-isystem${directory}")
 endforeach()
+
+# Clang leaves the types in this code open, and a check that expects them crashes. The advice shows that all checks ran.
 add_test(NAME dependent-code
-  COMMAND "${AOBUS_TIDY_EXECUTABLE}" "--load=$<TARGET_FILE:AobusTidy>" "--config={}" "--checks=-*,aobus-*"
-          "--header-filter=.*" "${CMAKE_CURRENT_SOURCE_DIR}/dependent/code.h" -- ${dependent_code_flags})
-set_tests_properties(dependent-code PROPERTIES
-  PASS_REGULAR_EXPRESSION "'Complete'[^\n]*aobus-strict-forward-declaration")
+  COMMAND Python3::Interpreter "${runner}/verify.py" ${tidy} --dependent
+          "--config={}" "--checks=-*,aobus-*" "--header-filter=.*"
+          "${CMAKE_CURRENT_SOURCE_DIR}/dependent/code.h" -- ${cxx23_flags})
+
+add_test(NAME strict-policy
+  COMMAND "${AOBUS_TIDY_EXECUTABLE}" "--load=$<TARGET_FILE:AobusTidy>" "--config-file=${PROJECT_SOURCE_DIR}/.clang-tidy"
+          "--warnings-as-errors=*" "${CMAKE_CURRENT_SOURCE_DIR}/strict.cpp" -- ${cxx23_flags})
+set_tests_properties(strict-policy PROPERTIES FAIL_REGULAR_EXPRESSION "-load request ignored")
+
+add_test(NAME strict-unused-return-value
+  COMMAND Python3::Interpreter "${runner}/verify.py" ${tidy} --strict
+          "${CMAKE_CURRENT_SOURCE_DIR}/strict/bugprone-unused-return-value.cpp" -std=c++23
+          ${CMAKE_CXX_IMPLICIT_INCLUDE_DIRECTORIES})
 
 add_test(NAME registry COMMAND Python3::Interpreter "${runner}/verify.py" ${tidy} --registry)
+add_test(NAME manual COMMAND Python3::Interpreter "${runner}/manual.py" ${tidy})

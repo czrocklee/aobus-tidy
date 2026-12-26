@@ -3,6 +3,7 @@
 
 #include "QualifiedCall.h"
 
+#include "LookupScope.h"
 #include "analysis/Equivalence.h"
 #include "analysis/SemaQuery.h"
 
@@ -17,6 +18,7 @@
 #include <clang/Basic/LLVM.h>
 #include <clang/Sema/DeclSpec.h>
 #include <clang/Sema/Lookup.h>
+#include <clang/Sema/Scope.h>
 #include <clang/Sema/Sema.h>
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/SmallVector.h>
@@ -25,17 +27,46 @@ namespace clang::tidy::aobus
 {
   namespace
   {
+    bool isStdHidden(CallExpr const& call, Sema& sema)
+    {
+      auto scope = LookupScope{sema, sema.CurContext, call};
+      auto const name = DeclarationName{&sema.Context.Idents.get("std")};
+      auto const hidesStd = [name](Decl const* decl)
+      {
+        auto const* space = dyn_cast<NamespaceBaseDecl>(decl);
+        return cast<NamedDecl>(decl)->getDeclName() == name &&
+               (space == nullptr || !space->getNamespace()->isStdNamespace());
+      };
+
+      auto found = LookupResult{sema, name, call.getExprLoc(), Sema::LookupNestedNameSpecifierName};
+      found.suppressDiagnostics();
+      sema.LookupName(found, scope.get());
+      return found.isAmbiguous() || llvm::any_of(found, hidesStd) || llvm::any_of(scope.get()->decls(), hidesStd);
+    }
+
     Equivalence compareWithCallIn(DeclContext* space, CallExpr const& call, ASTContext const& context)
     {
       auto const* function = call.getDirectCallee();
       auto* sema = semaFor(context);
 
-      if (space == nullptr || function == nullptr || sema == nullptr || isTypeDependentCall(call))
+      if (sema == nullptr)
       {
         return Equivalence::Unknown;
       }
 
       auto query = SemaQuery{*sema, DynTypedNode::create(call)};
+
+      // Even the missing-header and dependent-call fallback would spell std:: rather than ::std::.
+      if ((space == nullptr || space->isStdNamespace()) && isStdHidden(call, *sema))
+      {
+        return Equivalence::Different;
+      }
+
+      if (space == nullptr || function == nullptr || isTypeDependentCall(call))
+      {
+        return Equivalence::Unknown;
+      }
+
       auto optArguments = query.writtenArguments({call.getArgs(), call.getNumArgs()});
 
       if (!optArguments)

@@ -30,6 +30,7 @@
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/EquivalenceClasses.h>
 #include <llvm/ADT/STLExtras.h>
+#include <llvm/ADT/SmallVector.h>
 #include <llvm/Support/Casting.h>
 
 #include <cstdint>
@@ -78,6 +79,12 @@ namespace clang::tidy::aobus
       if (function != nullptr)
       {
         auto const* method = llvm::dyn_cast<CXXMethodDecl>(function);
+        // Check the lambda's written return type on its call operator, not again on the implicit invoker.
+        if (method != nullptr && method->isLambdaStaticInvoker())
+        {
+          return true;
+        }
+
         // The overridden function is unknown while a base class depends on a template argument.
         return function->isMain() || function->isExternC() ||
                (method != nullptr && (method->size_overridden_methods() > 0 || method->hasAttr<OverrideAttr>() ||
@@ -157,9 +164,16 @@ namespace clang::tidy::aobus
     // A parameter belongs to one declaration of a function, and a variable can have several.
     ValueDecl const* representative(ValueDecl const* decl)
     {
-      auto const* parameter = llvm::dyn_cast_or_null<ParmVarDecl>(decl);
+      auto const* variable = llvm::dyn_cast_or_null<VarDecl>(decl);
+      auto const* parameter = llvm::dyn_cast_or_null<ParmVarDecl>(variable);
       auto const* function = parameter != nullptr ? llvm::dyn_cast<FunctionDecl>(parameter->getDeclContext())
                                                   : llvm::dyn_cast_or_null<FunctionDecl>(decl);
+
+      // C parameters and globals belong to the fixed class even if their declarations are in a skipped system header.
+      if (variable != nullptr && (function != nullptr ? function->isExternC() : variable->isExternC()))
+      {
+        return nullptr;
+      }
 
       if (parameter == nullptr)
       {
@@ -197,7 +211,9 @@ namespace clang::tidy::aobus
         {
           llvm::for_each(call->arguments(), [this](Expr const* argument) { visitExternCArgument(*argument); });
         }
-        else if (auto const* callee = call->getDirectCallee(); callee != nullptr)
+
+        // In install(make()), the C parameter fixes make's result, not make's own parameters.
+        if (auto const* callee = call->getDirectCallee(); callee != nullptr)
         {
           bool const hasObject = llvm::isa<CXXOperatorCallExpr>(call) && llvm::isa<CXXMethodDecl>(callee);
           connectArguments(*callee, ArrayRef{call->getArgs(), call->getNumArgs()}.drop_front(hasObject ? 1 : 0));
@@ -273,6 +289,49 @@ namespace clang::tidy::aobus
         return true;
       }
 
+      void connectCallbacks()
+      {
+        if (_callbacks.empty())
+        {
+          return;
+        }
+
+        auto pending = llvm::SmallVector<FunctionDecl const*>{};
+        auto const enqueue = [&](ValueDecl const* decl)
+        {
+          _connections.insert(decl);
+
+          for (auto const* member : _connections.members(decl))
+          {
+            if (auto const found = _callbacks.find(member); found != _callbacks.end())
+            {
+              pending.append(found->second);
+            }
+          }
+        };
+
+        // A callback can return or take another callback. Visit each newly fixed class before merging it.
+        auto const fix = [&](ValueDecl const* decl)
+        {
+          decl = representative(decl);
+
+          if (!isDependent(decl) && !_connections.isEquivalent(nullptr, decl))
+          {
+            enqueue(decl);
+            _connections.unionSets(nullptr, decl);
+          }
+        };
+
+        enqueue(nullptr);
+
+        while (!pending.empty())
+        {
+          auto const* function = pending.pop_back_val();
+          fix(function);
+          llvm::for_each(function->parameters(), fix);
+        }
+      }
+
     private:
       void connect(ValueDecl const* left, ValueDecl const* right)
       {
@@ -308,6 +367,28 @@ namespace clang::tidy::aobus
           value = list->getInit(0)->IgnoreParenImpCasts();
         }
 
+        if (auto const* unary = llvm::dyn_cast<UnaryOperator>(value);
+            unary != nullptr && unary->getOpcode() == UO_Deref)
+        {
+          value = unary->getSubExpr()->IgnoreParenImpCasts();
+        }
+
+        if (auto const* choice = llvm::dyn_cast<ConditionalOperator>(value); choice != nullptr)
+        {
+          connectValue(target, type, choice->getTrueExpr());
+          connectValue(target, type, choice->getFalseExpr());
+          return;
+        }
+
+        if (type->isFunctionPointerType())
+        {
+          if (auto const* lambda = lambdaCallback(*value); lambda != nullptr)
+          {
+            _callbacks[representative(target)].push_back(lambda);
+            return;
+          }
+        }
+
         if (auto const* call = llvm::dyn_cast<CallExpr>(value); call != nullptr)
         {
           if (isExternCCall(*call))
@@ -328,7 +409,16 @@ namespace clang::tidy::aobus
         else if (auto const* source = llvm::isa<ExplicitCastExpr>(value) ? nullptr : referencedDecl(value);
                  source != nullptr)
         {
-          connect(target, source);
+          // A fixed return type alone does not make a function a callback. Wait until
+          // we know whether the pointer itself reaches a C interface.
+          if (auto const* function = llvm::dyn_cast<FunctionDecl>(source); function != nullptr)
+          {
+            _callbacks[representative(target)].push_back(function);
+          }
+          else
+          {
+            connect(target, source);
+          }
         }
       }
 
@@ -356,7 +446,7 @@ namespace clang::tidy::aobus
         }
       }
 
-      void visitExternCArgument(Expr const& argument)
+      static CXXMethodDecl const* lambdaCallback(Expr const& argument)
       {
         auto const* value = argument.IgnoreUnlessSpelledInSource();
 
@@ -366,19 +456,38 @@ namespace clang::tidy::aobus
           value = unary->getSubExpr()->IgnoreUnlessSpelledInSource();
         }
 
-        auto const* lambda = llvm::dyn_cast<LambdaExpr>(value);
+        // A dependent initializer such as Result (*callback)(Arg)(input) can still be an untyped ParenListExpr.
+        auto const type = value->getType();
+        auto const* closure = type.isNull() ? nullptr : type->getAsCXXRecordDecl();
+        return closure != nullptr && closure->isLambda() ? closure->getLambdaCallOperator() : nullptr;
+      }
 
-        if (auto const* decl = lambda != nullptr ? lambda->getCallOperator() : referencedDecl(&argument);
-            decl != nullptr)
+      void visitExternCArgument(Expr const& argument)
+      {
+        if (auto const* choice = llvm::dyn_cast<ConditionalOperator>(argument.IgnoreParenImpCasts());
+            choice != nullptr && (argument.getType()->isPointerType() || argument.isGLValue()))
+        {
+          for (auto const* branch : {choice->getTrueExpr(), choice->getFalseExpr()})
+          {
+            if (!llvm::isa<ExplicitCastExpr>(branch->IgnoreParenImpCasts()))
+            {
+              visitExternCArgument(*branch);
+            }
+          }
+
+          return;
+        }
+
+        auto const* lambda = lambdaCallback(argument);
+        auto const* decl = lambda != nullptr ? lambda : referencedDecl(&argument);
+
+        if (auto const* function = llvm::dyn_cast_or_null<FunctionDecl>(decl); function != nullptr)
+        {
+          _callbacks[nullptr].push_back(function);
+        }
+        else if (decl != nullptr)
         {
           connect(decl, nullptr);
-
-          // The C function also fixes the parameters of a callback.
-          if (auto const* function = llvm::dyn_cast<FunctionDecl>(decl); function != nullptr)
-          {
-            llvm::for_each(
-              function->parameters(), [this](ParmVarDecl const* parameter) { connect(parameter, nullptr); });
-          }
         }
       }
 
@@ -446,6 +555,7 @@ namespace clang::tidy::aobus
 
       llvm::EquivalenceClasses<ValueDecl const*>& _connections;
       llvm::DenseMap<SourceLocation, ValueDecl const*> _specifiers;
+      llvm::DenseMap<ValueDecl const*, llvm::SmallVector<FunctionDecl const*, 1>> _callbacks;
     };
 
     struct FixedWidthType final
@@ -509,6 +619,7 @@ namespace clang::tidy::aobus
         }
       }
 
+      visitor.connectCallbacks();
       _hasConnections = true;
     }
 
@@ -559,17 +670,8 @@ namespace clang::tidy::aobus
 
     if (replacement.name.empty())
     {
-      bool const isSigned = type->isSignedInteger();
-
-      if (decl != nullptr ||
-          !ASTContext::hasSameType(
-            isSigned ? result.Context->getPointerDiffType() : result.Context->getSizeType(), QualType{type, 0}))
-      {
-        diag(loc, "prefer explicit sized integer types over '%0' (review external C API compatibility)") << name;
-        return;
-      }
-
-      replacement = {.name = isSigned ? "std::ptrdiff_t" : "std::size_t", .isSameType = true};
+      diag(loc, "prefer explicit sized integer types over '%0' (review external C API compatibility)") << name;
+      return;
     }
 
     diag(loc, "prefer explicit sized integer type '%0' over '%1'%select{; they are different types on this target|}2")

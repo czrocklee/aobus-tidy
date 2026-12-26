@@ -2,6 +2,11 @@
 
 #include "nodiscard-declarations.h"
 
+#include <array>
+#include <mutex>
+#include <thread>
+#include <type_traits>
+
 int declaredInHeader() { return 1; }
 // warn: remove [[nodiscard]] from function
 [[nodiscard]] int repeatedInDefinition() { return 2; }
@@ -36,6 +41,45 @@ struct WritePermit
   WritePermit(WritePermit const&) = delete;
   ~WritePermit();
 };
+
+struct [[nodiscard]] Worker
+{
+  std::jthread thread;
+};
+// warn: remove [[nodiscard]] from function 'startWorker'
+[[nodiscard]] Worker startWorker();
+// warn: remove [[nodiscard]] from function 'acquireLock'
+[[nodiscard]] std::unique_lock<std::mutex> acquireLock();
+
+// warn: remove [[nodiscard]] from non-RAII class 'WorkerId'
+struct [[nodiscard]] WorkerId
+{
+  std::thread::id id;
+};
+// warn: remove [[nodiscard]] from non-RAII class 'BorrowedWorker'
+struct [[nodiscard]] BorrowedWorker
+{
+  BorrowedWorker(BorrowedWorker const&) = delete;
+  std::jthread& thread;
+};
+
+template <class Mutex> struct [[nodiscard]] PairGuard
+{
+  std::array<std::unique_lock<Mutex>, 2> locks;
+};
+// warn: remove [[nodiscard]] from non-RAII class 'EmptyGuard'
+template <class Mutex> struct [[nodiscard]] EmptyGuard
+{
+  std::array<std::unique_lock<Mutex>, 0> locks;
+};
+// warn: remove [[nodiscard]] from non-RAII class 'LockView'
+template <class Mutex> struct [[nodiscard]] LockView
+{
+  std::array<std::unique_lock<Mutex>*, 2> locks;
+};
+static_assert(!std::is_copy_constructible_v<PairGuard<std::mutex>>);
+static_assert(std::is_copy_constructible_v<EmptyGuard<std::mutex>>);
+static_assert(std::is_copy_constructible_v<LockView<std::mutex>>);
 
 // An explicit instantiation does not spell the attribute.
 template struct Box<long>;

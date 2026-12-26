@@ -49,6 +49,12 @@ namespace clang::tidy::aobus
 #endif
     }
 
+    bool isDotPath(llvm::StringRef name)
+    {
+      auto const key = pathKey(name);
+      return !containsParentDirectory(name) && (key.empty() || key == ".");
+    }
+
     std::string directoryKey(llvm::StringRef name)
     {
       auto key = pathKey(name);
@@ -118,7 +124,19 @@ namespace clang::tidy::aobus
 
   llvm::Error IncludeSpellingMap::load(llvm::StringRef filename)
   {
-    auto input = llvm::MemoryBuffer::getFile(filename);
+    auto expanded = expandPathVariables(filename);
+
+    if (!expanded)
+    {
+      return expanded.takeError();
+    }
+
+    if (expanded->contains('\0'))
+    {
+      return invalid("filename contains a NUL character");
+    }
+
+    auto input = llvm::MemoryBuffer::getFile(*expanded);
 
     if (!input)
     {
@@ -142,7 +160,7 @@ namespace clang::tidy::aobus
     }
 
     auto map = IncludeSpellingMap{};
-    auto mapPath = PathBuffer{filename};
+    auto mapPath = PathBuffer{*expanded};
 
     if (auto const error = llvm::sys::fs::make_absolute(mapPath); error)
     {
@@ -163,20 +181,24 @@ namespace clang::tidy::aobus
         continue;
       }
 
-      auto const isMapDirectory =
-        !containsParentDirectory(*optRoot) && (pathKey(*optRoot).empty() || pathKey(*optRoot) == ".");
+      bool const isRelative = !llvm::sys::path::is_absolute(*optRoot);
 
-      if (!isMapDirectory && !llvm::sys::path::is_absolute(*optRoot))
+      if (isRelative && !isDotPath(*optRoot))
       {
         return invalid("root '{0}' is neither '.' nor absolute", *optRoot);
       }
 
-      auto const directory = isMapDirectory ? llvm::sys::path::parent_path(mapPath) : *optRoot;
-      auto const realPath = realDirectoryKey(directory);
-      map._roots.push_back({
-        .path = containsParentDirectory(directory) ? realPath : directoryKey(directory),
-        .realPath = realPath,
-      });
+      auto const directory = isRelative ? llvm::sys::path::parent_path(mapPath) : *optRoot;
+      auto path = directoryKey(directory);
+      auto realPath = realDirectoryKey(directory);
+
+      // Keep the alias for longest-root matching unless folding link/.. changed the directory.
+      if (path != realPath && containsParentDirectory(directory) && !llvm::sys::fs::equivalent(path, realPath))
+      {
+        path = realPath;
+      }
+
+      map._roots.push_back({.path = std::move(path), .realPath = std::move(realPath)});
     }
 
     for (auto const& [source, value] : *paths)

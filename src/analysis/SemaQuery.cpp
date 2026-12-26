@@ -24,7 +24,6 @@
 #include <clang/Sema/Scope.h>
 #include <clang/Sema/Sema.h>
 #include <clang/Sema/SemaConsumer.h>
-#include <llvm/ADT/ArrayRef.h>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/ADT/StringRef.h>
 
@@ -266,7 +265,7 @@ namespace clang::tidy::aobus
     if (auto const* list = dyn_cast<InitListExpr>(expression); list != nullptr)
     {
       auto const elements = (list->isSyntacticForm() ? list : list->getSyntacticForm())->inits();
-      return writtenArguments(SmallVector<Expr const*, 4>{elements});
+      return writtenArguments(elements);
     }
 
     return writtenArguments(expression);

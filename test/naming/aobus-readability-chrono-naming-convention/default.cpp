@@ -6,6 +6,11 @@
 // warn: duration variable 'retryTicks' must end with an approved noun
 std::chrono::seconds retryTicks;
 std::chrono::seconds timeout;
+std::chrono::seconds retryBackoff;
+std::chrono::seconds retryJitter;
+std::chrono::seconds cacheTtl;
+std::chrono::seconds retryCooldown;
+std::chrono::seconds cacheTtlDuration;
 std::chrono::steady_clock::time_point savedAt;
 
 using Span = std::chrono::milliseconds;

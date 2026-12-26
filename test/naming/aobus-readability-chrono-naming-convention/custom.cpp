@@ -14,6 +14,8 @@ using Span = std::chrono::seconds;
 using Instant = std::chrono::steady_clock::time_point;
 
 Span retryWait;
+// warn: duration variable 'retryBackoff' must end with an approved noun
+Span retryBackoff;
 Span retry_ticks;
 // warn at retry_wait_ticks: redundant duration name 'retry_wait_ticks': stem 'retry_wait'
 Span retry_wait_ticks;

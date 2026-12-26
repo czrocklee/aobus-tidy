@@ -14,6 +14,7 @@
 #include <clang/Basic/DiagnosticIDs.h>
 #include <clang/Basic/DiagnosticOptions.h>
 #include <clang/Basic/DiagnosticSema.h>
+#include <clang/Basic/FileEntry.h>
 #include <clang/Basic/FileManager.h>
 #include <clang/Basic/LLVM.h>
 #include <clang/Basic/SourceLocation.h>
@@ -31,85 +32,56 @@
 #include <llvm/ADT/IntrusiveRefCntPtr.h>
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/STLFunctionalExtras.h>
-#include <llvm/ADT/SmallString.h>
-#include <llvm/ADT/StringSet.h>
+#include <llvm/ADT/StringRef.h>
 #include <llvm/Support/MemoryBuffer.h>
 
-#include <cstdint>
 #include <memory>
-#include <optional>
-#include <string>
 #include <utility>
-#include <vector>
 
 namespace clang::tidy::aobus
 {
   namespace
   {
-    constexpr std::uint32_t kInlineMessageCapacity = 256;
-
-    class ErrorCollector final : public DiagnosticConsumer
+    class ErrorDetector final : public DiagnosticConsumer
     {
     public:
-      std::vector<std::string> const& getErrors() const { return _errors; }
+      bool hasError() const { return _hasError; }
 
       void HandleDiagnostic(DiagnosticsEngine::Level level, Diagnostic const& info) override
       {
         DiagnosticConsumer::HandleDiagnostic(level, info);
 
-        if (level != DiagnosticsEngine::Note)
+        if (level == DiagnosticsEngine::Fatal || info.getID() == diag::warn_delete_incomplete ||
+            (level == DiagnosticsEngine::Error &&
+             info.getDiags()->getDiagnosticIDs()->isDefaultMappingAsError(info.getID())))
         {
-          _isInError = isError(level, info);
-        }
-
-        if (_isInError)
-        {
-          auto text = SmallString<kInlineMessageCapacity>{};
-          info.FormatDiagnostic(text);
-
-          if (level != DiagnosticsEngine::Note)
-          {
-            _errors.emplace_back();
-          }
-
-          _errors.back() += text.str().str() + '\n';
+          _hasError = true;
         }
       }
 
     private:
-      // The original compilation can also have warnings that -Werror turns into errors.
-      static bool isError(DiagnosticsEngine::Level level, Diagnostic const& info)
-      {
-        return level == DiagnosticsEngine::Fatal || info.getID() == diag::warn_delete_incomplete ||
-               (level == DiagnosticsEngine::Error &&
-                info.getDiags()->getDiagnosticIDs()->isDefaultMappingAsError(info.getID()));
-      }
-
-      std::vector<std::string> _errors;
-      bool _isInError = false;
+      bool _hasError = false;
     };
 
-    // What to do with a translation unit that has no errors, and what happened then.
     struct Inspection final
     {
-      llvm::function_ref<void(Sema&)> inspect;
-      llvm::StringSet<> replacedFiles;
-      std::vector<std::string> questions;
-      bool wasInspected = false;
+      llvm::function_ref<bool(Sema&)> inspect;
+      FileReplacement const& replacement;
+      bool passed = false;
     };
 
     class Inspector final : public SemaConsumer
     {
     public:
-      explicit Inspector(Inspection& inspection)
-        : _inspection{inspection}
+      Inspector(Inspection& inspection, FileEntry const& file)
+        : _inspection{inspection}, _file{file}
       {
       }
 
       void InitializeSema(Sema& sema) override
       {
         _sema = &sema;
-        _watcherPtr = llvm::makeIntrusiveRefCnt<CompletenessWatcher>(sema);
+        _watcherPtr = llvm::makeIntrusiveRefCnt<CompletenessWatcher>(sema, _file, _inspection.replacement);
         auto& context = sema.getASTContext();
 
         // A precompiled header also comes from an external source.
@@ -126,8 +98,7 @@ namespace clang::tidy::aobus
 
       bool HandleTopLevelDecl(DeclGroupRef group) override
       {
-        llvm::for_each(
-          group, [this](Decl const* declaration) { _watcherPtr->watch(*declaration, _inspection.replacedFiles); });
+        llvm::for_each(group, [this](Decl const* declaration) { _watcherPtr->watch(*declaration); });
         return true;
       }
 
@@ -136,15 +107,13 @@ namespace clang::tidy::aobus
         if (!context.getDiagnostics().hasUncompilableErrorOccurred())
         {
           _watcherPtr->finish();
-          _inspection.wasInspected = true;
-          _inspection.inspect(*_sema);
+          _inspection.passed = _inspection.inspect(*_sema) && !_watcherPtr->hasQuestions();
         }
-
-        _inspection.questions = _watcherPtr->describeQuestions();
       }
 
     private:
       Inspection& _inspection;
+      FileEntry const& _file;
       Sema* _sema = nullptr;
       llvm::IntrusiveRefCntPtr<CompletenessWatcher> _watcherPtr;
     };
@@ -158,9 +127,16 @@ namespace clang::tidy::aobus
       }
 
     protected:
-      std::unique_ptr<ASTConsumer> CreateASTConsumer(CompilerInstance& /*compiler*/, StringRef /*file*/) override
+      std::unique_ptr<ASTConsumer> CreateASTConsumer(CompilerInstance& compiler, StringRef /*file*/) override
       {
-        return std::make_unique<Inspector>(_inspection);
+        auto const optFile = compiler.getFileManager().getOptionalFileRef(_inspection.replacement.path);
+
+        if (!optFile)
+        {
+          return nullptr;
+        }
+
+        return std::make_unique<Inspector>(_inspection, optFile->getFileEntry());
       }
 
     private:
@@ -168,46 +144,46 @@ namespace clang::tidy::aobus
     };
   } // namespace
 
-  std::optional<std::vector<std::string>> compileVariant(ASTContext const& context,
-                                                         ArrayRef<FileReplacement> replacements,
-                                                         llvm::function_ref<void(Sema&)> inspect)
+  bool isAcceptableVariant(ASTContext const& context,
+                           FileReplacement const& replacement,
+                           llvm::function_ref<bool(Sema&)> inspect)
   {
+    if (replacement.declarationOffset > replacement.text.size() ||
+        replacement.declarationLength > replacement.text.size() - replacement.declarationOffset)
+    {
+      return false;
+    }
+
     auto* original = compilerFor(context);
 
     // The original compiler owns the buffers of its own remapped files.
     if (original == nullptr || context.getDiagnostics().hasUncompilableErrorOccurred() ||
         !original->getPreprocessorOpts().RemappedFileBuffers.empty())
     {
-      return std::nullopt;
+      return false;
     }
 
     auto invocationPtr = std::make_shared<CompilerInvocation>(original->getInvocation());
     invocationPtr->getFrontendOpts().DisableFree = false;
     invocationPtr->getDependencyOutputOpts() = {};
 
-    auto inspection = Inspection{.inspect = inspect};
+    // The source manager of the new compiler takes the buffer.
+    invocationPtr->getPreprocessorOpts().addRemappedFile(
+      replacement.path, llvm::MemoryBuffer::getMemBufferCopy(replacement.text, replacement.path).release());
 
-    for (auto const& [path, text] : replacements)
-    {
-      inspection.replacedFiles.insert(path);
-      // The source manager of the new compiler takes the buffer.
-      invocationPtr->getPreprocessorOpts().addRemappedFile(
-        path, llvm::MemoryBuffer::getMemBufferCopy(text, path).release());
-    }
-
-    auto collector = ErrorCollector{};
+    auto inspection = Inspection{.inspect = inspect, .replacement = replacement};
+    auto errors = ErrorDetector{};
     auto compiler = CompilerInstance{std::move(invocationPtr), original->getPCHContainerOperations()};
     compiler.setVirtualFileSystem(context.getSourceManager().getFileManager().getVirtualFileSystemPtr());
-    compiler.createDiagnostics(&collector, false);
+    compiler.createDiagnostics(&errors, false);
     compiler.getDiagnostics().setErrorLimit(0);
     compiler.getDiagnostics().setSeverity(diag::warn_delete_incomplete, diag::Severity::Error, SourceLocation{});
     compiler.createFileManager();
     compiler.createSourceManager();
 
     auto action = InspectAction{inspection};
+    // ExecuteAction can also fail for warnings that -Werror promotes in the original compilation.
     compiler.ExecuteAction(action);
-    auto problems = std::move(inspection.questions);
-    llvm::append_range(problems, collector.getErrors());
-    return inspection.wasInspected || !problems.empty() ? std::optional{std::move(problems)} : std::nullopt;
+    return inspection.passed && !errors.hasError();
   }
 } // namespace clang::tidy::aobus

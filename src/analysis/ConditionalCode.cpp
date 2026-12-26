@@ -66,7 +66,8 @@ namespace clang::tidy::aobus
     {
       if (arguments != nullptr)
       {
-        addHiddenRange(range);
+        // An object-like alias can supply the macro name while its arguments are written at the call site.
+        addHiddenRange(_code._sourceManager->getExpansionRange(range).getAsRange());
       }
     }
 
@@ -82,7 +83,7 @@ namespace clang::tidy::aobus
 
     void addHiddenRange(SourceRange range)
     {
-      if (range.isValid() && range.getBegin().isFileID() && range.getEnd().isFileID())
+      if (range.isValid() && _code._sourceManager->isWrittenInSameFile(range.getBegin(), range.getEnd()))
       {
         _code._files[_code._sourceManager->getFileID(range.getBegin())].hiddenRanges.push_back(range);
       }

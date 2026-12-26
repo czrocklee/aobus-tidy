@@ -15,6 +15,19 @@
 
 namespace clang::tidy::aobus
 {
+  DeclContextLookupResult lookupInStd(DeclarationName name, ASTContext const& context)
+  {
+    auto const identifier = context.Idents.find("std");
+
+    if (identifier == context.Idents.end())
+    {
+      return {};
+    }
+
+    auto const* space = context.getTranslationUnitDecl()->lookup(identifier->second).find_first<NamespaceDecl>();
+    return space != nullptr ? space->lookup(name) : DeclContextLookupResult{};
+  }
+
   bool LookupIndex::hasNamespaceMember(ASTContext const& context, DeclarationName name, Predicate predicate)
   {
     fill(context);
@@ -24,16 +37,23 @@ namespace clang::tidy::aobus
       { return llvm::any_of(space->lookup(name), [&](NamedDecl const* found) { return predicate(*found); }); });
   }
 
+  bool LookupIndex::hasMatch(Functions const& functions, DeclarationName name, Predicate predicate)
+  {
+    auto const found = functions.find(name);
+    return found != functions.end() &&
+           llvm::any_of(found->second, [&](NamedDecl const* function) { return predicate(*function); });
+  }
+
   bool LookupIndex::hasTemplateFriend(ASTContext const& context, DeclarationName name, Predicate predicate)
   {
     fill(context);
-    return llvm::any_of(_templateFriends.lookup(name), [&](NamedDecl const* found) { return predicate(*found); });
+    return hasMatch(_templateFriends, name, predicate);
   }
 
   bool LookupIndex::hasMemberOperator(ASTContext const& context, DeclarationName name, Predicate predicate)
   {
     fill(context);
-    return llvm::any_of(_memberOperators.lookup(name), [&](NamedDecl const* found) { return predicate(*found); });
+    return hasMatch(_memberOperators, name, predicate);
   }
 
   void LookupIndex::fill(ASTContext const& context)

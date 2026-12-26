@@ -183,10 +183,23 @@ void eraseFromVector(Container& container)
   // warn: use std::erase instead of erase-remove idiom
   container.erase(std::remove(container.begin(), container.end(), 1), container.end());
 }
+template<class... Containers>
+void eraseFromEach(Containers&... items)
+{
+  (static_cast<void>(items.erase(std::remove(items.begin(), items.end(), 1), items.end())), ...);
+}
+template<class... Containers>
+void eraseFromVectors(Containers&... items)
+{
+  // warn: use std::erase instead of erase-remove idiom
+  (static_cast<void>(items.erase(std::remove(items.begin(), items.end(), 1), items.end())), ...);
+}
 void eraseFromBoth(Values& values, std::vector<long>& others, Sequence& sequence)
 {
   eraseFrom(values);
   eraseFrom(sequence);
   eraseFromVector(values);
   eraseFromVector(others);
+  eraseFromEach(sequence, values);
+  eraseFromVectors(values, others);
 }

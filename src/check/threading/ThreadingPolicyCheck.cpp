@@ -7,6 +7,7 @@
 #include "analysis/ClassFinder.h"
 #include "analysis/Conversions.h"
 #include "analysis/Declarations.h"
+#include "analysis/LookupIndex.h"
 #include "analysis/QualifiedNames.h"
 #include "analysis/SourceLocations.h"
 #include "analysis/ValueTypes.h"
@@ -35,6 +36,7 @@
 #include <clang/Basic/LLVM.h>
 #include <clang/Basic/OperatorKinds.h>
 #include <clang/Basic/SourceLocation.h>
+#include <clang/Basic/SourceManager.h>
 #include <llvm/ADT/ArrayRef.h>
 #include <llvm/ADT/EquivalenceClasses.h>
 #include <llvm/ADT/STLExtras.h>
@@ -45,6 +47,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <optional>
 
 using namespace clang::ast_matchers;
 
@@ -120,21 +123,8 @@ namespace clang::tidy::aobus
 
     QualType stopTokenType(ASTContext const& context)
     {
-      for (auto const* scope : context.getTranslationUnitDecl()->lookup(&context.Idents.get("std")))
-      {
-        auto const* space = dyn_cast<NamespaceDecl>(scope);
-
-        for (auto const* found :
-             space != nullptr ? space->lookup(&context.Idents.get("stop_token")) : DeclContextLookupResult{})
-        {
-          if (auto const* record = dyn_cast<CXXRecordDecl>(found); record != nullptr)
-          {
-            return QualType{context.getCanonicalTagType(record)};
-          }
-        }
-      }
-
-      return context.DependentTy;
+      auto const* token = lookupInStd(&context.Idents.get("stop_token"), context).find_first<CXXRecordDecl>();
+      return token != nullptr ? QualType{context.getCanonicalTagType(token)} : context.DependentTy;
     }
 
     bool isStdTrait(StringRef name, CXXRecordDecl const& record)
@@ -198,9 +188,9 @@ namespace clang::tidy::aobus
     // Whether the function can also be called with a stop_token in front of its arguments.
     bool canTakeStopToken(FunctionDecl const& function, std::size_t argumentCount, QualType stopToken)
     {
-      auto const parameters = function.parameters();
+      auto const parameters = function.parameters().take_back(function.getNumNonObjectParams());
 
-      if (function.getMinRequiredArguments() > argumentCount + 1)
+      if (function.getMinRequiredExplicitArguments() > argumentCount + 1)
       {
         return false;
       }
@@ -208,6 +198,26 @@ namespace clang::tidy::aobus
       return function.isVariadic() ||
              (!parameters.empty() && (parameters.back()->isParameterPack() || parameters.size() > argumentCount) &&
               (parameters.front()->isParameterPack() || canPassArgument(stopToken, parameters.front()->getType())));
+    }
+
+    // A conversion to a function pointer or reference can add another callable signature.
+    bool hasCallableConversion(CXXRecordDecl const& record)
+    {
+      return !record.isLambda() &&
+             llvm::any_of(record.getVisibleConversionFunctions(),
+                          [](NamedDecl const* found)
+                          {
+                            auto const* conversion =
+                              dyn_cast_or_null<CXXConversionDecl>(found->getUnderlyingDecl()->getAsFunction());
+
+                            if (conversion == nullptr || conversion->isExplicit() || conversion->isDeleted())
+                            {
+                              return false;
+                            }
+
+                            auto const type = conversion->getConversionType().getNonReferenceType();
+                            return type->isDependentType() || type->isFunctionType() || type->isFunctionPointerType();
+                          });
     }
 
     // The same for a callable in a template, whose type Clang does not know yet.
@@ -225,7 +235,7 @@ namespace clang::tidy::aobus
                  : callable->isDependentType() && !callable->isPointerType() && !callable->isMemberPointerType();
       }
 
-      if (!record->hasDefinition() || record->getNumBases() != 0)
+      if (!record->hasDefinition() || record->getNumBases() != 0 || hasCallableConversion(*record))
       {
         return true;
       }
@@ -329,8 +339,16 @@ namespace clang::tidy::aobus
       {
         auto const arguments = ArrayRef<Expr const*>{call->getArgs(), call->getNumArgs()};
 
+        auto const* callee = call->getDirectCallee();
+
+        if (callee != nullptr && !isLibraryFunction(*callee))
+        {
+          fix(arguments);
+          return true;
+        }
+
         if (auto const* operation = dyn_cast<CXXOperatorCallExpr>(call);
-            operation != nullptr && isElementOperator(operation->getOperator()))
+            callee != nullptr && operation != nullptr && isElementOperator(operation->getOperator()))
         {
           if (operation->getOperator() == OO_Equal && arguments.size() == 2)
           {
@@ -340,11 +358,12 @@ namespace clang::tidy::aobus
           return true;
         }
 
-        auto const* callee = call->getDirectCallee();
-
-        if (callee != nullptr && !isFromStd(*callee))
+        // Clang has selected thread::swap, but not the conversion of its dependent argument to thread&.
+        if (auto const* member = dyn_cast<MemberExpr>(call->getCallee()->IgnoreParens());
+            call->isTypeDependent() && member != nullptr &&
+            hasQualifiedName(*member->getMemberDecl(), "std::thread::swap") && arguments.size() == 1)
         {
-          fix(arguments);
+          connectDependentSwap(member->getBase(), arguments.front());
           return true;
         }
 
@@ -448,6 +467,24 @@ namespace clang::tidy::aobus
           kind);
       }
 
+      static bool isLibraryFunction(FunctionDecl const& function)
+      {
+        if (!function.getASTContext().getSourceManager().isInSystemHeader(function.getLocation()))
+        {
+          return false;
+        }
+
+        if (isFromStd(function))
+        {
+          return true;
+        }
+
+        // libstdc++ declares its normal and debug iterator operators outside std.
+        auto const* space = dyn_cast<NamespaceDecl>(function.getDeclContext()->getEnclosingNamespaceContext());
+        return isElementOperator(function.getOverloadedOperator()) && space != nullptr &&
+               hasAnyQualifiedName(*space, {"__gnu_cxx", "__gnu_debug"});
+      }
+
       // Null for the call of a member function on the implicit object of a template.
       static Expr const* objectOfCall(CallExpr const& call)
       {
@@ -475,6 +512,55 @@ namespace clang::tidy::aobus
                arguments->size() != 0 && arguments->get(0).getKind() == TemplateArgument::Integral;
       }
 
+      // A dependent index need not obscure the element type of a known array or container.
+      bool hasThreadSubscript(QualType type) const
+      {
+        auto const isThread = [](Type const* element)
+        {
+          auto const* record = element->getAsCXXRecordDecl();
+          return record != nullptr && hasQualifiedName(*record, "std::thread");
+        };
+
+        if (type->isPointerType() || type->isArrayType())
+        {
+          return isThread(type->getPointeeOrArrayElementType());
+        }
+
+        auto const* record = type->getAsCXXRecordDecl();
+
+        if (record == nullptr || type->isDependentType() || !containsThread(type, _context))
+        {
+          return false;
+        }
+
+        auto const returnsThread = [&](NamedDecl const* declaration)
+        {
+          auto const* method = dyn_cast<CXXMethodDecl>(declaration->getUnderlyingDecl());
+          return method != nullptr && isLibraryFunction(*method) && method->getReturnType()->isLValueReferenceType() &&
+                 isThread(method->getReturnType()->getPointeeType().getTypePtr());
+        };
+        auto const methods = record->lookup(_context.DeclarationNames.getCXXOperatorName(OO_Subscript));
+        return !methods.empty() && llvm::all_of(methods, returnsThread);
+      }
+
+      void connectDependentSwap(Expr const* object, Expr const* argument)
+      {
+        if (auto const* index = dyn_cast<ArraySubscriptExpr>(argument->IgnoreParens()); index != nullptr)
+        {
+          auto const* base = index->getLHS();
+
+          if (hasThreadSubscript(base->getType()) &&
+              tryVisitSources(base, [&](VarDecl const* source) { connect(source, object); }))
+          {
+            return;
+          }
+
+          fix(base);
+        }
+
+        fix(object);
+      }
+
       void connect(VarDecl const* target, Expr const* value)
       {
         if (value != nullptr && isThreadWithStopToken(*value, target != nullptr ? target->getType() : QualType{}))
@@ -482,17 +568,17 @@ namespace clang::tidy::aobus
           _connections.unionSets(target, nullptr);
         }
 
-        visitSources(value, [&](VarDecl const* source) { _connections.unionSets(target, source); });
+        tryVisitSources(value, [&](VarDecl const* source) { _connections.unionSets(target, source); });
       }
 
       void connect(Expr const* target, Expr const* value)
       {
-        visitSources(target, [&](VarDecl const* source) { connect(source, value); });
+        tryVisitSources(target, [&](VarDecl const* source) { connect(source, value); });
       }
 
       void fix(Expr const* value)
       {
-        visitSources(value, [this](VarDecl const* source) { _connections.unionSets(source, nullptr); });
+        tryVisitSources(value, [this](VarDecl const* source) { _connections.unionSets(source, nullptr); });
       }
 
       void fix(ArrayRef<Expr const*> values)
@@ -543,14 +629,22 @@ namespace clang::tidy::aobus
                                                         }));
       }
 
+      // A factory fixes the result type even through a function pointer or a wrapper such as std::function.
+      static bool isFactory(CallExpr const& call)
+      {
+        auto const* callee = call.getDirectCallee();
+        return callee == nullptr || !isLibraryFunction(*callee) || callee->getOverloadedOperator() == OO_Call ||
+               hasAnyQualifiedName(*callee, {"std::invoke", "std::invoke_r", "std::apply"});
+      }
+
       // The variables that the value is, or is a part of. A lambda or an id of a thread is neither.
-      void visitSources(Stmt const* statement, llvm::function_ref<void(VarDecl const*)> visit) const
+      bool tryVisitSources(Stmt const* statement, llvm::function_ref<void(VarDecl const*)> visit) const
       {
         auto const* expr = dyn_cast_or_null<Expr>(statement);
 
         if (expr == nullptr)
         {
-          return;
+          return false;
         }
 
         // In a template, a list of arguments has no type.
@@ -558,30 +652,43 @@ namespace clang::tidy::aobus
                                                !type->isSpecificBuiltinType(BuiltinType::BoundMember) &&
                                                !containsThreadArgument(type, _context))
         {
-          return;
+          return false;
         }
 
         if (auto const* reference = dyn_cast<DeclRefExpr>(expr); reference != nullptr)
         {
           visit(changeableVariable(*reference->getDecl()));
-          return;
+          return true;
         }
 
         auto const* call = dyn_cast<CallExpr>(expr);
-        auto const* callee = call != nullptr ? call->getDirectCallee() : nullptr;
-        auto const* member = dyn_cast<MemberExpr>(expr);
 
         // The members of a pair belong to the container.
-        if (auto const* operation = dyn_cast<CXXOperatorCallExpr>(expr);
-            (callee != nullptr && !isFromStd(*callee) &&
-             (operation == nullptr || !isElementOperator(operation->getOperator()))) ||
+        if (auto const* member = dyn_cast<MemberExpr>(expr);
+            (call != nullptr && isFactory(*call)) ||
             (member != nullptr && isa<FieldDecl>(member->getMemberDecl()) && !isFromStd(*member->getMemberDecl())))
         {
           visit(nullptr);
-          return;
+          return true;
         }
 
-        llvm::for_each(expr->children(), [&](Stmt const* child) { visitSources(child, visit); });
+        bool found = false;
+
+        for (auto const* child : expr->children())
+        {
+          found = tryVisitSources(child, visit) || found;
+        }
+
+        // A standard iterator adaptor can dereference a user iterator with no traceable thread owner.
+        auto const* function = call != nullptr ? call->getDirectCallee() : nullptr;
+
+        if (!found && function != nullptr && isElementOperator(function->getOverloadedOperator()))
+        {
+          visit(nullptr);
+          return true;
+        }
+
+        return found;
       }
 
       // The caller of a function cannot change what a reference or a pointer refers to.
@@ -600,7 +707,7 @@ namespace clang::tidy::aobus
       llvm::EquivalenceClasses<VarDecl const*> _connections;
     };
 
-    bool hasFixedType(VarDecl const& variable)
+    FunctionDecl const* outermostFunction(VarDecl const& variable)
     {
       FunctionDecl const* function = nullptr;
 
@@ -613,49 +720,85 @@ namespace clang::tidy::aobus
         }
       }
 
-      if (function == nullptr)
+      return function;
+    }
+
+    bool isIgnoredVolatileField(DeclaratorDecl const& declaration, ArrayRef<StringRef> ignoredRecords)
+    {
+      auto const* field = dyn_cast<FieldDecl>(&declaration);
+
+      if (field == nullptr)
       {
         return false;
       }
 
-      auto visitor = ExchangeVisitor{variable.getASTContext()};
-      // RecursiveASTVisitor takes mutable nodes; this visitor only inspects them.
-      // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
-      visitor.TraverseDecl(const_cast<FunctionDecl*>(function));
-      return visitor.isFixed(variable);
+      auto const* record = dyn_cast_or_null<CXXRecordDecl>(field->getParent());
+      return record == nullptr || field->isUnnamedBitField() ||
+             (record->isLocalClass() == nullptr && hasAnyQualifiedName(*record, ignoredRecords));
+    }
+
+    QualType unwrapSharedType(QualType type)
+    {
+      if (auto const* array = dyn_cast<ArrayType>(type.getTypePtr()); array != nullptr)
+      {
+        return array->getElementType();
+      }
+
+      // type_identity_t can lose a typedef during substitution. Its argument retains the original spelling.
+      if (isa<TemplateSpecializationType>(type.getTypePtr()))
+      {
+        auto const [declaration, arguments] = getSpecialization(type);
+
+        if (declaration != nullptr && hasQualifiedName(*declaration, "std::type_identity_t") && arguments.size() == 1 &&
+            arguments.front().getKind() == TemplateArgument::Type)
+        {
+          return arguments.front().getAsType();
+        }
+      }
+
+      return type->getLocallyUnqualifiedSingleStepDesugaredType();
     }
 
     // These types already state how threads or signal handlers share them.
-    bool isSharedByDesign(QualType type)
+    bool isSharedByDesign(QualType type, SourceManager const& sources)
     {
-      while (auto const* array = type->getAsArrayTypeUnsafe())
+      // Canonical types cannot distinguish sig_atomic_t from its underlying integer type.
+      while (true)
       {
-        type = array->getElementType();
-      }
-
-      if (auto const* record = type->getAsCXXRecordDecl();
-          record != nullptr && hasAnyQualifiedName(*record, {"std::atomic", "std::atomic_flag", "std::atomic_ref"}))
-      {
-        return true;
-      }
-
-      while (auto const* alias = type->getAs<TypedefType>())
-      {
-        if (alias->getDecl()->getName() == "sig_atomic_t")
+        if (auto const* alias = dyn_cast<TypedefType>(type.getTypePtr());
+            alias != nullptr && hasAnyQualifiedName(*alias->getDecl(), {"sig_atomic_t", "std::sig_atomic_t"}) &&
+            sources.isInSystemHeader(alias->getDecl()->getLocation()))
         {
           return true;
         }
 
-        type = alias->getDecl()->getUnderlyingType();
+        auto const next = unwrapSharedType(type);
+
+        if (next.getTypePtr() == type.getTypePtr())
+        {
+          break;
+        }
+
+        type = next;
       }
 
-      return false;
+      NamedDecl const* declaration = type->getAsCXXRecordDecl();
+
+      // A dependent std::atomic<T> has a known template but no record yet.
+      if (declaration == nullptr && type->isDependentType())
+      {
+        declaration = getSpecialization(type.getCanonicalType()).declaration;
+      }
+
+      return declaration != nullptr &&
+             hasAnyQualifiedName(*declaration, {"std::atomic", "std::atomic_flag", "std::atomic_ref"});
     }
   } // namespace
 
   ThreadingPolicyCheck::ThreadingPolicyCheck(StringRef name, ClangTidyContext* context)
     : ClangTidyCheck{name, context}
     , _rules{utils::options::parseStringList(Options.get("Rules", "Jthread;ScopedLock;Volatile"))}
+    , _ignoredVolatileRecords{utils::options::parseStringList(Options.get("IgnoredVolatileRecords", ""))}
   {
     for (auto const rule : _rules)
     {
@@ -669,20 +812,24 @@ namespace clang::tidy::aobus
   void ThreadingPolicyCheck::storeOptions(ClangTidyOptions::OptionMap& options)
   {
     Options.store(options, "Rules", utils::options::serializeStringList(_rules));
+    Options.store(options, "IgnoredVolatileRecords", utils::options::serializeStringList(_ignoredVolatileRecords));
+  }
+
+  bool ThreadingPolicyCheck::isScopedLockEnabled() const
+  {
+    return getLangOpts().CPlusPlus17 && std::ranges::contains(_rules, "ScopedLock");
   }
 
   void ThreadingPolicyCheck::registerMatchers(MatchFinder* finder)
   {
-    auto const enabled = [this](StringRef name) { return std::ranges::contains(_rules, name); };
-
-    if (enabled("Jthread") && getLangOpts().CPlusPlus20)
+    if (getLangOpts().CPlusPlus20 && std::ranges::contains(_rules, "Jthread"))
     {
       auto const isInMain = hasAncestor(functionDecl(isDefinition(), isMain()));
       finder->addMatcher(varDecl(isThreadOwner(), unless(isInMain)).bind("threadDecl"), this);
       finder->addMatcher(fieldDecl(isThreadOwner(), unless(isInMain)).bind("threadDecl"), this);
     }
 
-    if (enabled("ScopedLock") && getLangOpts().CPlusPlus17)
+    if (isScopedLockEnabled())
     {
       auto const isUniqueLockType =
         hasType(hasUnqualifiedDesugaredType(recordType(hasDeclaration(cxxRecordDecl(hasName("::std::unique_lock"))))));
@@ -694,9 +841,10 @@ namespace clang::tidy::aobus
         this);
     }
 
-    if (enabled("Volatile"))
+    if (std::ranges::contains(_rules, "Volatile"))
     {
-      finder->addMatcher(varDecl(hasType(isVolatileQualified())).bind("volatileVar"), this);
+      finder->addMatcher(varDecl(hasType(isVolatileQualified())).bind("volatileDecl"), this);
+      finder->addMatcher(fieldDecl(hasType(isVolatileQualified())).bind("volatileDecl"), this);
     }
   }
 
@@ -704,7 +852,10 @@ namespace clang::tidy::aobus
                                                  Preprocessor* pp,
                                                  Preprocessor* /*moduleExpanderPP*/)
   {
-    _conditionalCode.attach(*pp);
+    if (isScopedLockEnabled())
+    {
+      _conditionalCode.attach(*pp);
+    }
   }
 
   // Whether another configuration of the function can use the variable.
@@ -714,31 +865,13 @@ namespace clang::tidy::aobus
     return _conditionalCode.canMention(variable.getName(), variable.getEndLoc(), function->getEndLoc());
   }
 
-  void ThreadingPolicyCheck::checkThread(DeclaratorDecl const& declaration)
-  {
-    if (auto const* parameter = dyn_cast<ParmVarDecl>(&declaration);
-        parameter != nullptr && isInFunctionType(*parameter))
-    {
-      return;
-    }
-
-    if (auto const* variable = dyn_cast<VarDecl>(&declaration); variable != nullptr && hasFixedType(*variable))
-    {
-      return;
-    }
-
-    diag(declaration.getLocation(),
-         "prefer std::jthread over std::thread for %select{%1|an unnamed parameter}0; std::jthread joins "
-         "automatically and passes a stop_token to a callable that accepts one")
-      << (declaration.getIdentifier() == nullptr) << &declaration;
-  }
-
   void ThreadingPolicyCheck::check(MatchFinder::MatchResult const& result)
   {
     auto const inSource = [&result](DeclaratorDecl const* decl)
     {
+      auto const* parameter = dyn_cast_or_null<ParmVarDecl>(decl);
       return decl != nullptr && isUserFileLocation(decl->getLocation(), *result.SourceManager) &&
-             !isInstantiatedDeclaration(*decl);
+             (parameter == nullptr || !isInFunctionType(*parameter)) && !isInstantiatedDeclaration(*decl);
     };
 
     if (auto const* threadDecl = result.Nodes.getNodeAs<DeclaratorDecl>("threadDecl"); inSource(threadDecl))
@@ -755,19 +888,57 @@ namespace clang::tidy::aobus
         << lockVar;
     }
 
-    if (auto const* volatileVar = result.Nodes.getNodeAs<VarDecl>("volatileVar");
-        inSource(volatileVar) && !isSharedByDesign(volatileVar->getType()))
+    if (auto const* volatileDecl = result.Nodes.getNodeAs<DeclaratorDecl>("volatileDecl");
+        inSource(volatileDecl) && !isIgnoredVolatileField(*volatileDecl, _ignoredVolatileRecords) &&
+        !isSharedByDesign(volatileDecl->getType(), *result.SourceManager))
     {
-      diag(volatileVar->getLocation(), "%0 is volatile; use std::atomic<> for inter-thread communication instead")
-        << volatileVar;
+      // An unnamed parameter's location can be the closing parenthesis, even when a macro supplies the type.
+      bool const unnamed = isa<ParmVarDecl>(volatileDecl) && volatileDecl->getIdentifier() == nullptr;
+      auto const location = unnamed ? volatileDecl->getBeginLoc() : volatileDecl->getLocation();
+
+      if (unnamed && !isUserFileLocation(location, *result.SourceManager))
+      {
+        return;
+      }
+
+      diag(location,
+           "%select{%1|an unnamed parameter}0 is volatile; for inter-thread synchronization use std::atomic or a lock")
+        << unnamed << volatileDecl;
     }
   }
 
   void ThreadingPolicyCheck::onEndOfTranslationUnit()
   {
+    // Matches arrive in traversal order. Variables in nested lambdas share the enclosing function's graph.
+    FunctionDecl const* current = nullptr;
+    auto optExchanges = std::optional<ExchangeVisitor>{};
+
     for (auto const* thread : _threads)
     {
-      checkThread(*thread);
+      auto const* variable = dyn_cast<VarDecl>(thread);
+      auto const* function = variable != nullptr ? outermostFunction(*variable) : nullptr;
+
+      if (function != nullptr)
+      {
+        if (!optExchanges || function != current)
+        {
+          current = function;
+          optExchanges.emplace(function->getASTContext());
+          // RecursiveASTVisitor takes mutable nodes; this visitor only inspects them.
+          // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
+          optExchanges->TraverseDecl(const_cast<FunctionDecl*>(function));
+        }
+
+        if (optExchanges->isFixed(*variable))
+        {
+          continue;
+        }
+      }
+
+      diag(thread->getLocation(),
+           "prefer std::jthread over std::thread for %select{%1|an unnamed parameter}0; std::jthread joins "
+           "automatically and passes a stop_token to a callable that accepts one")
+        << (thread->getIdentifier() == nullptr) << thread;
     }
 
     _threads.clear();

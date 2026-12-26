@@ -57,7 +57,7 @@ namespace clang::tidy::aobus
               !ASTContext::hasSameUnqualifiedType(arguments.getExpr(0)->getType(), type));
     }
 
-    // That check suggests a literal suffix, but only for automatic variables.
+    // Let the local style check cover the whole declaration rather than also diagnosing its parentheses.
     bool isHandledByLocalStyleCheck(VarDecl const* var, Expr const* initializer)
     {
       auto const* construct = dyn_cast<CXXConstructExpr>(initializer);
@@ -100,11 +100,11 @@ namespace clang::tidy::aobus
 
       // A dependent initializer has no selected constructor yet. Inspect the target
       // declared in the template, not the overload chosen by one instantiation.
-      if (auto const* parens = dyn_cast<ParenListExpr>(expression);
-          parens != nullptr && parens->getNumExprs() != 0 && isDependent(type, *parens))
+      if (auto const* parens = dyn_cast<ParenListExpr>(expression); parens != nullptr && isDependent(type, *parens))
       {
-        if (isUnsafeDependentTarget(type) || canInitializeMember(type, *parens) ||
-            canNarrowInTemplate(type, *parens, context))
+        if (((parens->getNumExprs() != 0 || sourceKnownRecord(type) != nullptr) && isUnsafeDependentTarget(type)) ||
+            (parens->getNumExprs() != 0 && canInitializeMember(type, *parens)) ||
+            needsParenthesesInTemplate(type, parens, context))
         {
           return std::nullopt;
         }
@@ -203,7 +203,24 @@ namespace clang::tidy::aobus
       }
 
       auto const* construct = dyn_cast<CXXConstructExpr>(initializer);
-      auto const range = construct != nullptr ? construct->getParenOrBraceRange() : initializer->getSourceRange();
+      auto range = construct != nullptr ? construct->getParenOrBraceRange() : initializer->getSourceRange();
+
+      // In T x(T(a, b)), the elided copy leaves only T(a, b) in the AST. Diagnose x's delimiters, not T's.
+      if (isa<CXXTemporaryObjectExpr>(initializer))
+      {
+        auto const next = [&](SourceLocation location)
+        { return Lexer::findNextToken(location, context.getSourceManager(), context.getLangOpts()); };
+        auto const optOpen = next(var->getLocation());
+        auto const optClose = next(initializer->getEndLoc());
+
+        if (!optOpen || !optClose || !optOpen->is(tok::l_paren) || !optClose->is(tok::r_paren))
+        {
+          return std::nullopt;
+        }
+
+        range = {optOpen->getLocation(), optClose->getLocation()};
+      }
+
       return BraceTarget{
         .node = DynTypedNode::create(*var),
         .isDependent = isDependent(var->getType(), *var->getInit()),

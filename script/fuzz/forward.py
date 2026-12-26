@@ -475,6 +475,8 @@ std::function<void(X&)> z; z($r);
 class ForwardBatch(Batch):
     alias = "aobus-strict-forward-declaration"
     suffix = ".h"
+    # The check tries at most four replacements per main header. Give later cases a turn, too.
+    check_group_size = 4
     count = 150
     is_probing = False
     checked: tuple[int, ...] = ()
@@ -618,13 +620,13 @@ class ForwardBatch(Batch):
         return found
 
     def edit(self, case: int, messages: list[str]) -> str:
-        declared = {
-            f"{match[1]} {match[2]};"
-            for message in messages
-            if (match := re.search(r"for (\w+) '(?:\w+::)*(\w+)'", message))
-        }
-        text = " ".join(sorted(declared))
-        return f"namespace n{case} {{ {text} }}" if declared else ""
+        for message in messages:
+            if match := re.fullmatch(
+                rf"replace this include with forward declarations?: (.+) \[{self.alias}\]",
+                message,
+            ):
+                return match[1]
+        return ""
 
     def usual_edit(self, case: int) -> str:
         return f"namespace n{case} {{ struct X; }}"

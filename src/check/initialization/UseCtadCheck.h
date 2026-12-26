@@ -48,7 +48,8 @@ namespace clang::tidy::aobus
                       QualType type,
                       SourceLocation loc,
                       Expr const* init,
-                      SourceManager const& sm);
+                      SourceManager const& sm,
+                      bool isAllocation = false);
     void checkExplicit(TypeSourceInfo const* typeInfo,
                        SourceLocation loc,
                        Expr const* init,

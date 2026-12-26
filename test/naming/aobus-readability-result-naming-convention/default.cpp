@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: MIT
 
+#include <array>
 #include <coroutine>
+#include <cstddef>
 #include <expected>
+#include <iterator>
+#include <type_traits>
 #include <utility>
 
 using Answer = std::expected<int, int>;
@@ -15,7 +19,25 @@ struct State
   Answer _result;
   Answer _res;
   Answer _saveRes;
+  // warn: std::expected field '_Res'
+  Answer _Res;
 };
+
+// Field prefix placement belongs to the identifier naming check.
+class Cache
+{
+  Answer res;
+};
+
+void prefixed(Answer _res);
+void local(Answer _readRes)
+{
+  auto _res = _readRes;
+  // warn: std::expected variable '__res'
+  auto __res = _readRes;
+  // warn: std::expected variable '_Res_'
+  auto _Res_ = _readRes;
+}
 
 template <class T> using Reply = std::expected<T, int>;
 template <class T> void inspect(Reply<T> const& res)
@@ -74,6 +96,40 @@ template <class T> struct Reader
 };
 template struct Reader<int>;
 template struct Reader<Reply<int>>;
+
+template <class T> Answer decode(T);
+namespace cache
+{
+  template <class T> struct Key
+  {
+    friend int decode(Key) { return 0; }
+  };
+} // namespace cache
+
+template <class T> auto unpack(T input)
+{
+  auto payload = decode(input);
+  return payload;
+}
+static_assert(std::is_same_v<decltype(unpack(1)), Answer>);
+static_assert(std::is_same_v<decltype(unpack(cache::Key<int>{})), int>);
+
+template <class T> auto unpackFixed(T input)
+{
+  // warn: std::expected variable 'payload'
+  auto payload = ::decode(input);
+  return payload;
+}
+static_assert(std::is_same_v<decltype(unpackFixed(cache::Key<int>{})), Answer>);
+
+Answer size(int);
+template <class T> auto measure(T const& input)
+{
+  auto value = size(input);
+  return value;
+}
+static_assert(std::is_same_v<decltype(measure(1)), Answer>);
+static_assert(std::is_same_v<decltype(measure(std::array<int, 1>{})), std::size_t>);
 
 // The coroutine keeps an implicit copy of each parameter.
 struct Coroutine

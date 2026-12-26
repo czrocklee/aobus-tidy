@@ -82,6 +82,27 @@ template <std::size_t Count> constexpr bool prefix(std::string_view s)
 static_assert(prefix<1>(text));
 static_assert(!prefix<3>(text));
 
+template <std::size_t Offset, std::size_t Count, class Text>
+void explicitArguments(std::string_view s, Text const& other)
+{
+  // warn: use starts_with() member instead of find == 0
+  (void)(s.find('a', 0) == 0);
+  // warn: use !starts_with() member instead of find != 0
+  (void)(s.find("abc", 0, 3) != 0);
+  (void)(s.find('a', Offset) == 0);
+  (void)(s.find("abc", 0, Count) != 0);
+  (void)(other.find('a', 0) == 0);
+}
+template void explicitArguments<0, 3>(std::string_view, std::string_view const&);
+
+// The empty pack uses the default position; it cannot justify the explicit position in the other instantiation.
+template <std::size_t... Position> bool packedPosition(std::string_view s)
+{
+  return s.find("ab", Position...) == 0;
+}
+template bool packedPosition<>(std::string_view);
+template bool packedPosition<0>(std::string_view);
+
 template <std::size_t N> void dependent(std::string const& s)
 {
   (void)(s.find("ab", true ? 0 : N) == 0);
@@ -176,7 +197,19 @@ bool isPrefixedText(Text const& text)
   // warn: use starts_with() member instead of find == 0
   return text.find("abc") == 0;
 }
+template<class... Text>
+bool allPrefixed(Text const&... texts)
+{
+  return ((texts.find("abc") == 0) && ...);
+}
+template<class... Text>
+bool allPrefixedStrings(Text const&... texts)
+{
+  // warn: use starts_with() member instead of find == 0
+  return ((texts.find("abc") == 0) && ...);
+}
 bool prefixes(std::string const& text, std::string_view view, Rope const& rope)
 {
-  return isPrefixed(text) || isPrefixed(rope) || isPrefixedText(text) || isPrefixedText(view);
+  return isPrefixed(text) || isPrefixed(rope) || isPrefixedText(text) || isPrefixedText(view) ||
+         allPrefixed(text, rope) || allPrefixedStrings(text, view);
 }

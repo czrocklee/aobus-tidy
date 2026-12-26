@@ -9,22 +9,28 @@
 #include <clang-tidy/ClangTidyCheck.h>
 #include <clang-tidy/ClangTidyDiagnosticConsumer.h>
 #include <clang-tidy/ClangTidyOptions.h>
+#include <clang-tidy/utils/Matchers.h>
 #include <clang/AST/ASTContext.h>
+#include <clang/AST/ASTTypeTraits.h>
 #include <clang/AST/Decl.h>
+#include <clang/AST/DeclBase.h>
 #include <clang/AST/DeclCXX.h>
 #include <clang/AST/DeclTemplate.h>
+#include <clang/AST/DeclarationName.h>
 #include <clang/AST/Expr.h>
 #include <clang/AST/ExprCXX.h>
+#include <clang/AST/Stmt.h>
 #include <clang/AST/Type.h>
+#include <clang/AST/TypeLoc.h>
 #include <clang/ASTMatchers/ASTMatchFinder.h>
 #include <clang/ASTMatchers/ASTMatchers.h>
+#include <clang/ASTMatchers/ASTMatchersMacros.h>
 #include <clang/Basic/LLVM.h>
 #include <clang/Basic/OperatorKinds.h>
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/STLExtras.h>
+#include <llvm/ADT/SmallVector.h>
 #include <llvm/ADT/StringExtras.h>
-
-#include <optional>
 
 using namespace clang::ast_matchers;
 
@@ -32,6 +38,38 @@ namespace clang::tidy::aobus
 {
   namespace
   {
+    AST_MATCHER(Expr, isUnevaluatedOperand)
+    {
+      auto const unevaluated = matchers::hasUnevaluatedContext();
+      auto pending = SmallVector<DynTypedNode, 4>{DynTypedNode::create(Node)};
+
+      while (!pending.empty())
+      {
+        auto const child = pending.pop_back_val();
+
+        for (auto const& parent : Finder->getASTContext().getParents(child))
+        {
+          // A lambda body runs when called. Its capture initializers belong to the enclosing expression.
+          if (auto const* lambda = parent.get<LambdaExpr>();
+              parent.get<FunctionDecl>() != nullptr || (lambda != nullptr && lambda->getBody() == child.get<Stmt>()))
+          {
+            continue;
+          }
+
+          if (auto const* expression = parent.get<Expr>();
+              parent.get<DecltypeTypeLoc>() != nullptr ||
+              (expression != nullptr && unevaluated.matches(*expression, Finder, Builder)))
+          {
+            return true;
+          }
+
+          pending.push_back(parent);
+        }
+      }
+
+      return false;
+    }
+
     bool hasCharTemplateArgument(QualType type, ASTContext const& context)
     {
       auto const* record = type.getCanonicalType()->getAsCXXRecordDecl();
@@ -46,32 +84,41 @@ namespace clang::tidy::aobus
       return !argument.isNull() && ASTContext::hasSameType(argument, context.CharTy);
     }
 
-    // The value_type that the class or a base class declares, or null.
-    QualType valueType(CXXRecordDecl const& record)
+    // A name in the iterator hides names in its bases. Don't guess between different inherited declarations.
+    DeclContextLookupResult iteratorMembers(CXXRecordDecl const& record, DeclarationName name)
     {
-      auto& context = record.getASTContext();
+      auto found = record.lookup(name);
 
-      for (auto const* declaration : record.lookup(&context.Idents.get("value_type")))
+      if (!found.empty())
       {
-        if (auto const* alias = dyn_cast<TypedefNameDecl>(declaration); alias != nullptr)
-        {
-          return context.getTypedefType(ElaboratedTypeKeyword::None, std::nullopt, alias);
-        }
+        return found;
       }
 
       for (auto const& base : record.bases())
       {
-        if (auto const* declaration = base.getType()->getAsCXXRecordDecl();
-            declaration != nullptr && declaration->hasDefinition())
+        auto const* parent = base.getType()->isDependentType() ? nullptr : base.getType()->getAsCXXRecordDecl();
+
+        if (parent == nullptr || !parent->hasDefinition())
         {
-          if (auto const type = valueType(*declaration->getDefinition()); !type.isNull())
-          {
-            return type;
-          }
+          continue;
         }
+
+        auto const inherited = iteratorMembers(*parent->getDefinition(), name);
+
+        if (inherited.empty())
+        {
+          continue;
+        }
+
+        if (!found.empty() && found.front() != inherited.front())
+        {
+          return {};
+        }
+
+        found = inherited;
       }
 
-      return {};
+      return found;
     }
 
     // What an iterator refers to, or null for other types.
@@ -86,13 +133,16 @@ namespace clang::tidy::aobus
 
       auto const name = record->getASTContext().DeclarationNames.getCXXOperatorName(OO_Star);
 
-      for (auto const* declaration : record->lookup(name))
+      for (auto const* declaration : iteratorMembers(*record, name))
       {
-        if (auto const* method = dyn_cast<CXXMethodDecl>(declaration); method != nullptr && method->param_empty())
+        if (auto const* method = dyn_cast<CXXMethodDecl>(declaration->getUnderlyingDecl());
+            method != nullptr && method->getNumNonObjectParams() == 0)
         {
-          // The operator can return a proxy.
-          auto const element = valueType(*record);
-          return element.isNull() ? method->getReturnType().getNonReferenceType() : element;
+          // The operator can return a proxy; prefer the iterator's value_type, including an inherited alias.
+          auto const members = iteratorMembers(*record, &record->getASTContext().Idents.get("value_type"));
+          auto const* alias =
+            members.isSingleResult() ? dyn_cast<TypedefNameDecl>(members.front()->getUnderlyingDecl()) : nullptr;
+          return alias != nullptr ? alias->getUnderlyingType() : method->getReturnType().getNonReferenceType();
         }
       }
 
@@ -305,7 +355,7 @@ namespace clang::tidy::aobus
     auto const path = cxxRecordDecl(hasName("::std::filesystem::path"));
     // A template that depends on the text type serves other types too. What does not depend on it is also in the
     // template itself.
-    auto const inSource = unless(isInTemplateInstantiation());
+    auto const inSource = allOf(unless(isInTemplateInstantiation()), unless(isUnevaluatedOperand()));
     finder->addMatcher(
       cxxMemberCallExpr(callee(cxxMethodDecl(hasAnyName("string", "generic_string"), ofClass(path))), inSource)
         .bind("pathStringCall"),
@@ -333,7 +383,7 @@ namespace clang::tidy::aobus
     auto const* call = result.Nodes.getNodeAs<CXXMemberCallExpr>("pathStringCall");
 
     if (call != nullptr && hasCharTemplateArgument(call->getType(), *result.Context) &&
-        _sourceScope.shouldCheck(*result.SourceManager, call->getBeginLoc()))
+        _sourceScope.shouldCheck(*result.SourceManager, call->getExprLoc()))
     {
       diag(call->getBeginLoc(), "std::filesystem::path narrow string conversion has an ambient encoding; %0")
         << _conversionAdvice;

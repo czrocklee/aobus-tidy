@@ -39,13 +39,12 @@ namespace clang::tidy::aobus
       anyOf(initListExpr(), cxxConstructExpr(isListInitialization(), unless(cxxTemporaryObjectExpr())));
     auto const needle =
       expr(unless(braced), anyOf(unless(hasType(hasUnqualifiedDesugaredType(recordType()))), hasType(text)));
-    // Resolve dependent receivers, but never prove an explicit offset or count
-    // from the value of a single template instantiation.
-    auto const find = cxxMemberCallExpr(callee(cxxMethodDecl(hasName("find"), ofClass(stringType))),
-                                        receiver,
-                                        hasArgument(0, algorithm::asWritten(needle)),
-                                        anyOf(hasArgument(1, cxxDefaultArgExpr()), unless(isInTemplateInstantiation())))
-                        .bind("find_call");
+    auto const find =
+      cxxMemberCallExpr(callee(cxxMethodDecl(hasName("find"), ofClass(stringType))),
+                        receiver,
+                        hasArgument(0, algorithm::asWritten(needle)),
+                        optionally(cxxMemberCallExpr(unless(isInTemplateInstantiation())).bind("source")))
+        .bind("find_call");
     finder->addMatcher(
       binaryOperator(anyOf(hasOperatorName("=="), hasOperatorName("!=")),
                      hasOperands(ignoringParenImpCasts(find), ignoringParenImpCasts(integerLiteral(equals(0)))))
@@ -107,6 +106,13 @@ namespace clang::tidy::aobus
       return;
     }
 
+    if (!findCall->getArg(1)->isDefaultArgument())
+    {
+      // Instantiations can confirm a written position and count, but cannot establish them on their own.
+      auto& proven = _explicitArgsProven[root->getOperatorLoc()];
+      proven = proven || result.Nodes.getNodeAs<CXXMemberCallExpr>("source") != nullptr;
+    }
+
     _context = result.Context;
     _findings.push_back({
       .expression = root,
@@ -117,7 +123,14 @@ namespace clang::tidy::aobus
 
   void UseStartsWithCheck::onEndOfTranslationUnit()
   {
+    std::erase_if(_findings,
+                  [this](Finding const& finding)
+                  {
+                    auto const proof = _explicitArgsProven.find(finding.expression->getExprLoc());
+                    return proof != _explicitArgsProven.end() && !proof->second;
+                  });
     reportUnanimous(*this, _context, _findings);
     _findings.clear();
+    _explicitArgsProven.clear();
   }
 } // namespace clang::tidy::aobus

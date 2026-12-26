@@ -6,14 +6,17 @@
 #include "RangeAlgorithms.h"
 #include "analysis/Equivalence.h"
 
+#include <clang/AST/ASTContext.h>
 #include <clang/AST/Decl.h>
 #include <clang/AST/DeclBase.h>
 #include <clang/AST/DeclCXX.h>
 #include <clang/AST/Expr.h>
 #include <clang/AST/ExprCXX.h>
 #include <clang/AST/OperationKinds.h>
+#include <clang/AST/Type.h>
 #include <clang/ASTMatchers/ASTMatchFinder.h>
 #include <clang/ASTMatchers/ASTMatchers.h>
+#include <clang/Basic/IdentifierTable.h>
 #include <clang/Basic/LLVM.h>
 #include <clang/Basic/OperatorKinds.h>
 #include <clang/Basic/SourceLocation.h>
@@ -200,9 +203,28 @@ namespace clang::tidy::aobus::algorithm
     return nullptr;
   }
 
+  bool isEditableComparison(ast_matchers::BoundNodes const& nodes, SourceManager const& sm)
+  {
+    // A sentinel comparison can return a proxy or a reference, but the replacement returns bool by value.
+    auto const* comparison = findComparison(nodes);
+    return comparison->isPRValue() && comparison->getType()->isBooleanType() && isEditable(*comparison, sm);
+  }
+
   bool isMultipassRange(Expr const& range, ASTContext& context)
   {
     return !ast_matchers::match(ast_matchers::expr(multipassRange()), range, context).empty();
+  }
+
+  QualType rangeValueType(QualType range, ASTContext const& context)
+  {
+    if (auto const* array = context.getAsArrayType(range); array != nullptr)
+    {
+      return array->getElementType();
+    }
+
+    auto const* record = range->getAsCXXRecordDecl();
+    auto const* value = record->lookup(&context.Idents.get("value_type")).find_first<TypedefNameDecl>();
+    return value != nullptr ? value->getUnderlyingType() : QualType{};
   }
 
   bool isEndOfSearchRange(ast_matchers::BoundNodes const& nodes, ASTContext const& context)

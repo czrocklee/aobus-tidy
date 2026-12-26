@@ -23,9 +23,8 @@ class Tools:
         # treats as warnings, such as narrowing, and -w those of -Werror below.
         return ["-xc++", "-std=c++23", "-ferror-limit=0", *system]
 
-    def compile(self, path: Path) -> str:
-        """The diagnostics of the compiler."""
-        result = subprocess.run(
+    def compile(self, path: Path) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
             [
                 self.compiler,
                 "-fsyntax-only",
@@ -42,9 +41,6 @@ class Tools:
             capture_output=True,
             timeout=120,
         )
-        if result.returncode not in (0, 1):
-            raise RuntimeError(f"the compiler failed on {path}:\n{result.stderr}")
-        return result.stderr
 
     def emit(self, path: Path) -> list[str]:
         """The LLVM IR of every function and variable, also of unused ones."""
@@ -137,6 +133,7 @@ class Batch(ABC):
 
     alias: str
     suffix = ".cpp"
+    check_group_size = 0
 
     def __init__(self, rng: random.Random, tools: Tools, directory: Path) -> None:
         self.rng = rng
@@ -177,15 +174,25 @@ class Batch(ABC):
     ) -> dict[int, str]:
         """Return the first error of the cases that visibly fail together."""
         places = self.write(stem, cases, edits).places
-        output = self.tools.compile(self.directory / (stem + self.suffix))
+        path = self.directory / (stem + self.suffix)
+        result = self.tools.compile(path)
+        if not result.returncode:
+            return {}
+        failure = RuntimeError(
+            f"the compiler exited with {result.returncode} on {path}:\n{result.stderr}"
+        )
+        if result.returncode != 1 or not cases:
+            raise failure
         unknown = -1
         errors: list[tuple[int, str]] = []
         level = ""
-        for line in output.splitlines():
+        for line in result.stderr.splitlines():
             match = re.match(
                 r"(.+?):(\d+):\d+: (?:fatal )?(error|warning|note): (.*)", line
             )
             if match is None:
+                if "error: " in line:
+                    raise failure
                 continue
             case = places.get((Path(match[1]).name, int(match[2])), unknown)
             if match[3] != "note":
@@ -195,19 +202,25 @@ class Batch(ABC):
             elif match[3] == "note" and level == "error" and errors[-1][0] == unknown:
                 # A note can name the case for an error in a library header.
                 errors[-1] = (case, errors[-1][1])
+        if not errors:
+            raise failure
         failures: dict[int, str] = {}
         for case, message in errors:
-            if case != unknown:
-                failures.setdefault(case, message)
-        if failures or not errors:
+            failures.setdefault(case, message)
+        if unknown in failures:
+            # A broken prelude can also cause errors on the individual case lines.
+            self.compile(stem + "-prelude", [], {})
+            del failures[unknown]
+        if failures:
             return failures
         if len(cases) == 1:
             return {cases[0]: errors[0][1]}
         middle = len(cases) // 2
-        return {
-            **self.compile(stem, cases[:middle], edits),
-            **self.compile(stem, cases[middle:], edits),
-        }
+        failures = self.compile(stem, cases[:middle], edits)
+        failures.update(self.compile(stem, cases[middle:], edits))
+        if not failures:
+            raise failure
+        return failures
 
     def failures(
         self, stem: str, cases: list[int], edits: dict[int, str]
@@ -229,13 +242,15 @@ class Batch(ABC):
         invalid = self.failures("before", cases, {})
         cases = [case for case in cases if case not in invalid]
 
-        places = self.write("before", cases, {}).places
         before = self.directory / ("before" + self.suffix)
         edits = {}
-        for line, messages in self.tools.check(self.alias, before).items():
-            case = places.get((before.name, line))
-            if case is not None and (edit := self.edit(case, messages)):
-                edits[case] = edit
+        size = self.check_group_size or max(1, len(cases))
+        for start in range(0, len(cases), size):
+            places = self.write("before", cases[start : start + size], {}).places
+            for line, messages in self.tools.check(self.alias, before).items():
+                case = places.get((before.name, line))
+                if case is not None and (edit := self.edit(case, messages)):
+                    edits[case] = edit
         wrong = self.failures("after", cases, edits)
         kept = {case: edit for case, edit in edits.items() if case not in wrong}
         wrong |= self.changes(kept)

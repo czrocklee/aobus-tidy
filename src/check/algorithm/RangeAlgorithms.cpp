@@ -3,22 +3,30 @@
 
 #include "RangeAlgorithms.h"
 
+#include "analysis/ClassFinder.h"
 #include "analysis/Declarations.h"
 #include "analysis/Equivalence.h"
+#include "analysis/QualifiedNames.h"
 #include "analysis/SemaQuery.h"
+#include "analysis/ValueTypes.h"
 
 #include <clang/AST/ASTContext.h>
 #include <clang/AST/ASTTypeTraits.h>
 #include <clang/AST/Decl.h>
 #include <clang/AST/DeclBase.h>
 #include <clang/AST/DeclCXX.h>
+#include <clang/AST/DeclTemplate.h>
 #include <clang/AST/Expr.h>
 #include <clang/AST/ExprCXX.h>
+#include <clang/AST/OperationKinds.h>
 #include <clang/AST/Stmt.h>
+#include <clang/AST/Type.h>
 #include <clang/Basic/LLVM.h>
 #include <clang/Basic/SourceLocation.h>
+#include <clang/Basic/SourceManager.h>
 #include <clang/Basic/Specifiers.h>
 #include <clang/Sema/Lookup.h>
+#include <clang/Sema/Ownership.h>
 #include <clang/Sema/Sema.h>
 #include <llvm/ADT/ArrayRef.h>
 #include <llvm/ADT/STLExtras.h>
@@ -42,6 +50,79 @@ namespace clang::tidy::aobus
 
       auto const* record = dyn_cast_or_null<CXXRecordDecl>(declaration);
       return record != nullptr ? query.valueOf(sema.Context.getCanonicalTagType(record)) : nullptr;
+    }
+
+    bool isLibraryOperator(ExprResult operation, CXXRecordDecl const& iterator)
+    {
+      if (!operation.isUsable())
+      {
+        return false;
+      }
+
+      Expr const* expr = operation.get();
+
+      if (auto const* rewritten = dyn_cast<CXXRewrittenBinaryOperator>(expr); rewritten != nullptr)
+      {
+        expr = rewritten->getDecomposedForm().InnerBinOp;
+      }
+
+      auto const* call = dyn_cast<CXXOperatorCallExpr>(expr);
+      auto const* callee = call != nullptr ? call->getDirectCallee() : nullptr;
+
+      if (callee == nullptr || !iterator.getASTContext().getSourceManager().isInSystemHeader(callee->getLocation()))
+      {
+        return false;
+      }
+
+      // ADL can find an element's operator in a third-party system header, not in the iterator's library.
+      auto const* space = iterator.getDeclContext()->getEnclosingNamespaceContext();
+      return isFromStd(*callee) || callee->getDeclContext()->getEnclosingNamespaceContext()->Equals(space);
+    }
+
+    // A custom allocator can distinguish copying a scalar from moving it via its construct overloads.
+    bool isScalarInserter(QualType type, SemaQuery const& query)
+    {
+      auto const [iterator, arguments] = getSpecialization(type.getCanonicalType());
+      auto const argument = typeArgumentAt(arguments, 0);
+
+      if (iterator == nullptr || !iterator->isInStdNamespace() || argument.isNull())
+      {
+        return false;
+      }
+
+      if (iterator->getName() == "ostream_iterator")
+      {
+        return argument->isScalarType();
+      }
+
+      auto* container = argument->getAsCXXRecordDecl();
+
+      if (!iterator->getName().ends_with("insert_iterator") || container == nullptr || !container->isInStdNamespace())
+      {
+        return false;
+      }
+
+      auto const* value = query.lookupQualified(container, "value_type").getAsSingle<TypedefNameDecl>();
+      auto const* allocator = query.lookupQualified(container, "allocator_type").getAsSingle<TypedefNameDecl>();
+      auto const* record = allocator != nullptr ? allocator->getUnderlyingType()->getAsCXXRecordDecl() : nullptr;
+      return value != nullptr && value->getUnderlyingType()->isScalarType() && record != nullptr &&
+             hasQualifiedName(*record, "std::allocator");
+    }
+
+    // A field or a reference-returning method passes a reference where the lambda returned a copy.
+    // Resolve *out on the algorithm's lvalue, including non-member operators found by ADL.
+    bool acceptsReference(Expr const& output, Sema& sema, SemaQuery const& query)
+    {
+      auto* iterator = query.valueOf(sema.Context.getLValueReferenceType(output.getType()));
+      auto const target = sema.BuildUnaryOp(nullptr, output.getExprLoc(), UO_Deref, iterator);
+
+      if (!target.isUsable() || !target.get()->isLValue())
+      {
+        return false;
+      }
+
+      auto const type = target.get()->getType();
+      return type->isScalarType() || isScalarInserter(type, query);
     }
 
     // The call of a function named end() in the body of a function that only forwards to it.
@@ -139,7 +220,99 @@ namespace clang::tidy::aobus
              : Equivalence::Different;
   }
 
-  bool acceptsProjection(CallExpr const& call, Expr const& lambda, ValueDecl const& member, ProjectionForm form)
+  QualType countElementType(Expr const& range, ASTContext const& context)
+  {
+    if (auto const* array = context.getAsArrayType(range.getType()); array != nullptr)
+    {
+      return array->getElementType();
+    }
+
+    auto* sema = semaFor(context);
+
+    if (sema == nullptr || range.isTypeDependent())
+    {
+      return {};
+    }
+
+    auto const query = SemaQuery{*sema, DynTypedNode::create(range)};
+    auto* record = range.getType()->getAsCXXRecordDecl();
+
+    // A library iterator can return int& by dereferencing a user-defined allocator pointer.
+    for (auto const* name : {"pointer", "const_pointer"})
+    {
+      auto const* alias = query.lookupQualified(record, name).getAsSingle<TypedefNameDecl>();
+
+      if (alias != nullptr && !alias->getUnderlyingType()->isPointerType())
+      {
+        return {};
+      }
+    }
+
+    auto* begin = rangesObject(*sema, query, "begin");
+    auto* object = query.valueOf(context.getLValueReferenceType(range.getType()));
+    auto const location = range.getExprLoc();
+    auto const first = begin != nullptr ? sema->BuildCallExpr(nullptr, begin, location, object, location) : ExprError();
+
+    if (!first.isUsable() || query.hasFailed())
+    {
+      return {};
+    }
+
+    auto const type = first.get()->getType();
+
+    if (type->isPointerType())
+    {
+      return type->getPointeeType();
+    }
+
+    auto const* iteratorClass = type->getAsCXXRecordDecl();
+
+    if (iteratorClass == nullptr)
+    {
+      return {};
+    }
+
+    // Algorithms dereference a named iterator. Its result need not be the container's value_type.
+    auto* iterator = query.valueOf(context.getLValueReferenceType(type));
+    auto const read = sema->BuildUnaryOp(nullptr, location, UO_Deref, iterator);
+
+    // In the supported standard containers, begin and end have the same iterator type.
+    if (!isLibraryOperator(read, *iteratorClass) ||
+        !isLibraryOperator(sema->BuildUnaryOp(nullptr, location, UO_PreInc, iterator), *iteratorClass) ||
+        !isLibraryOperator(sema->BuildBinOp(nullptr, location, BO_NE, iterator, iterator), *iteratorClass) ||
+        !isLibraryOperator(sema->BuildBinOp(nullptr, location, BO_EQ, iterator, iterator), *iteratorClass))
+    {
+      return {};
+    }
+
+    return query.hasFailed() ? QualType{} : read.get()->getType();
+  }
+
+  bool acceptsExtremum(Expr const& range, ArrayRef<Expr const*> callables, StringRef name, ASTContext const& context)
+  {
+    auto* sema = semaFor(context);
+
+    if (sema == nullptr)
+    {
+      return false;
+    }
+
+    auto query = SemaQuery{*sema, DynTypedNode::create(range)};
+    auto* algorithm = rangesObject(*sema, query, name);
+    auto* argument = query.writtenArgument(range);
+    auto optArguments = query.writtenArguments(callables);
+
+    if (algorithm == nullptr || argument == nullptr || !optArguments)
+    {
+      return false;
+    }
+
+    optArguments->insert(optArguments->begin(), argument);
+    auto const location = range.getExprLoc();
+    return sema->BuildCallExpr(nullptr, algorithm, location, *optArguments, location).isUsable() && !query.hasFailed();
+  }
+
+  bool acceptsProjection(CallExpr const& call, LambdaExpr const& lambda, ValueDecl const& member, ProjectionForm form)
   {
     auto const& context = member.getASTContext();
     auto* sema = semaFor(context);
@@ -151,6 +324,19 @@ namespace clang::tidy::aobus
     }
 
     auto query = SemaQuery{*sema, DynTypedNode::create(call)};
+
+    // A derived class must use &Derived::member for protected access. That name can hide the selected base member.
+    if (member.getAccess() == AS_protected)
+    {
+      auto* element = lambda.getCallOperator()->getParamDecl(0)->getType().getNonReferenceType()->getAsCXXRecordDecl();
+      auto const found = query.lookupQualified(element, member.getDeclName(), lambda.getBeginLoc());
+
+      if (!found.isSingleResult() || !declaresSameEntity(found.getFoundDecl(), &member))
+      {
+        return false;
+      }
+    }
+
     auto const given = ArrayRef{call.getArgs(), call.getNumArgs()}.take_until(
       [&lambda](Expr const* argument) { return argument->IgnoreUnlessSpelledInSource() == &lambda; });
     auto optArguments = query.writtenArguments(given);
@@ -163,6 +349,15 @@ namespace clang::tidy::aobus
     if (form == ProjectionForm::Ordering)
     {
       optArguments->push_back(rangesObject(*sema, query, "less"));
+    }
+    else if (form == ProjectionForm::Transform)
+    {
+      if (auto const* method = dyn_cast<CXXMethodDecl>(&member);
+          (method == nullptr || method->getReturnType()->isReferenceType()) &&
+          !acceptsReference(*given.back(), *sema, query))
+      {
+        return false;
+      }
     }
 
     optArguments->push_back(query.valueOf(context.getMemberPointerType(member.getType(), std::nullopt, record)));

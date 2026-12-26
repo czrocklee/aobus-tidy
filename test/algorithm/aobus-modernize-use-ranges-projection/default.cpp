@@ -6,6 +6,7 @@
 #include <functional>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -15,6 +16,7 @@ struct Item
   int id;
   int rank;
   bool flag : 1;
+  bool active;
   bool valid() const { return id > 0; }
   bool matches() const;
   bool matches(int) const;
@@ -39,8 +41,8 @@ struct Derived : Base
 using Rows = Derived[1];
 constexpr Rows rows{};
 static_assert(!std::ranges::any_of(rows, [](Derived const& item) { return item.Base::enabled(); }));
-static_assert(std::ranges::any_of(rows, std::identity{}, &Base::enabled));
-// warn: use a projection instead of a single-argument lambda
+static_assert(std::ranges::any_of(rows, &Base::enabled));
+// warn: use a member pointer as the predicate instead of a lambda
 static_assert(std::ranges::any_of(rows, [](Derived const& item) { return item.enabled(); }));
 
 void overloaded(Derived (&items)[2])
@@ -70,13 +72,13 @@ struct Sources
 void converted(std::vector<Source>& input, Item (&items)[2], Sources sources, std::map<int, Item> const& entries)
 {
   std::vector<int> ids;
-  // warn: use a projection instead of a single-argument lambda
+  // warn: use a member pointer as the predicate instead of a lambda
   (void)std::ranges::any_of(entries, [](std::map<int, Item>::value_type const& entry) { return entry.first; });
   (void)std::ranges::any_of(sources, [](Item const& item) { return item.valid(); });
   (void)std::ranges::any_of(input, [](Item const& item) { return item.valid(); });
   std::ranges::transform(input, std::back_inserter(ids), [](Item const& item) { return item.id; });
   std::ranges::sort(input, [](Item const& a, Item const& b) { return a.id < b.id; });
-  // warn: use a projection instead of a single-argument lambda
+  // warn: use a member pointer as the predicate instead of a lambda
   (void)std::ranges::any_of(items, [](Item const& item) { return item.valid(); });
   std::ranges::sort(items, [](Item const& a, Ranked const& b) { return a.id < b.id; });
   // warn: use std::ranges::less with a projection instead of a double-argument lambda
@@ -94,12 +96,21 @@ void libraryMethods(std::vector<std::string>& names, std::vector<std::chrono::se
 void test(std::vector<Item>& v)
 {
   std::vector<int> ids;
-  // warn: use a projection instead of a single-argument lambda
+  // warn: use a member pointer as the predicate instead of a lambda
   (void)std::ranges::any_of(v, [](Item const& item) { return item.valid(); });
-  // warn: use a projection instead of a single-argument lambda
+  // warn at []: use a member pointer as the predicate instead of a lambda$
+  (void)std::ranges::all_of(v, [](Item const& item) { return item.valid(); });
+  // warn: use a member pointer as the predicate instead of a lambda
+  (void)std::ranges::count_if(v, [](Item const& item) { return item.active; });
+  // warn at []: use a member pointer as the transform operation instead of a lambda$
   std::ranges::transform(v, std::back_inserter(ids), [](Item const& item) { return item.id; });
   // warn: use std::ranges::less with a projection instead of a double-argument lambda
   std::ranges::sort(v, [](Item const& a, Item const& b) { return a.id < b.id; });
+
+  (void)std::ranges::all_of(v, &Item::valid);
+  (void)std::ranges::count_if(v, &Item::active);
+  std::ranges::transform(v, std::back_inserter(ids), &Item::id);
+  std::ranges::sort(v, std::ranges::less{}, &Item::id);
 
   (void)std::ranges::any_of(v,
                             [](Item const& item)
@@ -130,7 +141,7 @@ public:
     // std::ranges cannot use the private base.
     return std::ranges::any_of(accounts, [](Account const& account) { return account.id; }) ||
            std::ranges::any_of(accounts, [](Account const& account) { return account.valid(); }) ||
-           // warn: use a projection instead of a single-argument lambda
+           // warn: use a member pointer as the predicate instead of a lambda
            std::ranges::any_of(accounts, [](Account const& account) { return account.open; });
   }
 
@@ -156,13 +167,13 @@ void inherited(Both (&both)[2], Counted (&counted)[2])
 {
   (void)std::ranges::any_of(both, [](Both const& both) { return both.Left::id; });
   std::ranges::sort(both, [](Both const& a, Both const& b) { return a.Left::id < b.Right::id; });
-  // warn: use a projection instead of a single-argument lambda
+  // warn: use a member pointer as the predicate instead of a lambda
   (void)std::ranges::any_of(counted, [](Counted const& item) { return item.Left::id; });
   // warn: use std::ranges::less with a projection instead of a double-argument lambda
   std::ranges::sort(counted, [](Counted const& a, Counted const& b) { return a.id < b.id; });
 }
 
-// A projection would bind a reference to a misaligned field.
+// Invoking a member pointer would bind a reference to a misaligned field.
 struct [[gnu::packed]] Packet
 {
   char tag;
@@ -188,7 +199,7 @@ void packed(Packet (&packets)[2], Mixed (&mixed)[2], Frame (&frames)[2])
   (void)std::ranges::any_of(mixed, [](Mixed const& item) { return item.size; });
   (void)std::ranges::any_of(frames, [](Frame const& frame) { return frame.size; });
   std::ranges::sort(frames, [](Frame const& a, Frame const& b) { return a.size < b.size; });
-  // warn: use a projection instead of a single-argument lambda
+  // warn: use a member pointer as the predicate instead of a lambda
   (void)std::ranges::any_of(mixed, [](Mixed const& item) { return item.count; });
 }
 
@@ -210,7 +221,7 @@ static_assert(anySet());
 #define CHECK(condition) static_cast<void>((condition) ? 0 : 1)
 void macros(std::vector<Item>& v)
 {
-  // warn: use a projection instead of a single-argument lambda
+  // warn: use a member pointer as the predicate instead of a lambda
   CHECK(std::ranges::any_of(v, [](Item const& item) { return item.valid(); }));
 }
 
@@ -246,14 +257,15 @@ void outputs(std::vector<Row> const& rows, Sink* sinks, int* numbers, std::vecto
   std::ranges::transform(rows, sinks, [](Row const& row) { return row.reference(); });
   std::ranges::transform(rows, all.begin(), [](Row const& row) { return row.value; });
   std::ranges::transform(rows, std::back_inserter(all), [](Row const& row) { return row.value; });
-  // warn: use a projection instead of a single-argument lambda
+  // warn: use a member pointer as the transform operation instead of a lambda
   std::ranges::transform(rows, sinks, [](Row const& row) { return row.computed(); });
-  // warn: use a projection instead of a single-argument lambda
+  // warn: use a member pointer as the transform operation instead of a lambda
   std::ranges::transform(rows, numbers, [](Row const& row) { return row.value; });
-  // warn: use a projection instead of a single-argument lambda
+  // warn: use a member pointer as the transform operation instead of a lambda
   std::ranges::transform(rows, numbers, [](Row const& row) { return row.reference(); });
-  // warn: use a projection instead of a single-argument lambda
+  // warn: use a member pointer as the transform operation instead of a lambda
   std::ranges::transform(rows, std::back_inserter(totals), [](Row const& row) { return row.value; });
+  std::ranges::transform(rows, sinks, &Row::computed);
 }
 
 // The constness of the iterator selects the operator that the algorithm calls.
@@ -276,8 +288,115 @@ struct Consistent
 void overloadedOutputs(std::vector<Row> const& rows)
 {
   std::ranges::transform(rows, Selecting{}, [](Row const& row) { return row.value; });
-  // warn: use a projection instead of a single-argument lambda
+  // warn: use a member pointer as the transform operation instead of a lambda
   std::ranges::transform(rows, Consistent{}, [](Row const& row) { return row.value; });
+}
+
+struct Probe
+{
+  bool flag;
+  bool checked() const noexcept { return flag; }
+  bool mayThrow() const;
+};
+
+void effects(Probe (&input)[1])
+{
+  (void)std::ranges::all_of(input, [](Probe const volatile& row) { return row.flag; });
+  std::ranges::sort(input, [](Probe const volatile& a, Probe const& b) { return a.flag < b.flag; });
+  (void)std::ranges::all_of(input, [](Probe const& row) noexcept { return row.mayThrow(); });
+  // warn: use a member pointer as the predicate
+  (void)std::ranges::all_of(input, [](Probe const& row) noexcept { return row.checked(); });
+  // warn: use a member pointer as the predicate
+  (void)std::ranges::all_of(input, [](Probe const& row) { return row.mayThrow(); });
+}
+
+struct Answer
+{
+  constexpr operator bool() && { return true; }
+  constexpr operator bool() const && { return false; }
+};
+struct SourceRow
+{
+  constexpr Answer const probe() const { return {}; }
+  constexpr Answer normal() const { return {}; }
+};
+constexpr SourceRow sources[1]{};
+static_assert(std::ranges::all_of(sources, [](SourceRow const& row) { return row.probe(); }));
+static_assert(!std::ranges::all_of(sources, &SourceRow::probe));
+// warn: use a member pointer as the predicate
+static_assert(std::ranges::all_of(sources, [](SourceRow const& row) { return row.normal(); }));
+
+struct AnswerSink
+{
+  bool fromConst = false;
+  constexpr void operator=(Answer const&) { fromConst = true; }
+  constexpr void operator=(Answer&&) { fromConst = false; }
+};
+constexpr bool changesResult()
+{
+  AnswerSink first[1]{}, second[1]{};
+  std::ranges::transform(sources, first, [](SourceRow const& row) { return row.probe(); });
+  std::ranges::transform(sources, second, &SourceRow::probe);
+  return !first[0].fromConst && second[0].fromConst;
+}
+static_assert(changesResult());
+
+struct Parent
+{
+protected:
+  bool active = false;
+  constexpr bool test() const { return false; }
+  bool visible = true;
+};
+struct Child : Parent
+{
+  bool active = true;
+  constexpr bool test() const { return true; }
+  static constexpr bool check()
+  {
+    Child children[1]{};
+    bool a = std::ranges::all_of(children, [](Child const& row) { return row.Parent::active; });
+    bool b = std::ranges::all_of(children, [](Child const& row) { return row.Parent::test(); });
+    std::ranges::sort(children, [](Child const& a, Child const& b) { return a.Parent::active < b.Parent::active; });
+    // warn: use a member pointer as the predicate
+    bool c = std::ranges::all_of(children, [](Child const& row) { return row.visible; });
+    return !a && !b && c && std::ranges::all_of(children, &Child::active) && std::ranges::all_of(children, &Child::test);
+  }
+};
+static_assert(Child::check());
+
+struct Indirect
+{
+  Sink* position;
+  using difference_type = std::ptrdiff_t;
+  int& operator*() const;
+  friend constexpr Sink& operator*(Indirect& it) { return *it.position; }
+  friend constexpr Sink& operator*(Indirect&& it) { return *it.position; }
+  constexpr Indirect& operator++() { ++position; return *this; }
+  constexpr Indirect operator++(int) { auto old = *this; ++*this; return old; }
+};
+static_assert(std::is_same_v<std::iter_reference_t<Indirect>, Sink&>);
+constexpr bool changesAssignment()
+{
+  Row rows[1]{{7}};
+  Sink first[1]{}, second[1]{};
+  std::ranges::transform(rows, Indirect{first}, [](Row const& row) { return row.value; });
+  std::ranges::transform(rows, Indirect{second}, &Row::value);
+  return first[0].copied && !second[0].copied;
+}
+static_assert(changesAssignment());
+
+template<class T> struct CountingAllocator : std::allocator<T>
+{
+  static inline int copies = 0;
+  void construct(T* dest, T const& src) { ++copies; std::construct_at(dest, src); }
+  void construct(T* dest, T&& src) { std::construct_at(dest, std::move(src)); }
+};
+void customOutput(Row (&rows)[1], std::vector<int, CountingAllocator<int>>& output)
+{
+  std::ranges::transform(rows, std::back_inserter(output), [](Row const& row) { return row.value; });
+  // warn: use a member pointer as the transform operation
+  std::ranges::transform(rows, std::back_inserter(output), [](Row const& row) { return row.computed(); });
 }
 
 // std::ranges::less needs all comparisons.

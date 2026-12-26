@@ -5,16 +5,14 @@
 
 #include <clang/Basic/SourceLocation.h>
 #include <clang/Sema/ExternalSemaSource.h>
+#include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/SmallPtrSet.h>
-#include <llvm/ADT/StringSet.h>
-
-#include <string>
-#include <vector>
 
 namespace clang
 {
   class CXXRecordDecl;
   class Decl;
+  class FileEntry;
   class Sema;
   class TagDecl;
   class ValueDecl;
@@ -22,6 +20,8 @@ namespace clang
 
 namespace clang::tidy::aobus
 {
+  struct FileReplacement;
+
   /// Finds code that compiles with an incomplete class, but can mean something else then. A constraint, a type trait or
   /// overload resolution does not fail for such a class. It quietly takes another way.
   ///
@@ -33,40 +33,33 @@ namespace clang::tidy::aobus
   class CompletenessWatcher final : public ExternalSemaSource
   {
   public:
-    explicit CompletenessWatcher(Sema& sema)
-      : _sema{sema}
+    CompletenessWatcher(Sema& sema, FileEntry const& file, FileReplacement const& replacement)
+      : _sema{sema}, _file{file}, _replacement{replacement}
     {
     }
 
-    /// Watches the incomplete classes that the declaration declares, if it stands in one of the files.
-    void watch(Decl const& declaration, llvm::StringSet<> const& files);
+    /// Watches classes introduced by the generated forward declarations, including later redeclarations.
+    void watch(Decl const& declaration);
 
     /// Completes the questions at the end of a valid translation unit. This instantiates what the main file names for a
     /// watched class, but only its users would instantiate.
     void finish();
 
-    /// A sentence for each class whose definition matters.
-    std::vector<std::string> describeQuestions() const;
+    bool hasQuestions() const { return !_triggers.empty(); }
 
     void CompleteType(TagDecl* tag) override;
 
   private:
-    struct Question final
-    {
-      CXXRecordDecl const* record = nullptr;
-      // The code that makes Clang ask, if a comparison would show another choice there.
-      SourceLocation trigger;
-
-      bool operator==(Question const&) const = default;
-    };
-
     bool isWatched(CXXRecordDecl const& record) const;
     bool containsWatchedClass(ValueDecl const& declaration) const;
     void instantiate(ValueDecl& declaration, SourceLocation location);
 
     Sema& _sema;
+    FileEntry const& _file;
+    FileReplacement const& _replacement;
     llvm::SmallPtrSet<CXXRecordDecl const*, 8> _classes;
-    std::vector<Question> _questions;
+    // Questions at the same location are covered by the same snapshot comparison, regardless of the class.
+    llvm::DenseSet<SourceLocation> _triggers;
     bool _isAskingForUsers = false;
   };
 } // namespace clang::tidy::aobus

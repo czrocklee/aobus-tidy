@@ -8,21 +8,45 @@
 #include <clang/Basic/LLVM.h>
 #include <clang/Basic/SourceLocation.h>
 #include <clang/Basic/SourceManager.h>
+#include <clang/Basic/TokenKinds.h>
 #include <clang/Lex/MacroArgs.h>
 #include <clang/Lex/MacroInfo.h>
 #include <clang/Lex/PPCallbacks.h>
 #include <clang/Lex/Preprocessor.h>
 #include <clang/Lex/Token.h>
 #include <llvm/ADT/ArrayRef.h>
-#include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/STLExtras.h>
+#include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/SmallVector.h>
+#include <llvm/ADT/StringRef.h>
 
-#include <cstddef>
 #include <memory>
 
 namespace clang::tidy::aobus
 {
+  namespace
+  {
+    // Extra tokens ignored by the preprocessor would become ordinary code after the declaration.
+    bool isDirectiveEnd(StringRef rest)
+    {
+      auto tail = rest.take_front(rest.find_first_of("\r\n")).trim();
+
+      while (tail.consume_front("/*"))
+      {
+        auto const end = tail.find("*/");
+
+        if (end == StringRef::npos)
+        {
+          return false;
+        }
+
+        tail = tail.drop_front(end + 2).ltrim();
+      }
+
+      return tail.empty() || (tail.starts_with("//") && !tail.ends_with('\\') && !tail.ends_with(R"(??/)"));
+    }
+  } // namespace
+
   class IncludeGraph::Observer final : public PPCallbacks
   {
   public:
@@ -32,20 +56,34 @@ namespace clang::tidy::aobus
     }
 
     void InclusionDirective(SourceLocation hash,
-                            Token const& /*token*/,
-                            StringRef /*name*/,
-                            bool /*isAngled*/,
-                            CharSourceRange /*range*/,
+                            Token const& token,
+                            StringRef name,
+                            bool isAngled,
+                            CharSourceRange range,
                             OptionalFileEntryRef file,
                             StringRef /*searchPath*/,
                             StringRef /*relativePath*/,
-                            Module const* /*suggestedModule*/,
-                            bool /*wasModuleImported*/,
+                            Module const* suggestedModule,
+                            bool wasModuleImported,
                             SrcMgr::CharacteristicKind /*kind*/) override
     {
-      if (file)
+      if (!file)
       {
-        _graph._includes[fileOf(hash)].insert(&file->getFileEntry());
+        return;
+      }
+
+      auto const* provider = &file->getFileEntry();
+      _graph._includes[fileOf(hash)].insert(provider);
+
+      if (_sources.isWrittenInMainFile(hash))
+      {
+        // Count even unsupported directives and includes skipped by a header guard.
+        auto const [entry, first] = _graph._directIncludes.try_emplace(provider);
+        auto const* directive = token.getIdentifierInfo();
+        entry->second = first && directive != nullptr && directive->getPPKeywordID() == tok::pp_include &&
+                            suggestedModule == nullptr && !wasModuleImported
+                          ? directiveRange(hash, name, isAngled, range)
+                          : CharSourceRange{};
       }
     }
 
@@ -84,6 +122,30 @@ namespace clang::tidy::aobus
     }
 
   private:
+    CharSourceRange directiveRange(SourceLocation hash, StringRef name, bool isAngled, CharSourceRange range) const
+    {
+      if (range.isInvalid() || range.isTokenRange() || range.getBegin().isMacroID() || range.getEnd().isMacroID() ||
+          !_sources.isWrittenInMainFile(range.getBegin()) || !_sources.isWrittenInMainFile(range.getEnd()))
+      {
+        return {};
+      }
+
+      auto const buffer = _sources.getBufferData(_sources.getMainFileID());
+      auto const begin = _sources.getFileOffset(range.getBegin());
+      auto const end = _sources.getFileOffset(range.getEnd());
+      auto spelling = buffer.slice(begin, end);
+
+      // Keep the line numbers of code after the replacement, including uses of __LINE__.
+      if (buffer.slice(_sources.getFileOffset(hash), end).find_first_of("\r\n") != StringRef::npos ||
+          !spelling.consume_front(isAngled ? "<" : "\"") || !spelling.consume_back(isAngled ? ">" : "\"") ||
+          spelling != name || !isDirectiveEnd(buffer.drop_front(end)))
+      {
+        return {};
+      }
+
+      return CharSourceRange::getCharRange(hash, range.getEnd());
+    }
+
     FileEntry const* fileOf(SourceLocation location) const
     {
       return _sources.getFileEntryForID(_sources.getFileID(_sources.getExpansionLoc(location)));
@@ -134,6 +196,7 @@ namespace clang::tidy::aobus
   void IncludeGraph::clear()
   {
     _includes.clear();
+    _directIncludes.clear();
     _needs.clear();
     _conditions.clear();
   }
@@ -143,22 +206,22 @@ namespace clang::tidy::aobus
     _needs.push_back({.user = user, .providers = providers.vec()});
   }
 
-  bool IncludeGraph::hasInclude(FileEntry const* includer, FileEntry const* file) const
+  CharSourceRange IncludeGraph::directInclude(FileEntry const* provider) const
   {
-    auto const found = _includes.find(includer);
-    return found != _includes.end() && found->second.contains(file);
+    return _directIncludes.lookup(provider);
   }
 
-  IncludeGraph::FileSet IncludeGraph::findIncluded(FileEntry const* file, ArrayRef<FileEntry const*> omitted) const
+  bool IncludeGraph::isNeeded(FileEntry const* mainFile, FileEntry const* provider) const
   {
-    auto files = FileSet{};
-    auto pending = SmallVector<FileEntry const*, 32>{file};
+    auto available = llvm::SmallPtrSet<FileEntry const*, 32>{};
+    // The command line can include files, too.
+    auto pending = SmallVector<FileEntry const*, 32>{mainFile, nullptr};
 
     while (!pending.empty())
     {
       auto const* next = pending.pop_back_val();
 
-      if (llvm::is_contained(omitted, next) || !files.insert(next).second)
+      if (next == provider || !available.insert(next).second)
       {
         continue;
       }
@@ -169,66 +232,10 @@ namespace clang::tidy::aobus
       }
     }
 
-    return files;
-  }
-
-  void IncludeGraph::removeNeeded(FileEntry const* mainFile, SmallVectorImpl<FileEntry const*>& files) const
-  {
-    auto needs = _needs;
-
-    for (auto const& [macro, conditions] : _conditions)
-    {
-      llvm::append_range(needs, conditions);
-    }
-
-    auto supplied = llvm::DenseMap<FileEntry const*, FileSet>{};
-
-    for (auto const* file : files)
-    {
-      supplied.try_emplace(file, findIncluded(file, {}));
-    }
-
-    while (!files.empty())
-    {
-      auto available = findIncluded(mainFile, files);
-      // The command line can include files, too.
-      available.insert_range(findIncluded(nullptr, files));
-
-      // A need that only one file can meet decides first. Another need might then have a provider.
-      auto const* needed = files.end();
-      auto fewest = files.size() + 1;
-
-      for (auto const& [user, providers] : needs)
-      {
-        auto const isAvailable = [&](FileEntry const* provider) { return available.contains(provider); };
-
-        if (!isAvailable(user) || llvm::any_of(providers, isAvailable))
-        {
-          continue;
-        }
-
-        auto const canMeet = [&](FileEntry const* file)
-        {
-          auto const& all = supplied.find(file)->second;
-          return llvm::any_of(providers, [&](FileEntry const* provider) { return all.contains(provider); });
-        };
-
-        if (auto const count = static_cast<std::size_t>(llvm::count_if(files, canMeet)); count != 0)
-        {
-          if (auto const* first = llvm::find_if(files, canMeet); count < fewest || (count == fewest && first < needed))
-          {
-            needed = first;
-            fewest = count;
-          }
-        }
-      }
-
-      if (needed == files.end())
-      {
-        return;
-      }
-
-      files.erase(needed);
-    }
+    auto const isAvailable = [&](FileEntry const* file) { return available.contains(file); };
+    auto const isMissing = [&](Need const& need)
+    { return isAvailable(need.user) && llvm::none_of(need.providers, isAvailable); };
+    return llvm::any_of(_needs, isMissing) ||
+           llvm::any_of(_conditions, [&](auto const& entry) { return llvm::any_of(entry.second, isMissing); });
   }
 } // namespace clang::tidy::aobus

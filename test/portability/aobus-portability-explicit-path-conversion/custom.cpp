@@ -188,6 +188,12 @@ struct DerivedIterator : ProxyIterator<char>
   DerivedIterator operator++(int);
   Proxy<char> operator*() const;
 };
+struct InheritedIterator : ProxyIterator<char>
+{
+  InheritedIterator& operator++();
+  InheritedIterator operator++(int);
+};
+static_assert(std::input_iterator<InheritedIterator>);
 void proxies(char const* text, char8_t const* utf8)
 {
   using File = std::filesystem::path;
@@ -195,6 +201,8 @@ void proxies(char const* text, char8_t const* utf8)
   (void)File{ProxyIterator<char>{text}, ProxyIterator<char>{text}};
   // warn: construction from narrow text has an ambient encoding; use decode_filename()
   (void)File{DerivedIterator{text}, DerivedIterator{text}};
+  // warn: construction from narrow text has an ambient encoding; use decode_filename()
+  (void)File{InheritedIterator{text}, InheritedIterator{text}};
   (void)File{ProxyIterator<char8_t>{utf8}, ProxyIterator<char8_t>{utf8}};
 }
 

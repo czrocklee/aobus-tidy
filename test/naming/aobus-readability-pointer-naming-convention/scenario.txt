@@ -11,3 +11,55 @@ std::unique_ptr<int> file_;
 // warn: raw pointer variable 'rawPtr_' must not use the 'Ptr_' suffix
 int* rawPtr_ = nullptr;
 int* raw_ = nullptr;
+
+=== type_names_are_anchored_in_both_declarations_and_initializers
+option: ManagedPointerTypes=Owner;lib::Handle;::lib::v1::Token
+--- main.cpp
+template<class> struct Owner {};
+namespace lib { inline namespace v1 {
+  template<class> struct Owner {};
+  template<class> struct Handle {};
+  template<class> struct Token {};
+}}
+namespace outer::lib { template<class> struct Handle {}; }
+template<class T> lib::Handle<T> const& get();
+template<class T> outer::lib::Handle<T> const& getNested();
+// warn: managed pointer variable 'global' should end with 'Ptr'
+Owner<int> global;
+lib::Owner<int> unrelated;
+// warn: managed pointer variable 'handle' should end with 'Ptr'
+lib::Handle<int> handle;
+outer::lib::Handle<int> nested;
+// warn: managed pointer variable 'token' should end with 'Ptr'
+lib::Token<int> token;
+template<class T> void make() {
+  // warn: managed pointer variable 'globalAuto' should end with 'Ptr'
+  auto globalAuto = Owner<T>{};
+  auto unrelatedAuto = lib::Owner<T>{};
+  // warn: managed pointer variable 'handleAuto' should end with 'Ptr'
+  auto handleAuto = lib::Handle<T>{};
+  auto nestedAuto = outer::lib::Handle<T>{};
+  // warn: managed pointer variable 'borrowed' should end with 'Ptr'
+  auto const& borrowed = ::get<T>();
+  auto const& otherBorrowed = ::getNested<T>();
+  // warn: managed pointer variable 'tokenAuto' should end with 'Ptr'
+  auto tokenAuto = lib::Token<T>{};
+}
+
+=== standard_factory_with_an_explicit_inline_namespace
+option: ManagedPointerTypes=::std::abi::unique_ptr
+--- memory
+namespace std { inline namespace abi {
+  template<class T> struct unique_ptr {};
+  template<class T> struct shared_ptr {};
+  template<class T> struct result { using type = unique_ptr<T>; };
+  template<class T> typename result<T>::type make_unique();
+  template<class T> shared_ptr<T> make_shared();
+}}
+--- main.cpp
+#include "memory"
+template<class T> void open() {
+  // warn: managed pointer variable 'created' should end with 'Ptr'
+  auto created = std::make_unique<T>();
+  auto other = std::make_shared<T>();
+}

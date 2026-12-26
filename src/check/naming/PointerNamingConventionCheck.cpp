@@ -5,16 +5,23 @@
 
 #include "FunctionNaming.h"
 #include "analysis/Declarations.h"
+#include "analysis/LookupIndex.h"
 #include "analysis/QualifiedNames.h"
 
 #include <clang-tidy/ClangTidyCheck.h>
 #include <clang-tidy/ClangTidyDiagnosticConsumer.h>
 #include <clang-tidy/ClangTidyOptions.h>
 #include <clang-tidy/utils/OptionsUtils.h>
+#include <clang/AST/ASTContext.h>
 #include <clang/AST/Decl.h>
+#include <clang/AST/DeclBase.h>
+#include <clang/AST/DeclTemplate.h>
+#include <clang/AST/DeclarationName.h>
 #include <clang/AST/Expr.h>
+#include <clang/AST/Type.h>
 #include <clang/ASTMatchers/ASTMatchFinder.h>
 #include <clang/ASTMatchers/ASTMatchers.h>
+#include <clang/ASTMatchers/ASTMatchersMacros.h>
 #include <clang/Basic/LLVM.h>
 #include <clang/Basic/SourceManager.h>
 #include <llvm/ADT/STLExtras.h>
@@ -30,19 +37,35 @@ namespace clang::tidy::aobus
 {
   namespace
   {
+    // NOLINTNEXTLINE(readability-identifier-naming) -- AST_MATCHER_P uses one name for a parameter and a private field.
+    AST_MATCHER_P(QualType, isManagedType, ArrayRef<StringRef>, names)
+    {
+      return !function_naming::matchedTypeName(Node.getNonReferenceType(), names).empty();
+    }
+
     // Returns the type that a standard factory creates, although its declared result depends on the arguments.
-    StringRef createdPointer(FunctionDecl const& function)
+    ClassTemplateDecl const* createdPointer(FunctionDecl const& function)
     {
       if (function.getIdentifier() == nullptr || !function.isInStdNamespace())
       {
-        return {};
+        return nullptr;
       }
 
-      return llvm::StringSwitch<StringRef>{function.getName()}
-        .Cases({"make_unique", "make_unique_for_overwrite"}, "std::unique_ptr")
-        .Cases({"make_shared", "make_shared_for_overwrite", "allocate_shared", "allocate_shared_for_overwrite"},
-               "std::shared_ptr")
-        .Default({});
+      auto const name =
+        llvm::StringSwitch<StringRef>{function.getName()}
+          .Cases({"make_unique", "make_unique_for_overwrite"}, "unique_ptr")
+          .Cases({"make_shared", "make_shared_for_overwrite", "allocate_shared", "allocate_shared_for_overwrite"},
+                 "shared_ptr")
+          .Default({});
+
+      if (name.empty())
+      {
+        return nullptr;
+      }
+
+      auto& context = function.getASTContext();
+      auto const found = lookupInStd(&context.Idents.get(name), context);
+      return found.isSingleResult() ? dyn_cast<ClassTemplateDecl>(found.front()) : nullptr;
     }
   } // namespace
 
@@ -81,10 +104,7 @@ namespace clang::tidy::aobus
 
     if (!_managedPointerTypes.empty())
     {
-      auto const managedType = qualType(
-        hasDeclaration(namedDecl(anyOf(cxxRecordDecl(), classTemplateDecl()), hasAnyName(_managedPointerTypes))));
-      auto const managed = qualType(hasCanonicalType(managedType));
-      addMatcher(qualType(anyOf(managed, references(managed))), "managed");
+      addMatcher(isManagedType(_managedPointerTypes), "managed");
 
       // In a template, the type of auto is not known, but the initializer or the called function can fix it.
       finder->addMatcher(varDecl(hasType(qualType(anyOf(autoType(), references(autoType())))),
@@ -109,14 +129,19 @@ namespace clang::tidy::aobus
     auto const candidates =
       call != nullptr ? function_naming::callCandidates(*call) : function_naming::CallCandidates{};
     return !candidates.hasOpenCandidates && !candidates.functions.empty() &&
-           llvm::all_of(
-             candidates.functions,
-             [this](FunctionDecl const* function)
-             {
-               auto const created = createdPointer(*function);
-               return !function_naming::matchedTypeName(function->getReturnType(), _managedPointerTypes).empty() ||
-                      (!created.empty() && containsQualifiedName(_managedPointerTypes, created));
-             });
+           llvm::all_of(candidates.functions,
+                        [this](FunctionDecl const* function)
+                        {
+                          if (!function_naming::matchedTypeName(
+                                 function->getReturnType().getNonReferenceType(), _managedPointerTypes)
+                                 .empty())
+                          {
+                            return true;
+                          }
+
+                          auto const* created = createdPointer(*function);
+                          return created != nullptr && hasAnyQualifiedName(*created, _managedPointerTypes);
+                        });
   }
 
   void PointerNamingConventionCheck::check(MatchFinder::MatchResult const& result)

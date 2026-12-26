@@ -3,10 +3,10 @@
 
 #pragma once
 
+#include <clang/Basic/SourceLocation.h>
 #include <llvm/ADT/ArrayRef.h>
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/SmallPtrSet.h>
-#include <llvm/ADT/SmallVector.h>
 
 #include <vector>
 
@@ -31,12 +31,11 @@ namespace clang::tidy::aobus
     /// Records that a file uses something that any one of the providers supplies.
     void addNeed(FileEntry const* user, llvm::ArrayRef<FileEntry const*> providers);
 
-    /// Whether a directive in one file names the other.
-    bool hasInclude(FileEntry const* includer, FileEntry const* file) const;
+    /// From # through the closing delimiter of a unique, literal #include in the main file.
+    CharSourceRange directInclude(FileEntry const* provider) const;
 
-    /// Drops files from the list until the translation unit can lose the text of all of them, which includes other
-    /// files. Then every need of the remaining files still has a provider.
-    void removeNeeded(FileEntry const* mainFile, llvm::SmallVectorImpl<FileEntry const*>& files) const;
+    /// Whether omitting the provider everywhere would leave a remaining file without something it needs.
+    bool isNeeded(FileEntry const* mainFile, FileEntry const* provider) const;
 
   private:
     class Observer;
@@ -47,12 +46,8 @@ namespace clang::tidy::aobus
       std::vector<FileEntry const*> providers;
     };
 
-    using FileSet = llvm::SmallPtrSet<FileEntry const*, 32>;
-
-    /// The files that this one includes, directly or not, and the file itself. Does not enter the omitted files.
-    FileSet findIncluded(FileEntry const* file, llvm::ArrayRef<FileEntry const*> omitted) const;
-
     llvm::DenseMap<FileEntry const*, llvm::SmallPtrSet<FileEntry const*, 8>> _includes;
+    llvm::DenseMap<FileEntry const*, CharSourceRange> _directIncludes;
     std::vector<Need> _needs;
     // What the files that test a macro need. Undefining the macro forgets them.
     llvm::DenseMap<IdentifierInfo const*, std::vector<Need>> _conditions;

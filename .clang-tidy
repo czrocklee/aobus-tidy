@@ -25,6 +25,7 @@ Checks: >-
   -bugprone-throwing-static-initialization,
   -cppcoreguidelines-avoid-magic-numbers,
   -cppcoreguidelines-avoid-const-or-ref-data-members,
+  -cppcoreguidelines-non-private-member-variables-in-classes,
   -cppcoreguidelines-pro-bounds-avoid-unchecked-container-access,
   -cppcoreguidelines-pro-bounds-constant-array-index,
   -cppcoreguidelines-pro-bounds-pointer-arithmetic,
@@ -34,9 +35,12 @@ Checks: >-
   -modernize-use-trailing-return-type,
   -modernize-use-nodiscard,
   -modernize-use-auto,
+  -modernize-use-starts-ends-with,
+  -modernize-use-ranges,
   -performance-unnecessary-value-param,
   -performance-move-const-arg,
   -readability-redundant-member-init,
+  -readability-redundant-lambda-parameter-list,
   -readability-convert-member-functions-to-static,
   -portability-avoid-pragma-once,
   -bugprone-signed-bitwise,
@@ -49,7 +53,9 @@ CheckOptions:
   readability-identifier-length.IgnoredVariableNames: '^[_]([^_].*)?$'
   readability-identifier-length.IgnoredBindingNames: '^[_]$'
   readability-identifier-naming.ClassCase: 'CamelCase'
+  readability-identifier-naming.ClassIgnoredRegexp: '^promise_type$'
   readability-identifier-naming.StructCase: 'CamelCase'
+  readability-identifier-naming.StructIgnoredRegexp: '^promise_type$'
   readability-identifier-naming.EnumCase: 'CamelCase'
   readability-identifier-naming.ScopedEnumConstantCase: 'CamelCase'
   readability-identifier-naming.ConstexprVariableCase: 'CamelCase'
@@ -62,17 +68,18 @@ CheckOptions:
   readability-identifier-naming.StaticConstantPrefix: 'k'
   readability-identifier-naming.ConceptCase: 'CamelCase'
   readability-identifier-naming.FunctionCase: 'camelBack'
+  readability-identifier-naming.FunctionIgnoredRegexp: '^iter_(move|swap)$'
   readability-identifier-naming.MethodCase: 'camelBack'
-  readability-identifier-naming.MethodIgnoredRegexp: '^(property_.*|signal_.*|vfunc_.*|on_.*|GetAt|Size|IndexOf|GetMany|First|Current|HasCurrent|MoveNext|GetXamlType|GetXmlnsDefinitions)$'
-  readability-identifier-naming.PublicMemberCase: 'camelBack'
-  readability-identifier-naming.ProtectedMemberCase: 'camelBack'
-  readability-identifier-naming.ProtectedMemberPrefix: '_'
-  readability-identifier-naming.PrivateMemberCase: 'camelBack'
-  readability-identifier-naming.PrivateMemberPrefix: '_'
+  readability-identifier-naming.MethodIgnoredRegexp: '^(property_.*|signal_.*|vfunc_.*|on_.*|GetAt|Size|IndexOf|GetMany|First|Current|HasCurrent|MoveNext|GetXamlType|GetXmlnsDefinitions|await_(ready|resume|suspend|transform)|get_return_object(_on_allocation_failure)?|(initial|final)_suspend|return_(void|value)|yield_value|unhandled_exception)$'
+  # Leave nonpublic fields to Aobus: a generic camelBack fix would drop the required prefix.
+  readability-identifier-naming.MemberCase: 'camelBack'
+  readability-identifier-naming.MemberIgnoredRegexp: '^_[a-z][a-zA-Z0-9]*$'
+  readability-identifier-naming.PrivateMemberIgnoredRegexp: '.*'
+  readability-identifier-naming.ProtectedMemberIgnoredRegexp: '.*'
   readability-identifier-naming.ParameterCase: 'camelBack'
   readability-identifier-naming.LocalVariableCase: 'camelBack'
   readability-identifier-naming.TypeAliasCase: 'CamelCase'
-  readability-identifier-naming.TypeAliasIgnoredRegexp: '^(difference_type|value_type|pointer|reference|iterator_category|operand|operation|is_transparent)$'
+  readability-identifier-naming.TypeAliasIgnoredRegexp: '^(difference_type|value_type|pointer|reference|iterator_category|iterator_concept|promise_type|operand|operation|is_transparent)$'
   readability-magic-numbers.IgnorePowersOf2IntegerValues: false
   readability-magic-numbers.IgnoredIntegerValues: '0;1;2;3;4;8;8U;16;16U;24;32;32U;64;64U;60;100;1000;1000U'
   readability-qualified-auto.AllowedTypes: 'std::array<.*>::(const_)?iterator;std::string_view::(const_)?iterator;.*::iterator;.*Iterator'
@@ -84,4 +91,6 @@ CheckOptions:
   misc-const-correctness.AllowedTypes: 'std::stop_source;std::unique_ptr'
   readability-trailing-comma.SingleLineCommaPolicy: Ignore
   bugprone-suspicious-include.IgnoredRegex: '.*\.g\.cpp$'
+  # CheckedReturnTypes replaces LLVM's defaults. Keep the LLVM 23 list and add lock guards.
+  bugprone-unused-return-value.CheckedReturnTypes: '^::std::error_code$;^::std::error_condition$;^::std::errc$;^::std::expected$;^::boost::system::error_code$;^::std::(unique_lock|scoped_lock|lock_guard|shared_lock)$'
   misc-include-cleaner.IgnoreHeaders: '.*yaml-cpp.*;.*ryml.*;.*c4[/\\].*;.*boost[/\\]asio[/\\].*;.*boost[/\\]interprocess[/\\].*;.*boost[/\\]process[/\\]v2[/\\]process\.hpp$;.*boost[/\\]system[/\\].*;.*boost[/\\]unordered[/\\].*;.*boost[/\\]pfr.*;.*[/\\]flat_(set|map);.*[/\\]errno.h;.*glib.*;.*Windows Kits.*;.*windows\.h;.*[/\\]pch\.h;.*[/\\]winrt[/\\].*;.*ao[/\\]async[/\\]detail[/\\]BoostAsioTsanPrelude\.h$;.*ao[/\\]utility[/\\]StrongTypeFormatter\.h$;.*sys[/\\]_types[/\\]_pid_t\.h$;.*sys[/\\]_types[/\\]_sigset_t\.h$;.*sys[/\\]fcntl\.h$;.*sys[/\\]signal\.h$;.*\.g\.h'

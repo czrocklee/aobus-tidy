@@ -3,6 +3,7 @@
 
 #include "InitializationComparison.h"
 
+#include "InitializerSyntax.h"
 #include "analysis/Equivalence.h"
 #include "analysis/SemaQuery.h"
 
@@ -447,6 +448,20 @@ namespace clang::tidy::aobus
 
     bool const addsBraces =
       form == InitializationForm::Braces && syntax != Syntax::Braces && syntax != Syntax::CopyBraces;
-    return addsBraces && canNarrow(*sema, *after, *optArguments) ? Equivalence::Unknown : Equivalence::Same;
+
+    if (addsBraces)
+    {
+      // A parenthesized aggregate already initializes its elements in order. For an elided copy, the delimiters
+      // surround just the temporary, not the arguments of its constructor.
+      auto const* call = dyn_cast<CXXConstructExpr>(before->IgnoreImplicit());
+
+      if ((call != nullptr && !isElidedCopy(initialization, *initializer) && canChangeArgumentOrder(*call, context)) ||
+          canNarrow(*sema, *after, *optArguments))
+      {
+        return Equivalence::Unknown;
+      }
+    }
+
+    return Equivalence::Same;
   }
 } // namespace clang::tidy::aobus

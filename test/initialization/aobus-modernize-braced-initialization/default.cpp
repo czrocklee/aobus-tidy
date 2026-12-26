@@ -9,6 +9,7 @@
 #include <memory>
 #include <optional>
 #include <random>
+#include <source_location>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -87,6 +88,18 @@ template <class T> struct Values
   Values(std::initializer_list<T>);
 };
 
+template <class T> struct InheritedValues : Values<T>
+{
+  using Values<T>::Values;
+  InheritedValues() : Values<T>{} {}
+};
+// No instantiation is needed to see that the inherited constructor set is unresolved.
+template <class T> struct UsesInherited
+{
+  InheritedValues<T> member;
+  UsesInherited(T value) : member(value) {}
+};
+
 template <class T> struct Coordinate
 {
   explicit Coordinate(T);
@@ -139,6 +152,61 @@ struct Segment
 {
   Segment(int);
   Segment(int, int);
+};
+
+int mark(int);
+int change(int&);
+int combine(int, int);
+struct Reading
+{
+  operator int() const;
+};
+struct WithDefault
+{
+  WithDefault(int, int = 2, int = mark(3));
+};
+struct LiteralDefault
+{
+  LiteralDefault(int, int, int = 3);
+};
+void argumentOrder(int& value, int other, Reading reading, volatile int& first, volatile int& second)
+{
+  Segment calls(mark(1), mark(2));
+  auto changed = Segment(value, change(value));
+  delete new Segment(reading, value);
+  Segment samples(first, second);
+  Segment ordered{mark(1), mark(2)};
+  // warn: use brace initialization 'single{...}'
+  Segment single(mark(1), 2);
+  // warn: use brace initialization 'nested{...}'
+  Point nested(combine(mark(1), mark(2)));
+  // warn: use brace initialization 'elided{...}'
+  Segment elided(
+    Segment(mark(1), mark(2)));
+  WithDefault reads(value, other);
+  WithDefault callsWithDefault(mark(1));
+  // warn: use brace initialization 'plain{...}'
+  LiteralDefault plain(value, other);
+}
+
+template <class> struct DefaultMarks { DefaultMarks(int = mark(1), int = mark(2)); };
+template <class T> struct OrderedMembers
+{
+  DefaultMarks<T> hidden;
+  Segment calls;
+  Segment reads;
+  OrderedMembers(int x, int y)
+    : hidden(), calls(mark(1), mark(2))
+    // warn: use brace initialization 'reads{...}'
+    , reads(x, y)
+  {
+  }
+};
+
+template <class... Args> struct PackedMarks
+{
+  struct Target { Target(Args...); } target;
+  PackedMarks(Args... args) : target(args...) {}
 };
 
 template <class T> T make(int count, int value)
@@ -331,6 +399,9 @@ void nestedLists()
   Pixel pixel(1, 2);
   // warn: use brace initialization
   auto other = Pixel(1, 2);
+  // Parenthesized aggregate initialization already evaluates left to right.
+  // warn: use brace initialization 'ordered{...}'
+  Pixel ordered(mark(1), mark(2));
 #endif
 }
 
@@ -760,6 +831,22 @@ void clearing()
   // warn: use brace initialization 'Titled{...}'
   delete new Titled();
 }
+
+// The implicit constructor and the aggregate use the same default at different locations.
+struct Located
+{
+  std::source_location where = std::source_location::current();
+};
+constexpr auto constructed = Located(), aggregated = Located{};
+static_assert(constructed.where.line() != aggregated.where.line());
+
+constexpr unsigned lineNumber(unsigned line = __builtin_LINE()) { return line; }
+struct InferredLine { unsigned line = lineNumber(); };
+struct FixedLine { unsigned line = lineNumber(2); };
+constexpr auto inferred = InferredLine(), listed = InferredLine{};
+static_assert(inferred.line != listed.line);
+// warn: use brace initialization 'FixedLine{...}'
+constexpr auto fixed = FixedLine();
 
 // In a template, Clang keeps only the arguments of an initializer that does not depend on a parameter.
 template <class T> struct Independent : Extent

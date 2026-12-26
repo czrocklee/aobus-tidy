@@ -90,7 +90,7 @@ namespace clang::tidy::aobus
     , _durationNouns{
         utils::options::parseStringList(Options.get("DurationNouns",
                     "duration;interval;timeout;delay;period;time;offset;threshold;"
-                    "elapsed;length;latency;remaining;budget;span;age;delta;position")),
+                    "elapsed;length;latency;remaining;budget;span;age;delta;position;backoff;jitter;ttl;cooldown")),
       }
     , _timePointNouns{
         utils::options::parseStringList(Options.get("TimePointNouns", "time;timestamp;instant;deadline;point;epoch;mark;start;end;expiry;origin;now")),

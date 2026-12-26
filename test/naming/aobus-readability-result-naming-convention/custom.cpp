@@ -26,6 +26,14 @@ struct State
   Response out;
   Response m_out;
   Response fetchOutcome;
+  Response m_fetchOutcome;
+  Response m_m_fetchOutcome;
+  // warn: net::Outcome field 'm_m_out'
+  Response m_m_out;
+  // warn: net::Outcome field 'M_out'
+  Response M_out;
+  // warn: net::Outcome field 'm_Outcome'
+  Response m_Outcome;
   // warn at Outcome: net::Status field 'Outcome' must be named 'out'/'m_out' or end with 'Outcome'
   net::Status Outcome;
   // warn: net::Outcome field 'reference'

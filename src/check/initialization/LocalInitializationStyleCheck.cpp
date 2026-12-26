@@ -35,7 +35,9 @@
 #include <clang/Basic/TokenKinds.h>
 #include <clang/Lex/Lexer.h>
 #include <clang/Lex/Token.h>
+#include <llvm/ADT/ArrayRef.h>
 #include <llvm/ADT/STLExtras.h>
+#include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/StringRef.h>
 
 #include <algorithm>
@@ -69,20 +71,13 @@ namespace clang::tidy::aobus
       return isPrimitiveType(Node);
     }
 
-    StringRef literalSuffix(CXXRecordDecl const* record)
+    bool isStandardString(CXXRecordDecl const* record)
     {
       auto const* specialization = dyn_cast_or_null<ClassTemplateSpecializationDecl>(record);
 
-      if (specialization == nullptr || !record->isInStdNamespace())
+      if (specialization == nullptr || !record->isInStdNamespace() || record->getName() != "basic_string")
       {
-        return {};
-      }
-
-      bool const isString = record->getName() == "basic_string";
-
-      if (!isString && record->getName() != "basic_string_view")
-      {
-        return {};
+        return false;
       }
 
       auto const arguments = specialization->getTemplateArgs().asArray();
@@ -93,12 +88,7 @@ namespace clang::tidy::aobus
         return argument != nullptr && argument->isInStdNamespace() && argument->getName() == name;
       };
 
-      if (!isStandardArgument(1, "char_traits") || (isString && !isStandardArgument(2, "allocator")))
-      {
-        return {};
-      }
-
-      return isString ? "s" : "sv";
+      return isStandardArgument(1, "char_traits") && isStandardArgument(2, "allocator");
     }
 
     bool hasStringLiteralArgument(Expr const* init)
@@ -308,20 +298,180 @@ namespace clang::tidy::aobus
       return conversion != nullptr && conversion->isExplicit();
     }
 
+    bool isDirectBinding(QualType owner, QualType reference, Expr const& init)
+    {
+      auto const* list = dyn_cast<InitListExpr>(&init);
+      auto const* value = list != nullptr && list->getNumInits() == 1 ? list->getInit(0) : &init;
+      auto const target = substituteClassParameter(owner, reference.getNonReferenceType());
+      return value->isGLValue() && !target.isNull() && ASTContext::hasSameUnqualifiedType(target, value->getType());
+    }
+
+    // Before instantiation, Clang has not materialized temporaries for reference members. With elided braces,
+    // subaggregates consume clauses from the enclosing list, not necessarily just one each.
+    struct AggregateInitializers final
+    {
+      ArrayRef<Expr*> elements;
+      bool uncertain = false;
+
+      using Records = llvm::SmallPtrSetImpl<CXXRecordDecl const*>;
+
+      bool canBindSubobject(QualType owner, QualType target, Records& active, FieldDecl const* field = nullptr)
+      {
+        if (elements.empty())
+        {
+          return false;
+        }
+
+        auto const* element = elements.front();
+
+        if (auto const* designated = dyn_cast<DesignatedInitExpr>(element); designated != nullptr)
+        {
+          auto const& first = designated->designators().front();
+
+          if (field == nullptr || !first.isFieldDesignator() || first.getFieldName() != field->getIdentifier())
+          {
+            return false;
+          }
+
+          element = designated->getInit();
+        }
+
+        auto nested = *this;
+        elements = elements.drop_front();
+
+        if (target->isTemplateTypeParmType())
+        {
+          target = substituteClassParameter(owner, target);
+
+          // An unknown subaggregate can bind a reference even in Wrapper<T> w{{42}}. A whole value of
+          // the member's own type needs no inference about its fields.
+          if (target.isNull() || (target->isDependentType() && !target->isScalarType() && !target->isArrayType() &&
+                                  !target->isReferenceType() && sourceKnownRecord(target) == nullptr))
+          {
+            return uncertain || target.isNull() || element->getType().isNull() ||
+                   !ASTContext::hasSameUnqualifiedType(target, element->getType());
+          }
+        }
+
+        if (target->isScalarType())
+        {
+          return false;
+        }
+
+        auto const binds = [&](Expr const* clause)
+        {
+          if (target->isReferenceType())
+          {
+            return !isDirectBinding(owner, target, *clause);
+          }
+
+          auto const* list = dyn_cast<InitListExpr>(clause);
+          return list != nullptr && AggregateInitializers{.elements = list->inits()}.canBindTemporary(target, active);
+        };
+
+        // An unresolved aggregate may have consumed several clauses. Carry all possible starting positions
+        // down together rather than rechecking a nested aggregate for every possible split.
+        if (uncertain)
+        {
+          return llvm::any_of(nested.elements, binds) ||
+                 (!target->isReferenceType() && nested.canBindTemporary(target, active));
+        }
+
+        if (target->isReferenceType() || isa<InitListExpr>(element))
+        {
+          return binds(element);
+        }
+
+        if (!target->isDependentType() &&
+            (!target->isAggregateType() || ASTContext::hasSameUnqualifiedType(target, element->getType())))
+        {
+          return false;
+        }
+
+        if (nested.canBindTemporary(target, active))
+        {
+          return true;
+        }
+
+        // A conversion to the whole subobject could consume just one clause instead.
+        bool const canConvert = element->getType()->isRecordType() || element->isTypeDependent();
+
+        if (nested.elements.size() > elements.size() || (canConvert && nested.elements.size() < elements.size()))
+        {
+          uncertain = true;
+        }
+        else
+        {
+          *this = nested;
+        }
+
+        return false;
+      }
+
+      bool canBindTemporary(QualType type, Records& active)
+      {
+        if (auto const* array = type->getAsArrayTypeUnsafe(); array != nullptr)
+        {
+          auto const* fixed = dyn_cast<ConstantArrayType>(array);
+          uncertain = uncertain || fixed == nullptr;
+          auto count = uncertain ? 1 : fixed->getSize().getLimitedValue();
+
+          while (!elements.empty() && count != 0)
+          {
+            if (canBindSubobject(type, array->getElementType(), active))
+            {
+              return true;
+            }
+
+            --count;
+          }
+
+          return false;
+        }
+
+        auto const* declaration = sourceKnownRecord(type);
+        auto const* record = declaration != nullptr ? declaration->getDefinition() : nullptr;
+
+        if (record == nullptr || !record->isAggregate())
+        {
+          return false;
+        }
+
+        // A dependent member can name another specialization of the same primary template.
+        if (!active.insert(record).second)
+        {
+          return true;
+        }
+
+        auto const available = elements.size();
+        bool const bound =
+          llvm::any_of(record->bases(),
+                       [&](CXXBaseSpecifier const& base) { return canBindSubobject(type, base.getType(), active); }) ||
+          llvm::any_of(record->fields(),
+                       [&](FieldDecl const* field)
+                       {
+                         return !field->isUnnamedBitField() && (!record->isUnion() || elements.size() == available) &&
+                                canBindSubobject(type, field->getType(), active, field);
+                       });
+        active.erase(record);
+        return bound;
+      }
+    };
+
     // In T x{y};, a temporary can live as long as x. Clang ends it early in auto x = T{y};.
     bool canShortenLifetime(VarDecl const& var, Expr const& init)
     {
-      if (var.getType()->isDependentType())
+      auto const* expression = init.IgnoreImplicit();
+      auto const* list = dyn_cast<InitListExpr>(expression);
+
+      if (list == nullptr || !var.getType()->isDependentType())
       {
-        auto const* record = sourceKnownRecord(var.getType());
-        auto const* list = dyn_cast<InitListExpr>(init.IgnoreImplicit());
-        return record != nullptr && record->hasDefinition() && record->isAggregate() && list != nullptr &&
-               llvm::any_of(
-                 record->fields(), [](FieldDecl const* field) { return field->getType()->isReferenceType(); }) &&
-               llvm::any_of(list->inits(), [](Expr const* element) { return !element->isGLValue(); });
+        return !isa<CXXParenListInitExpr>(expression) && canExtendTemporary(init);
       }
 
-      return !isa<CXXParenListInitExpr>(init.IgnoreImplicit()) && canExtendTemporary(init);
+      auto active = llvm::SmallPtrSet<CXXRecordDecl const*, 4>{};
+      return canExtendTemporary(init) ||
+             AggregateInitializers{.elements = list->inits()}.canBindTemporary(var.getType(), active);
     }
 
     // T x; can leave members without a value that T{} would clear, sometimes at a cost.
@@ -520,14 +670,47 @@ namespace clang::tidy::aobus
       Parentheses,
     };
 
+    // With no chosen constructor, only compare aggregate fields that correspond directly to written scalars.
+    bool matchesScalarFields(QualType owner, CXXRecordDecl const& record, ParenListExpr const& parens)
+    {
+      return record.getNumBases() == 0 && !record.isUnion() &&
+             llvm::equal(record.fields(),
+                         parens.exprs(),
+                         [&](FieldDecl const* field, Expr const* argument)
+                         {
+                           auto const type = substituteClassParameter(owner, field->getType());
+                           return !field->isBitField() && !isa<PackExpansionExpr>(argument) && !type.isNull() &&
+                                  type->isScalarType() && !argument->getType().isNull() &&
+                                  ASTContext::hasSameUnqualifiedType(type, argument->getType());
+                         });
+    }
+
     // Clang cannot analyze an initialization that depends on a template parameter.
     Suggestion suggestInTemplate(VarDecl const& var, Expr const& init, InitInfo const& info, ASTContext const& context)
     {
       auto const* record = sourceKnownRecord(var.getType());
-      bool const needsParentheses =
-        record != nullptr && !info.isListInit && !info.isEmptyInit &&
-        (var.getType()->isDependentType() ? hasInitializerListConstructor(*record)
-                                          : !canUseBracesInTemplate(var.getType(), init, context));
+
+      if (record == nullptr || info.isListInit || info.isEmptyInit)
+      {
+        return Suggestion::Braces;
+      }
+
+      if (!var.getType()->isDependentType())
+      {
+        return canUseBracesInTemplate(var.getType(), init, context) ? Suggestion::Braces : Suggestion::Parentheses;
+      }
+
+      auto const* parens = dyn_cast<ParenListExpr>(init.IgnoreImplicit());
+
+      if (parens != nullptr && (!record->hasDefinition() || record->isAggregate()))
+      {
+        return record->hasDefinition() && matchesScalarFields(var.getType(), *record->getDefinition(), *parens)
+                 ? Suggestion::Braces
+                 : Suggestion::Parentheses;
+      }
+
+      bool const needsParentheses = hasInitializerListConstructor(*record) ||
+                                    (parens != nullptr && needsParenthesesInTemplate(var.getType(), parens, context));
       return needsParentheses ? Suggestion::Parentheses : Suggestion::Braces;
     }
 
@@ -604,13 +787,25 @@ namespace clang::tidy::aobus
       return info;
     }
 
+    StringRef autoSpelling(VarDecl const& var)
+    {
+      if (var.isConstexpr())
+      {
+        return "constexpr auto";
+      }
+
+      return var.getType().isConstQualified() ? "auto const" : "auto";
+    }
+
     // Whether 'auto x = T{...};' could replace the declaration, as far as its source tells.
     bool canUseAuto(VarDecl const& var)
     {
       auto const* init = var.getInit();
       auto const info = analyzeInitialization(init, var.getType());
 
-      if (info.shouldSkip || containsOwnName(var) || !hasUsableTypeName(var))
+      if (info.shouldSkip || containsOwnName(var) || !hasUsableTypeName(var) ||
+          (info.isEmptyInit && !info.isListInit && var.getType()->isDependentType() &&
+           needsParenthesesInTemplate(var.getType(), nullptr, var.getASTContext())))
       {
         return false;
       }
@@ -697,24 +892,23 @@ namespace clang::tidy::aobus
         continue;
       }
 
-      if (auto const suffix = literalSuffix(sourceKnownRecord(var->getType()));
-          !suffix.empty() && hasStringLiteralArgument(init))
+      if (StringRef const placeholder = autoSpelling(*var);
+          isStandardString(sourceKnownRecord(var->getType())) && hasStringLiteralArgument(init))
       {
         diag(var->getLocation(),
-             "prefer standard literals 'auto %0 = \"...\"%1' over explicit string construction; "
-             "the suffix needs 'using namespace std::%2'")
-          << var->getName() << suffix << (suffix == "s" ? "string_literals" : "string_view_literals");
+             "prefer standard literals '%0 %1 = \"...\"s' over explicit string construction; "
+             "the suffix needs 'using namespace std::string_literals'")
+          << placeholder << var->getName();
       }
       else if (suggestion == Suggestion::Parentheses)
       {
-        diag(var->getLocation(),
-             "use 'auto %0 = Type(...)'; braces could select another constructor, narrow an argument or "
-             "leave a member unset")
-          << var->getName();
+        diag(var->getLocation(), "use '%0 %1 = Type(...)'; keep the parentheses to preserve the initialization")
+          << placeholder << var->getName();
       }
       else
       {
-        diag(var->getLocation(), "use 'auto %0 = Type{...}' instead of explicit type initialization") << var->getName();
+        diag(var->getLocation(), "use '%0 %1 = Type{...}' instead of explicit type initialization")
+          << placeholder << var->getName();
       }
     }
 

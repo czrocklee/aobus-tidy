@@ -8,6 +8,8 @@
 #include <clang-tidy/ClangTidyCheck.h>
 #include <clang/ASTMatchers/ASTMatchFinder.h>
 #include <clang/Basic/LangOptions.h>
+#include <clang/Basic/SourceLocation.h>
+#include <llvm/ADT/DenseMap.h>
 
 #include <vector>
 
@@ -31,5 +33,6 @@ namespace clang::tidy::aobus
   private:
     ASTContext* _context = nullptr;
     std::vector<Finding> _findings;
+    llvm::DenseMap<SourceLocation, bool> _explicitArgsProven;
   };
 } // namespace clang::tidy::aobus

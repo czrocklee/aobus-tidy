@@ -1,14 +1,20 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024-2026 Aobus Contributors
 
+#include "algorithm/range-end.h"
+
 #include <algorithm>
 #include <array>
+#include <concepts>
+#include <cstddef>
 #include <functional>
 #include <istream>
 #include <iterator>
 #include <list>
+#include <memory>
 #include <ranges>
 #include <span>
+#include <type_traits>
 #include <vector>
 
 using Values = std::vector<int>;
@@ -68,10 +74,187 @@ void test(Values const& v, Values const& w, std::istream& input)
   (void)(std::ranges::count(stream, 5) > 0);
   auto consume = [](auto& r) { return std::ranges::count(r, 5) != 0; };
   (void)consume(stream);
-  (void)(std::ranges::find(v, 5, std::identity{}) != v.end());
-  (void)(std::ranges::count(v, 5, std::identity{}) > 0);
   (void)(std::ranges::count(v.begin(), v.end(), 5) > 0);
 }
+
+std::identity makeIdentity();
+void identities(Values const& v)
+{
+  // warn: use std::ranges::contains; omit the identity projection
+  (void)(std::ranges::find(v, 5, std::identity{}) != v.end());
+  // warn: use std::ranges::contains; omit the identity projection
+  (void)(std::ranges::count(v, 5, std::identity{}) > 0);
+  // warn: use std::ranges::contains; keep the projection
+  (void)(std::ranges::find(v, 5, makeIdentity()) != v.end());
+  (void)(std::ranges::count(v, 5, makeIdentity()) > 0);
+}
+
+struct Key
+{
+  operator int() const;
+};
+
+struct Checked
+{
+  int value;
+  bool operator==(Checked const& other) const
+  {
+    if (value < 0 || other.value < 0) throw value;
+    return value == other.value;
+  }
+};
+
+enum class State { ready, busy };
+bool operator==(State, State);
+
+void comparisons(std::vector<Checked> const& checked, Values const& values, Key key, std::vector<State> const& states)
+{
+  // With {{1}, {-1}}, only count reaches the throwing comparison.
+  (void)(std::ranges::count(checked, Checked{1}) > 0);
+  (void)(std::ranges::count(checked, Checked{1}, std::identity{}) != 0);
+  // warn: use std::ranges::contains instead of std::ranges::find != end
+  (void)(std::ranges::find(checked, Checked{1}) != checked.end());
+  (void)(std::ranges::count(states, State::ready) == 0);
+  (void)(std::ranges::count(values, key) > 0);
+
+  auto has = [&](auto const& value) { return std::ranges::count(values, value) > 0; };
+  (void)has(1L);
+  (void)has(key);
+}
+
+template<class T>
+struct RawAllocator : std::allocator<T>
+{
+  RawAllocator() = default;
+  template<class U>
+  RawAllocator(RawAllocator<U> const&) noexcept {}
+};
+
+// The iterator still yields int&, but getting that reference calls the allocator pointer's operator*.
+namespace allocation
+{
+  template<class T> struct Pointer
+  {
+    using value_type = std::remove_cv_t<T>;
+    using element_type = T;
+    using reference = std::add_lvalue_reference_t<T>;
+    using pointer = Pointer;
+    using difference_type = std::ptrdiff_t;
+    using iterator_category = std::random_access_iterator_tag;
+    using iterator_concept = std::contiguous_iterator_tag;
+
+    T* data{};
+    Pointer() = default;
+    Pointer(std::nullptr_t) noexcept;
+    template<class U> requires std::is_convertible_v<U*, T*> Pointer(Pointer<U>) noexcept;
+    template<class U> requires std::is_void_v<U> explicit Pointer(Pointer<U>) noexcept;
+    operator T*() const noexcept;
+    T* operator->() const noexcept;
+    reference operator*() const noexcept requires (!std::is_void_v<T>);
+    template<class U = T> static Pointer pointer_to(U&) noexcept;
+    Pointer& operator++() noexcept;
+    Pointer operator++(int) noexcept;
+    Pointer& operator--() noexcept;
+    Pointer operator--(int) noexcept;
+    Pointer& operator+=(difference_type) noexcept;
+    Pointer& operator-=(difference_type) noexcept;
+    friend Pointer operator+(Pointer p, difference_type n) noexcept { return p += n; }
+    friend Pointer operator+(difference_type n, Pointer p) noexcept { return p += n; }
+    friend Pointer operator-(Pointer p, difference_type n) noexcept { return p -= n; }
+  };
+
+  template<class T> struct Allocator : RawAllocator<T>
+  {
+    using pointer = Pointer<T>;
+    Allocator() = default;
+    template<class U> Allocator(Allocator<U> const&) noexcept {}
+    pointer allocate(std::size_t);
+    void deallocate(pointer, std::size_t) noexcept;
+  };
+
+  using Numbers = std::vector<int, Allocator<int>>;
+  static_assert(std::contiguous_iterator<Pointer<int>> && std::same_as<std::ranges::range_reference_t<Numbers>, int&>);
+  void count(Numbers& numbers) { (void)(std::ranges::count(numbers, 1) > 0); }
+} // namespace allocation
+
+void elements(std::array<Key, 2> const& keys, std::vector<bool>& bits, std::array<bool, 2>& flags,
+              std::vector<int, RawAllocator<int>>& numbers)
+{
+  (void)(std::ranges::count(keys, 1) > 0);
+  (void)(std::ranges::count(bits, true) > 0);
+  // warn: use std::ranges::contains instead of std::ranges::count > 0
+  (void)(std::ranges::count(flags, true) > 0);
+  // warn: use std::ranges::contains instead of std::ranges::count > 0
+  (void)(std::ranges::count(numbers, 1) > 0);
+}
+
+namespace tracked
+{
+  struct Row
+  {
+    int id;
+  };
+
+  Row& operator*(std::vector<Row>::iterator&);
+  bool operator!=(std::vector<Row>::const_iterator&, std::vector<Row>::const_iterator&);
+
+  void fields(std::vector<Row>& rows, std::vector<Row> const& frozen, Row (&plain)[2])
+  {
+    (void)(std::ranges::count(rows, 1, &Row::id) > 0);
+    (void)(std::ranges::count(frozen, 1, &Row::id) > 0);
+    // warn: use std::ranges::contains; keep the projection
+    (void)(std::ranges::count(plain, 1, &Row::id) > 0);
+  }
+} // namespace tracked
+
+struct Row
+{
+  int id;
+  int volatile status;
+  Key key;
+  int read() const;
+};
+struct Entry : Row
+{};
+struct RowProxy
+{
+  Row const& operator*() const;
+};
+
+using Rows = std::vector<Row>;
+void projections(Rows const& rows, Rows const& others, std::span<Entry> entries, std::span<RowProxy> proxies,
+                 int volatile& status, Key key)
+{
+  auto read = [](Row const& row) { return row.read(); };
+  // warn: use !std::ranges::contains; keep the projection
+  (void)(rows.end() == std::ranges::find(rows, 5, read));
+  // warn: use std::ranges::contains; keep the projection
+  (void)(std::ranges::find(rows, 5, &Row::id) != rows.end());
+  (void)(std::ranges::find(rows, 5, &Row::id) != others.end());
+  (void)(std::ranges::find(rows.begin(), rows.end(), 5, &Row::id) != rows.end());
+  (void)(std::ranges::count(rows.begin(), rows.end(), 5, &Row::id) > 0);
+
+  // warn: use std::ranges::contains; keep the projection
+  (void)(std::ranges::count(rows, 5, &Row::id) > 0);
+  // warn: use !std::ranges::contains; keep the projection
+  (void)(std::ranges::count(entries, 5L, &Row::id) == 0);
+  (void)(std::ranges::count(rows, 5, read) > 0);
+  (void)(std::ranges::count(rows, 5, &Row::read) > 0);
+  (void)(std::ranges::count(proxies, 5, &Row::id) > 0);
+  (void)(std::ranges::count(rows, 5, &Row::status) > 0);
+  (void)(std::ranges::count(rows, status, &Row::id) > 0);
+  (void)(std::ranges::count(rows, 5, &Row::key) > 0);
+  (void)(std::ranges::count(rows, key, &Row::id) > 0);
+}
+
+// Both searches qualify, but only one can omit the projection.
+template<class Projection>
+bool projectedFind(Values const& v)
+{
+  return std::ranges::find(v, 5, Projection{}) != v.end();
+}
+template bool projectedFind<std::identity>(Values const&);
+template bool projectedFind<std::negate<int>>(Values const&);
 
 struct Store
 {
@@ -131,6 +314,24 @@ void paths(Holder const& h, Holder const& other, Store const* p, Proxy proxy)
 }
 
 using Table = int[3];
+
+template<class Range>
+constexpr bool supportsFind = requires(Range const& values) { std::ranges::find(values, 1) != values.end(); };
+static_assert(supportsFind<Values> && !supportsFind<Table>);
+#ifdef __cpp_lib_ranges_contains
+static_assert(requires(Table const& values) { std::ranges::contains(values, 1); });
+#endif
+static_assert(requires(Values const& values) { std::ranges::count(values, 1) > 0; });
+
+template<class Range>
+  requires supportsFind<Range>
+bool hasOne(Range const& values)
+{
+  // warn: use std::ranges::contains instead of std::ranges::find != end
+  return std::ranges::find(values, 1) != values.end();
+}
+template bool hasOne(Values const&);
+
 #define CHECK(condition) static_cast<void>((condition) ? 0 : 1)
 #define POSITIVE(count) CHECK(count > 0)
 
@@ -154,32 +355,18 @@ void arrays(Table const& table, int const (&row)[3], int (*grid)[3], std::list<i
   POSITIVE(std::ranges::count(v, 1));
 }
 
-// A search calls the free end() if the member does not return a sentinel.
-struct Prefix
-{
-  int data[3]{1, 2, 3};
-  constexpr int const* begin() const { return data; }
-  struct Point
-  {
-    int const* position;
-    Point() = delete;
-    constexpr Point(int const* pointer)
-      : position{pointer}
-    {
-    }
-    constexpr operator int const*() const { return position; }
-  };
-  constexpr Point end() const { return data + 1; }
-  friend constexpr int const* end(Prefix const& prefix) { return prefix.data + 3; }
-};
 struct Whole
 {
   int data[3]{1, 2, 3};
   constexpr int const* begin() const { return data; }
   constexpr int const* end() const { return data + 3; }
 };
-constexpr Prefix prefix;
 constexpr Whole whole;
+static_assert((std::ranges::find(limited, 2) != limited.end()).result);
+static_assert(&(std::ranges::find(limited, 2) == limited.end()) == &Limit::answers[0]);
+// warn: use !std::ranges::contains instead of std::ranges::find == end
+static_assert(limited.end() == std::ranges::find(limited, 4));
+
 static_assert(std::ranges::find(prefix, 2) == prefix.end());
 static_assert(std::ranges::find(prefix, 2) != end(prefix));
 // warn: use !std::ranges::contains instead of std::ranges::find == end
@@ -187,43 +374,6 @@ static_assert(std::ranges::find(whole, 4) == whole.end());
 // warn: use std::ranges::contains instead of std::ranges::find != end
 static_assert(std::ranges::find(prefix, 2) != std::ranges::end(prefix));
 
-// The free end() can also take an object that the range converts to.
-struct View
-{
-  int const* last;
-};
-constexpr int const* end(View view)
-{
-  return view.last;
-}
-struct Convertible
-{
-  int data[3]{1, 2, 3};
-  constexpr int const* begin() const { return data; }
-  constexpr Prefix::Point end() const { return data + 1; }
-  constexpr operator View() const { return {data + 3}; }
-};
-struct Sentinel
-{
-  int const* last;
-  constexpr Sentinel(struct Wrapped const& range);
-};
-struct Wrapped
-{
-  int data[3]{1, 2, 3};
-  constexpr int const* begin() const { return data; }
-  constexpr Prefix::Point end() const { return data + 1; }
-};
-constexpr Sentinel::Sentinel(Wrapped const& wrapped)
-  : last{wrapped.data + 3}
-{
-}
-constexpr int const* end(Sentinel sentinel)
-{
-  return sentinel.last;
-}
-constexpr Convertible convertible;
-constexpr Wrapped wrapped;
 static_assert(std::ranges::find(convertible, 2) == convertible.end());
 static_assert(std::ranges::find(wrapped, 2) == wrapped.end());
 #ifdef __cpp_lib_ranges_contains
@@ -231,31 +381,6 @@ static_assert(std::ranges::contains(convertible, 2));
 static_assert(std::ranges::contains(wrapped, 2));
 #endif
 
-// Only one of the functions called end() returns the end that the search uses.
-struct Overlaid
-{
-  int data[3]{1, 2, 3};
-  constexpr int const* begin() const { return data; }
-  constexpr int const* end() const { return data + 3; }
-  template<int Size>
-  constexpr int const* end() const
-  {
-    return data + Size;
-  }
-};
-struct Dispatching
-{
-  int data[3]{1, 2, 3};
-  constexpr int const* begin() const { return data; }
-  virtual constexpr int const* end() const { return data + 3; }
-};
-struct Shortened : Dispatching
-{
-  constexpr int const* end() const override { return data + 1; }
-};
-constexpr Overlaid overlaid;
-constexpr Shortened shortened;
-constexpr Dispatching const& dispatching = shortened;
 static_assert(std::ranges::find(overlaid, 2) == overlaid.end<1>());
 static_assert(std::ranges::find(dispatching, 2) != dispatching.Dispatching::end());
 #ifdef __cpp_lib_ranges_contains
@@ -285,23 +410,6 @@ void volatileValue(std::vector<int> const& values, int const volatile& status, i
   (void)(std::ranges::find(values, status) != values.end());
 }
 
-// The search prefers a member that returns a sentinel to any free end().
-struct Preferred
-{
-  int data[3]{1, 2, 3};
-  constexpr int const* begin() const { return data; }
-  constexpr int const* end() const { return data + 3; }
-  friend constexpr int const* end(Preferred const& range) { return range.data + 1; }
-};
-struct Mutable
-{
-  int data[3]{1, 2, 3};
-  constexpr int* begin() { return data; }
-  constexpr int* end() { return data + 3; }
-  constexpr int const* begin() const { return data; }
-  constexpr int const* end() const { return data + 1; }
-};
-constexpr Preferred preferred;
 constexpr bool findsInMutable()
 {
   Mutable range;
@@ -323,6 +431,23 @@ constexpr bool isAbsent(Range const& range)
 }
 static_assert(isMissing(prefix) && !isMissing(preferred) && !isMissing(overlaid));
 static_assert(!isAbsent(preferred) && !isAbsent(overlaid));
+
+// One expansion uses the wrong end even without a fold expression.
+template<class... Ranges>
+constexpr auto matches(Ranges const&... ranges)
+{
+  return std::array{(std::ranges::find(ranges, 2) != ranges.end())...};
+}
+static_assert(matches(preferred, prefix) == std::array{true, false});
+
+template<class... Ranges>
+bool allContainTwo(Ranges const&... ranges)
+{
+  // warn: use std::ranges::contains instead of std::ranges::find != end
+  return ((std::ranges::find(ranges, 2) != ranges.end()) && ...);
+}
+template bool allContainTwo(Values const&, Whole const&);
+
 // warn: use std::ranges::contains instead of std::ranges::find != end
 static_assert(std::ranges::find(preferred, 2) != preferred.end());
 // warn: use std::ranges::contains instead of std::ranges::find != end

@@ -62,26 +62,6 @@ namespace clang::tidy::aobus
       return import != nullptr && !sm.isInSystemHeader(import->getLocation()) && isStdNamespace(import->getQualifier());
     }
 
-    DeclContextLookupResult lookupInStd(DeclarationName name, ASTContext const& context)
-    {
-      auto const identifier = context.Idents.find("std");
-
-      if (identifier == context.Idents.end())
-      {
-        return {};
-      }
-
-      for (auto const* declaration : context.getTranslationUnitDecl()->lookup(identifier->second))
-      {
-        if (auto const* ns = dyn_cast<NamespaceDecl>(declaration); ns != nullptr)
-        {
-          return ns->lookup(name);
-        }
-      }
-
-      return {};
-    }
-
     // Argument-dependent lookup during substitution could find another function
     // for a value, or for a pointer if some namespace declares one.
     bool canSubstitutionSelectAnother(CallExpr const& call, FunctionDecl const& function, LookupIndex& index)
@@ -228,10 +208,8 @@ namespace clang::tidy::aobus
       return std::nullopt;
     }
 
-    // Only a system header declares a C library function without C linkage: glibc
-    // overloads strchr for const char*, with the C function's symbol. <stdlib.h>
-    // can also import the C++ overloads of a C function, and templates such as the
-    // abs of std::complex, which has no counterpart in C.
+    // glibc overloads strchr with C++ linkage. <stdlib.h> can also import
+    // std::abs overloads, including a template for complex with no C counterpart.
     auto const& context = result.function->getASTContext();
     auto const& sm = context.getSourceManager();
     auto const* scope = result.function->getDeclContext()->getRedeclContext();
@@ -266,8 +244,10 @@ namespace clang::tidy::aobus
       return std::nullopt;
     }
 
-    result.isFoundThroughStd =
-      isStdNamespace(result.qualifier.getNestedNameSpecifier()) || isWrittenStdImport(found, sm);
+    // In a specialization such as std::hash<Key>, lookup can find std's
+    // using-declaration even though the underlying function is global.
+    result.isFoundThroughStd = isStdNamespace(result.qualifier.getNestedNameSpecifier()) ||
+                               (!result.qualifier && isFromStd(*found)) || isWrittenStdImport(found, sm);
     return result;
   }
 
@@ -275,6 +255,14 @@ namespace clang::tidy::aobus
   {
     auto const& call = *candidate.call;
     auto const& function = *candidate.function;
+
+    // Without a resolved std:: call, a system header's C++ function such as
+    // remove(Device&) need not have any connection to the C library.
+    if (!function.isExternC() && !isFromStd(function))
+    {
+      return true;
+    }
+
     auto const& context = function.getASTContext();
     auto const overloads = lookupInStd(function.getDeclName(), context);
     auto const isOverloadedOn = [&](std::uint32_t index)

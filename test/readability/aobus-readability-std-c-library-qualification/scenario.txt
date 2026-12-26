@@ -55,6 +55,53 @@ auto text = ::atoi({"1"});
 extern "C" double sqrt(double);
 extern "C" int atoi(char const*);
 
+=== lookup_in_a_standard_specialization
+checks: aobus-readability-std-c-library-qualification,aobus-readability-redundant-namespace-qualification
+--- main.cpp
+#include "library.h"
+
+struct Key { unsigned char bytes[sizeof(std::size_t)]; };
+template <> struct std::hash<Key>
+{
+  // warn: redundant namespace qualification 'std::' [aobus-readability-redundant-namespace-qualification]
+  std::size_t operator()(Key const& key) const noexcept
+  {
+    size_t value;
+    // warn: redundant namespace qualification 'std::' [aobus-readability-redundant-namespace-qualification]
+    std::memcpy(&value, key.bytes, sizeof value);
+    memcpy(&value, key.bytes, sizeof value);
+    return value;
+  }
+};
+void copy(Key& dest, Key const& source)
+{
+  // warn: C standard library function 'memcpy' should use 'std::memcpy' via <c...> header [aobus-readability-std-c-library-qualification]
+  memcpy(dest.bytes, source.bytes, sizeof dest.bytes);
+}
+--- library.h
+#pragma GCC system_header
+extern "C" void* memcpy(void*, void const*, decltype(sizeof 0));
+// Keep hash and the imported function in the same namespace, without an inline ABI namespace.
+namespace std
+{
+  using size_t = decltype(sizeof 0);
+  using ::memcpy;
+  template <class> struct hash;
+}
+
+=== system_cpp_function_without_the_cpp_header
+--- main.cpp
+#include "sdk.h"
+
+void detach(Device& device) { remove(device); }
+// warn: C standard library function 'remove' should use 'std::remove'
+int unlinkFile(char const* path) { return remove(path); }
+--- sdk.h
+#pragma GCC system_header
+struct Device {};
+void remove(Device&);
+extern "C" int remove(char const*);
+
 === program_overload_in_std
 # Undefined behavior, but some libraries for embedded systems need it.
 --- main.cpp

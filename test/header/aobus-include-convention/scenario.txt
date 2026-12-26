@@ -41,6 +41,19 @@ inline int which() { return 1; }
 // warn: project include 'net/config.h' should use angle brackets
 #include "net/config.h"
 
+=== unspellable_angled_name
+# The lookup succeeds, but the first '>' would end the header name.
+option: ProjectIncludePrefixes=net/
+flags: -I@DIR@/include
+--- include/net/a>b.h
+struct A { };
+--- include/net/b.h
+struct B { };
+--- main.cpp
+#include "net/a>b.h"
+// warn: project include 'net/b.h' should use angle brackets
+#include "net/b.h"
+
 === quoted_lookup_finds_another_file
 option: SpellingMap=@DIR@/map.json
 flags: -I@DIR@/inc
@@ -87,6 +100,76 @@ flags: -I@DIR@/a -I@DIR@/b
 inline int which() { return 2; }
 --- main.cpp
 #include "w.h"
+
+=== quotes_restart_the_search_in_a_wrapper
+# With quotes the wrapper finds itself again instead of the vendor header.
+option: SpellingMap=@DIR@/map.json
+flags: -I@DIR@/include -I@DIR@/vendor
+main: include/main.cpp
+--- map.json
+{"roots": ["."], "paths": {"include/version.h": "version.h", "include/pure.h": "pure.h"}}
+--- include/version.h
+#pragma once
+#include_next <version.h>
+#ifndef ABI_LEVEL
+#define ABI_LEVEL 1
+#endif
+--- vendor/version.h
+#define ABI_LEVEL 2
+--- include/pure.h
+#if 0
+#include_next <pure.h>
+#endif
+--- include/main.cpp
+#include <version.h>
+// warn: local include 'pure.h' should use quotes
+#include <pure.h>
+static_assert(ABI_LEVEL == 2);
+
+=== quotes_keep_the_search_position_in_a_wrapper
+option: SpellingMap=@DIR@/map.json
+flags: -I@DIR@/include -I@DIR@/vendor
+--- map.json
+{"roots": ["."], "paths": {"include/version.h": "version.h"}}
+--- include/version.h
+#pragma once
+#include_next <version.h>
+--- vendor/version.h
+#define ABI_LEVEL 2
+--- main.cpp
+// warn: local include 'version.h' should use quotes
+#include <version.h>
+static_assert(ABI_LEVEL == 2);
+
+=== angles_skip_a_search_position_in_a_wrapper
+option: ProjectIncludePrefixes=net/
+flags: -I@DIR@ -I@DIR@/vendor -Wno-include-next-absolute-path
+--- net/version.h
+#pragma once
+#include_next <net/version.h>
+#ifndef ABI_LEVEL
+#define ABI_LEVEL 1
+#endif
+--- vendor/net/version.h
+#define ABI_LEVEL 2
+--- main.cpp
+#include "net/version.h"
+static_assert(ABI_LEVEL == 1);
+
+=== quotes_change_a_search_probe
+option: SpellingMap=@DIR@/map.json
+flags: -I@DIR@
+--- map.json
+{"roots": ["."], "paths": {"probe.h": "probe.h"}}
+--- probe.h
+#if __has_include_next(<probe.h>)
+#define HAS_VENDOR 1
+#else
+#define HAS_VENDOR 0
+#endif
+--- main.cpp
+#include <probe.h>
+static_assert(!HAS_VENDOR);
 
 === exported_linkage_block
 # The include must stay inside the export.
@@ -177,6 +260,67 @@ struct X { };
 --- main.cpp
 // warn: use the declared include path 'api/x.h' instead of 'proj/x.h'
 #include "proj/x.h"
+
+=== expanded_map_directory
+# The map's dot root must follow the expanded path, not the option spelling.
+env: AOBUS_DIR=@DIR@
+env: _tree2=checkout
+option: SpellingMap=${AOBUS_DIR}/${_tree2}/map.json
+--- checkout/map.json
+{"roots": ["."], "paths": {"x.h": "api/x.h"}}
+--- checkout/x.h
+struct X { };
+--- main.cpp
+// warn: use the declared include path 'api/x.h' instead of 'checkout/x.h'
+#include "checkout/x.h"
+
+=== literal_dollars_in_map_name
+env: AOBUS_MAP=other
+option: SpellingMap=@DIR@/$${AOBUS_MAP}-$AOBUS_MAP-$$.json
+--- ${AOBUS_MAP}-$AOBUS_MAP-$$.json
+{"roots": ["."], "paths": {"proj/x.h": "api/x.h"}}
+--- proj/x.h
+struct X { };
+--- main.cpp
+// warn: use the declared include path 'api/x.h' instead of 'proj/x.h'
+#include "proj/x.h"
+
+=== unset_map_variable
+env: AOBUS_MAP
+option: SpellingMap=${AOBUS_MAP}
+invalid: error: environment variable 'AOBUS_MAP' is unset or empty
+--- main.cpp
+int value;
+
+=== empty_map_variable
+env: AOBUS_MAP=
+option: SpellingMap=@DIR@/${AOBUS_MAP}map.json
+invalid: error: environment variable 'AOBUS_MAP' is unset or empty
+--- map.json
+{"roots": ["."], "paths": {}}
+--- main.cpp
+int value;
+
+=== invalid_map_variable_name
+option: SpellingMap=${AOBUS-MAP}
+invalid: error: invalid environment variable reference
+--- main.cpp
+int value;
+
+=== unterminated_map_variable
+option: SpellingMap=@DIR@/${AOBUS_MAP
+invalid: error: invalid environment variable reference
+--- main.cpp
+int value;
+
+=== nul_in_map_filename
+# The prefix names a valid map. A truncated filename would silently load it.
+option: SpellingMap=@DIR@/map.json@NUL@suffix
+invalid: error: filename contains a NUL character
+--- map.json
+{"roots": ["."], "paths": {}}
+--- main.cpp
+int value;
 
 === missing_map
 option: SpellingMap=@DIR@/missing.json
@@ -289,6 +433,19 @@ struct X { };
 // warn: use the declared include path 'api/x.h' instead of 'x.h'
 #include "x.h"
 
+=== parent_directory_below_a_link
+# Folding sub/.. keeps the alias, which is more specific than the map directory.
+option: SpellingMap=@DIR@/map.json
+link: alias -> tree
+--- map.json
+{"roots": [".", "@DIR@/alias/sub/.."], "paths": {"alias/x.h": "outer/x.h", "x.h": "api/x.h"}}
+--- tree/sub/keep.h
+--- tree/x.h
+struct X { };
+--- main.cpp
+// warn: use the declared include path 'api/x.h' instead of 'alias/x.h'
+#include "alias/x.h"
+
 === root_behind_a_link
 # link/.. is vendor, so the map does not cover this directory.
 option: SpellingMap=@DIR@/map.json
@@ -372,6 +529,28 @@ constexpr int version = 2;
 // warn: project include 'net/config.h' should use angle brackets
 #include "net/config.h"
 static_assert(version == 2);
+
+=== include_before_the_declarator
+--- type.inc
+int
+--- main.cpp
+int previous;
+constexpr
+#include "type.inc"
+answer = 42;
+
+=== include_after_a_split_declaration
+--- value.inc
+42
+--- last.h
+struct Last { };
+--- main.cpp
+int previous;
+constexpr int answer =
+#include "value.inc"
+;
+// warn: #include directive appears after a declaration
+#include "last.h"
 
 === include_inside_a_declaration
 --- defs.h

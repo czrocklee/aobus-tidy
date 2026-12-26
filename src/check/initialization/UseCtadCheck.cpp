@@ -7,6 +7,7 @@
 #include "InitializerSyntax.h"
 #include "analysis/Equivalence.h"
 #include "analysis/QualifiedNames.h"
+#include "analysis/SemaQuery.h"
 #include "analysis/SourceLocations.h"
 #include "analysis/ValueTypes.h"
 
@@ -24,6 +25,7 @@
 #include <clang/AST/ExprCXX.h>
 #include <clang/AST/NestedNameSpecifier.h> // NOLINT(misc-include-cleaner) -- inline location accessors
 #include <clang/AST/ParentMapContext.h>
+#include <clang/AST/TemplateBase.h>
 #include <clang/AST/Type.h>
 #include <clang/AST/TypeLoc.h>
 #include <clang/ASTMatchers/ASTMatchFinder.h>
@@ -35,10 +37,12 @@
 #include <clang/Basic/SourceManager.h>
 #include <clang/Basic/TokenKinds.h>
 #include <clang/Lex/Lexer.h>
+#include <clang/Sema/Sema.h>
 #include <llvm/ADT/STLExtras.h>
+#include <llvm/ADT/SmallBitVector.h>
+#include <llvm/ADT/SmallPtrSet.h>
 
 #include <cstdint>
-#include <string>
 
 using clang::ast_matchers::MatchFinder;
 
@@ -59,18 +63,6 @@ namespace clang::tidy::aobus
       }
 
       return dyn_cast_or_null<ClassTemplateSpecializationDecl>(type.getCanonicalType()->getAsCXXRecordDecl());
-    }
-
-    std::string getConstructedTemplateName(QualType type)
-    {
-      auto const* spec = getTemplateSpecialization(type);
-
-      if (spec == nullptr)
-      {
-        return "";
-      }
-
-      return spec->getSpecializedTemplate()->getQualifiedNameAsString();
     }
 
     // Primitive template arguments stay spelled, matching the local-initialization rule
@@ -96,25 +88,225 @@ namespace clang::tidy::aobus
       return false;
     }
 
-    bool hasPrimitiveDeducedTemplateArgument(ArrayRef<TemplateArgument> arguments)
+    bool hasPrimitiveTypeArgument(ArrayRef<TemplateArgument> arguments)
     {
       return llvm::any_of(typeArguments(arguments), isPrimitiveTemplateArgumentType);
     }
 
-    bool isDeducedTemplateTypeLoc(TypeLoc typeLoc)
+    // An untyped braced argument only deduces an array or initializer_list element, and only if nonempty.
+    bool isDeductionInput(Expr const& argument, QualType parameter, Sema& sema)
     {
-      return !typeLoc.getUnqualifiedLoc().getAs<DeducedTemplateSpecializationTypeLoc>().isNull();
+      if (argument.isDefaultArgument())
+      {
+        return false;
+      }
+
+      auto const* value = argument.IgnoreImplicit();
+
+      if (auto const* list = dyn_cast<CXXStdInitializerListExpr>(value); list != nullptr)
+      {
+        value = list->getSubExpr()->IgnoreImplicit();
+      }
+
+      if (auto const* list = dyn_cast<InitListExpr>(value); list != nullptr)
+      {
+        auto element = QualType{};
+
+        if (auto const* array = parameter->getAsArrayTypeUnsafe(); array != nullptr)
+        {
+          element = array->getElementType();
+        }
+        else if (!sema.isStdInitializerList(parameter, &element))
+        {
+          return false;
+        }
+
+        auto const* written = list->getSyntacticForm();
+        auto const clauses = (written != nullptr ? written : list)->inits();
+        return llvm::any_of(clauses, [&](Expr const* clause) { return isDeductionInput(*clause, element, sema); });
+      }
+
+      auto const* construct = dyn_cast<CXXConstructExpr>(value);
+      return construct == nullptr || !construct->isListInitialization() || isa<CXXTemporaryObjectExpr>(construct);
     }
 
-    bool hasPrimitiveDeducedTemplateArgument(QualType type)
+    // A parameter can be deduced even when its value happens to equal the default, as in Box(T) with T = int.
+    bool isParameterInput(CXXConstructExpr const* construct,
+                          FunctionDecl const* pattern,
+                          TemplateParameterList const& parameters,
+                          TemplateTypeParmDecl const& parameter)
     {
-      auto const* spec = getTemplateSpecialization(type);
-      return spec != nullptr && hasPrimitiveDeducedTemplateArgument(spec->getTemplateArgs().asArray());
+      auto& context = parameter.getASTContext();
+      auto* sema = semaFor(context);
+
+      if (sema == nullptr || construct == nullptr || pattern == nullptr)
+      {
+        return false;
+      }
+
+      auto used = llvm::SmallBitVector{parameters.size()};
+      auto const deduces = [&](auto const& pair)
+      {
+        auto const& [argument, input] = pair;
+
+        auto const type = input->getType().getNonReferenceType();
+
+        if (!isDeductionInput(*argument, type, *sema))
+        {
+          return false;
+        }
+
+        auto const* types = TemplateArgumentList::CreateCopy(context, TemplateArgument{type});
+        sema->MarkUsedTemplateParameters(*types, /*OnlyDeduced=*/true, parameter.getDepth(), used);
+        return used.test(parameter.getIndex());
+      };
+      return llvm::any_of(llvm::zip(construct->arguments(), pattern->parameters()), deduces);
     }
 
-    AST_MATCHER(QualType, hasPrimitiveDeduction)
+    bool isGuideInput(FunctionTemplateDecl const& guide, std::uint32_t index, CXXConstructExpr const* construct)
     {
-      return hasPrimitiveDeducedTemplateArgument(Node);
+      auto const* function = guide.getTemplatedDecl();
+      auto const* result = function->getReturnType()->getAs<TemplateSpecializationType>();
+      auto const slot = result != nullptr ? typeArgumentAt(result->template_arguments(), index) : QualType{};
+      auto* sema = semaFor(guide.getASTContext());
+
+      if (sema == nullptr || slot.isNull() || !slot->isDependentType())
+      {
+        return false;
+      }
+
+      auto const& parameters = *guide.getTemplateParameters();
+      auto used = llvm::SmallBitVector{parameters.size()};
+      sema->MarkUsedTemplateParameters(TemplateArgument{slot}, parameters.getDepth(), used);
+      return llvm::any_of(
+        used.set_bits(),
+        [&](std::uint32_t position)
+        {
+          auto const* parameter = dyn_cast<TemplateTypeParmDecl>(parameters.getParam(position));
+          return parameter != nullptr &&
+                 (!parameter->hasDefaultArgument() || isParameterInput(construct, function, parameters, *parameter));
+        });
+    }
+
+    // Clang stores the selected guide's return type, including its sugar. Inspect the original result slot:
+    // the same typedef can come from a fixed alias or from substituting a caller's type into Id<U>::type.
+    bool isDeducedGuideSlot(TemplateSpecializationType const& result,
+                            std::uint32_t index,
+                            CXXConstructExpr const* construct)
+    {
+      auto const slot = typeArgumentAt(result.template_arguments(), index);
+      auto* primary = result.getTemplateName().getAsTemplateDecl();
+
+      if (slot.isNull() || primary == nullptr)
+      {
+        return false;
+      }
+
+      if (auto const* subst = slot->getAs<SubstTemplateTypeParmType>(); subst != nullptr)
+      {
+        auto const* guide = dyn_cast<FunctionTemplateDecl>(subst->getAssociatedDecl());
+
+        if (guide != nullptr && isa<CXXDeductionGuideDecl>(guide->getTemplatedDecl()))
+        {
+          auto const& parameter = *subst->getReplacedParameter();
+          return !parameter.hasDefaultArgument() ||
+                 isParameterInput(construct, guide->getTemplatedDecl(), *guide->getTemplateParameters(), parameter);
+        }
+      }
+
+      auto const name = primary->getASTContext().DeclarationNames.getCXXDeductionGuideName(primary);
+      auto const matches = [&](FunctionDecl const* candidate)
+      { return candidate->isUsed() && candidate->getReturnType()->getAs<TemplateSpecializationType>() == &result; };
+      bool found = false;
+
+      for (auto const* entry : primary->getDeclContext()->getRedeclContext()->lookup(name))
+      {
+        if (auto const* candidate = dyn_cast<FunctionDecl>(entry); candidate != nullptr && matches(candidate))
+        {
+          return false;
+        }
+
+        if (auto const* pattern = dyn_cast<FunctionTemplateDecl>(entry);
+            pattern != nullptr && llvm::any_of(pattern->specializations(), matches))
+        {
+          if (!isGuideInput(*pattern, index, construct))
+          {
+            return false;
+          }
+
+          found = true;
+        }
+      }
+
+      return found;
+    }
+
+    bool hasDeducedPrimitive(DeducedTemplateSpecializationTypeLoc loc,
+                             QualType deducedType,
+                             ClassTemplateSpecializationDecl const& specialization,
+                             Expr const* init)
+    {
+      auto const arguments = specialization.getTemplateArgs().asArray();
+      auto const* written = loc.getTypePtr()->getTemplateName().getAsTemplateDecl();
+
+      // Only the varying positions in an alias such as pair<unsigned, T> can come from the caller.
+      if (auto const* alias = dyn_cast_or_null<TypeAliasTemplateDecl>(written); alias != nullptr)
+      {
+        auto const underlying = alias->getTemplatedDecl()->getUnderlyingType().getCanonicalType();
+        auto const* pattern = underlying->getAs<TemplateSpecializationType>();
+
+        if (pattern == nullptr)
+        {
+          return false;
+        }
+
+        auto const slots = typeArguments(pattern->template_arguments());
+        auto const types = typeArguments(arguments);
+        return llvm::any_of(llvm::zip(slots, types),
+                            [](auto const& pair)
+                            {
+                              auto const& [slot, type] = pair;
+                              return slot->isDependentType() && isPrimitiveTemplateArgumentType(type);
+                            });
+      }
+
+      // A guide returning Box<> supplies the default even if the constructor of Box takes T.
+      // The canonical specialization loses the distinction between Box<> and Box<unsigned>.
+      auto const* deduced = deducedType->getContainedDeducedType();
+      auto const* guideResult = deduced != nullptr ? deducedType->getAs<TemplateSpecializationType>() : nullptr;
+      auto const* construct = init != nullptr ? dyn_cast<CXXConstructExpr>(init->IgnoreImplicit()) : nullptr;
+      auto const* parameters = specialization.getSpecializedTemplate()->getTemplateParameters();
+      auto const isDeduced = [&](auto const& pair)
+      {
+        auto const& [argument, parameter] = pair;
+
+        if (argument.getKind() == TemplateArgument::Pack)
+        {
+          return hasPrimitiveTypeArgument(argument.pack_elements());
+        }
+
+        if (auto const* type = dyn_cast<TemplateTypeParmDecl>(parameter);
+            type != nullptr && argument.getKind() == TemplateArgument::Type &&
+            isPrimitiveTemplateArgumentType(argument.getAsType()))
+        {
+          if (guideResult != nullptr)
+          {
+            return isDeducedGuideSlot(*guideResult, type->getIndex(), construct);
+          }
+
+          auto const* pattern =
+            construct != nullptr ? construct->getConstructor()->getTemplateInstantiationPattern() : nullptr;
+          return !type->hasDefaultArgument() ||
+                 !isSubstitutedDefaultArgument(
+                   specialization.getASTContext(), argument, type, arguments, type->getDepth()) ||
+                 (pattern != nullptr &&
+                  pattern->getDeclContext()->Equals(specialization.getSpecializedTemplate()->getTemplatedDecl()) &&
+                  isParameterInput(construct, pattern, *parameters, *type));
+        }
+
+        return false;
+      };
+      return llvm::any_of(llvm::zip(arguments, *parameters), isDeduced);
     }
 
     bool isSpecializationOf(CXXRecordDecl const& record, ClassTemplateDecl const& primary)
@@ -161,16 +353,25 @@ namespace clang::tidy::aobus
       auto const* primary =
         dyn_cast_or_null<ClassTemplateDecl>(tsLoc.getTypePtr()->getTemplateName().getAsTemplateDecl());
 
-      if (primary == nullptr || tsLoc.getQualifierLoc())
+      if (primary == nullptr)
       {
         return false;
       }
 
+      auto const injectsName = [&](CXXRecordDecl const* record)
+      {
+        return record != nullptr && (declaresSameEntity(record->getDescribedClassTemplate(), primary) ||
+                                     isSpecializationOf(*record, *primary) || hasSpecializedBase(*record, *primary));
+      };
+
+      if (auto const qualifier = tsLoc.getQualifierLoc(); qualifier)
+      {
+        return injectsName(qualifier.getNestedNameSpecifier().getAsRecordDecl());
+      }
+
       for (; scope != nullptr; scope = scope->getLookupParent())
       {
-        if (auto const* record = dyn_cast<CXXRecordDecl>(scope);
-            record != nullptr && (declaresSameEntity(record->getDescribedClassTemplate(), primary) ||
-                                  isSpecializationOf(*record, *primary) || hasSpecializedBase(*record, *primary)))
+        if (injectsName(dyn_cast<CXXRecordDecl>(scope)))
         {
           return true;
         }
@@ -180,11 +381,11 @@ namespace clang::tidy::aobus
     }
 
     // Closure types and unnamed classes and enumerations have no name to spell.
-    bool hasUnnamedArgument(ArrayRef<TemplateArgument> arguments)
+    bool hasUnnamedArgument(ArrayRef<TemplateArgument> arguments, llvm::SmallPtrSetImpl<CXXRecordDecl const*>& seen)
     {
       return llvm::any_of(
         typeArguments(arguments),
-        [](QualType type)
+        [&](QualType type)
         {
           while (!type->getPointeeType().isNull())
           {
@@ -195,7 +396,8 @@ namespace clang::tidy::aobus
           auto const* specialization = dyn_cast_or_null<ClassTemplateSpecializationDecl>(tag);
           return tag != nullptr &&
                  ((tag->getIdentifier() == nullptr && tag->getTypedefNameForAnonDecl() == nullptr) ||
-                  (specialization != nullptr && hasUnnamedArgument(specialization->getTemplateArgs().asArray())));
+                  (specialization != nullptr && seen.insert(specialization->getCanonicalDecl()).second &&
+                   hasUnnamedArgument(specialization->getTemplateArgs().asArray(), seen)));
         });
     }
 
@@ -235,7 +437,7 @@ namespace clang::tidy::aobus
 
       auto const arguments = initializationArguments(construct);
       return !arguments.empty() && !isCopy(construct, arguments) && !isFill(construct, arguments) &&
-             !hasPrimitiveDeducedTemplateArgument(specialization->getTemplateArgs().asArray()) &&
+             !hasPrimitiveTypeArgument(specialization->getTemplateArgs().asArray()) &&
              !hasAnyQualifiedName(*specialization->getSpecializedTemplate(), ignoredTemplates);
     }
 
@@ -263,21 +465,6 @@ namespace clang::tidy::aobus
     {
       auto const* typeInfo = Node.getTypeSourceInfo();
       return typeInfo != nullptr && !getExplicitTemplateTypeLoc(typeInfo->getTypeLoc()).isNull();
-    }
-
-    void reportPrimitiveDeductionWarning(ClangTidyCheck& check, SourceLocation loc, QualType type, bool supportsToArray)
-    {
-      auto const deducedType = type.getCanonicalType().getUnqualifiedType();
-
-      if (supportsToArray && getConstructedTemplateName(type) == "std::array")
-      {
-        check.diag(loc, "CTAD deduces primitive elements for %0; use std::to_array<T>({...}) so the size stays deduced")
-          << deducedType;
-        return;
-      }
-
-      check.diag(loc, "CTAD deduces primitive template arguments for %0; spell the template arguments explicitly")
-        << deducedType;
     }
   } // namespace
 
@@ -322,17 +509,14 @@ namespace clang::tidy::aobus
                          .bind("var_decl"),
                        this);
 
-    auto const primitiveDeduction = allOf(hasTypeLoc(loc(deducedTemplateSpecializationType())),
-                                          hasType(hasPrimitiveDeduction()),
-                                          unless(isExpansionInSystemHeader()));
+    auto const deduced =
+      allOf(hasTypeLoc(loc(deducedTemplateSpecializationType())), unless(isExpansionInSystemHeader()));
 
     finder->addMatcher(
-      cxxTemporaryObjectExpr(primitiveDeduction, unless(isInTemplateInstantiation())).bind("deduced_temp_obj"), this);
+      cxxTemporaryObjectExpr(deduced, unless(isInTemplateInstantiation())).bind("deduced_temp_obj"), this);
+    finder->addMatcher(cxxFunctionalCastExpr(deduced, unless(isInTemplateInstantiation())).bind("deduced_cast"), this);
     finder->addMatcher(
-      cxxFunctionalCastExpr(primitiveDeduction, unless(isInTemplateInstantiation())).bind("deduced_cast"), this);
-    finder->addMatcher(
-      varDecl(unless(isImplicit()), unless(parmVarDecl()), primitiveDeduction, unless(isInstantiated()))
-        .bind("deduced_var"),
+      varDecl(unless(isImplicit()), unless(parmVarDecl()), deduced, unless(isInstantiated())).bind("deduced_var"),
       this);
   }
 
@@ -342,23 +526,50 @@ namespace clang::tidy::aobus
                                   QualType type,
                                   SourceLocation loc,
                                   Expr const* init,
-                                  SourceManager const& sm)
+                                  SourceManager const& sm,
+                                  bool isAllocation)
   {
     while (loc.isMacroID() && sm.isMacroArgExpansion(loc))
     {
       loc = sm.getImmediateSpellingLoc(loc);
     }
 
-    if (auto const* specialization = getTemplateSpecialization(type);
-        typeInfo != nullptr && isDeducedTemplateTypeLoc(typeInfo->getTypeLoc()) && isUserFileLocation(loc, sm) &&
-        (specialization == nullptr || !hasUnnamedArgument(specialization->getTemplateArgs().asArray())))
+    if (typeInfo == nullptr || !isUserFileLocation(loc, sm))
     {
-      // Copy deduction passes an existing std::array, not elements for to_array.
-      // Elided copies can appear as a transparent list around that array.
-      auto const* list = init != nullptr ? dyn_cast<InitListExpr>(init->IgnoreImplicit()) : nullptr;
-      reportPrimitiveDeductionWarning(
-        *this, loc, type, getLangOpts().CPlusPlus20 && list != nullptr && !list->isTransparent());
+      return;
     }
+
+    auto const deduced = typeInfo->getTypeLoc().getUnqualifiedLoc().getAs<DeducedTemplateSpecializationTypeLoc>();
+
+    if (deduced.isNull())
+    {
+      return;
+    }
+
+    auto const* specialization = getTemplateSpecialization(type);
+
+    auto seen = llvm::SmallPtrSet<CXXRecordDecl const*, 8>{};
+
+    if (specialization == nullptr || !hasDeducedPrimitive(deduced, type, *specialization, init) ||
+        hasUnnamedArgument(specialization->getTemplateArgs().asArray(), seen))
+    {
+      return;
+    }
+
+    // A call cannot replace the type after new. A transparent list wraps an array copy, not its elements.
+    auto const* list = init != nullptr ? dyn_cast<InitListExpr>(init->IgnoreImplicit()) : nullptr;
+    auto const deducedType = type.getCanonicalType().getUnqualifiedType();
+
+    if (!isAllocation && getLangOpts().CPlusPlus20 && list != nullptr && !list->isTransparent() &&
+        specialization->getSpecializedTemplate()->getQualifiedNameAsString() == "std::array")
+    {
+      diag(loc, "CTAD deduces primitive elements for %0; use std::to_array<T>({...}) so the size stays deduced")
+        << deducedType;
+      return;
+    }
+
+    diag(loc, "CTAD deduces primitive template arguments for %0; spell the template arguments explicitly")
+      << deducedType;
   }
 
   void UseCtadCheck::checkExplicit(TypeSourceInfo const* typeInfo,
@@ -379,8 +590,9 @@ namespace clang::tidy::aobus
     auto const* written = tsLoc.getTypePtr()->getTemplateName().getAsTemplateDecl();
 
     // An alias can be exempt on its own.
-    if (written == nullptr || hasAnyQualifiedName(*written, _ignoredTemplates) ||
-        (isa<TypeAliasTemplateDecl>(written) && !getLangOpts().CPlusPlus20) ||
+    if (written == nullptr ||
+        (isa<TypeAliasTemplateDecl>(written) &&
+         (!getLangOpts().CPlusPlus20 || hasAnyQualifiedName(*written, _ignoredTemplates))) ||
         !canOmitArguments(*construct, _ignoredTemplates) ||
         isCurrentSpecialization(tsLoc, enclosingContext(node, context)))
     {
@@ -450,20 +662,17 @@ namespace clang::tidy::aobus
     {
       auto const* typeInfo = allocation->getAllocatedTypeSourceInfo();
       auto const loc = typeInfo->getTypeLoc().getBeginLoc();
-      checkExplicit(typeInfo, loc, allocation->getInitializer(), DynTypedNode::create(*allocation), context);
-
-      if (hasPrimitiveDeducedTemplateArgument(allocation->getAllocatedType()))
-      {
-        // A call to std::to_array cannot replace the type here.
-        checkDeduced(typeInfo, allocation->getAllocatedType(), loc, nullptr, sm);
-      }
+      auto const* init = allocation->getInitializer();
+      checkExplicit(typeInfo, loc, init, DynTypedNode::create(*allocation), context);
+      checkDeduced(typeInfo, allocation->getAllocatedType(), loc, init, sm, /*isAllocation=*/true);
     }
     else if (auto const* varDecl = result.Nodes.getNodeAs<VarDecl>("var_decl"); varDecl != nullptr)
     {
       // Other redeclarations have no initializer to deduce from.
       if (auto const* init = varDecl->getInit();
           init != nullptr &&
-          !hasOtherDeclaration(*varDecl, getExplicitTemplateTypeLoc(varDecl->getTypeSourceInfo()->getTypeLoc()), sm))
+          !hasOtherDeclaration(*varDecl, getExplicitTemplateTypeLoc(varDecl->getTypeSourceInfo()->getTypeLoc()), sm) &&
+          !containsReferenceTo(*varDecl, *init))
       {
         checkExplicit(
           varDecl->getTypeSourceInfo(), varDecl->getBeginLoc(), init, DynTypedNode::create(*varDecl), context);

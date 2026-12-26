@@ -5,10 +5,12 @@
 
 #include "ClassFinder.h"
 
+#include <clang/AST/ASTContext.h>
 #include <clang/AST/Decl.h>
 #include <clang/AST/DeclBase.h>
 #include <clang/AST/DeclCXX.h>
 #include <clang/AST/DeclTemplate.h>
+#include <clang/AST/Expr.h>
 #include <clang/AST/Type.h>
 #include <clang/Basic/LLVM.h>
 #include <llvm/ADT/STLExtras.h>
@@ -173,5 +175,47 @@ namespace clang::tidy::aobus
     return (record != nullptr && target != nullptr && isSameOrDerived(*record, *target)) ||
            (record != nullptr && hasConversionFunction(*record, parameter)) ||
            (target != nullptr && hasConvertingConstructor(*target, source));
+  }
+
+  bool canPassArgument(Expr const& argument, QualType parameter, ASTContext& context)
+  {
+    auto const source = argument.getType();
+    parameter = valueType(parameter);
+
+    if (source->isIntegerType())
+    {
+      bool const isNull = argument.isNullPointerConstant(context, Expr::NPC_ValueDependentIsNull) != Expr::NPCK_NotNull;
+
+      if (parameter->isAnyPointerType() || parameter->isMemberPointerType() || parameter->isNullPtrType())
+      {
+        return isNull;
+      }
+
+      // A converting constructor can also take a pointer.
+      return canPassArgument(source, parameter) || (isNull && canPassArgument(context.NullPtrTy, parameter));
+    }
+
+    if (canPassArgument(source, parameter))
+    {
+      return true;
+    }
+
+    auto const* pattern = source->isDependentType() ? classTemplateOf(source) : nullptr;
+
+    if (pattern == nullptr)
+    {
+      return false;
+    }
+
+    auto const& record = *pattern->getTemplatedDecl();
+
+    if (auto const* primary = classTemplateOf(parameter); primary != nullptr)
+    {
+      return isSpecializationOrDerived(record, *primary);
+    }
+
+    auto const* target = parameter->getAsCXXRecordDecl();
+    return target != nullptr &&
+           (!record.hasDefinition() || record.hasAnyDependentBases() || isSameOrDerived(record, *target));
   }
 } // namespace clang::tidy::aobus

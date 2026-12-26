@@ -133,6 +133,49 @@ public:
   void set(Outer::Inner inner);
 };
 
+template <class> struct Alloc {};
+template <template <class> class> struct Backend {};
+class Store
+{
+  template <class> struct Alloc {};
+
+public:
+  // Moving this alias would silently select ::Alloc.
+  using Engine = Backend<Alloc>;
+};
+class IndependentStore
+{
+  template <class> struct Alloc {};
+
+  // warn: 'public' access section appears after 'private'
+public:
+  using Engine = Backend<::Alloc>;
+  void run() { Backend<Alloc> local; }
+};
+
+template <class T> class ConditionalConstructor
+{
+  using Value = T;
+
+public:
+  template <class U> explicit(sizeof(U) != sizeof(Value)) ConditionalConstructor(U);
+};
+class ConditionalConversion
+{
+  static constexpr bool kExplicit = true;
+
+public:
+  explicit(kExplicit) operator bool() const;
+};
+template <class T> class IndependentConstructor
+{
+  using Value = T;
+
+  // warn: 'public' access section appears after 'private'
+public:
+  template <class U> explicit(sizeof(U) != sizeof(T)) IndependentConstructor(U) noexcept(sizeof(Value) > 0);
+};
+
 // The compiler reads these parts after the whole class.
 class Deferred
 {
@@ -339,6 +382,23 @@ private:
 
 public:
   Item* item();
+};
+struct Left { template <class> struct Entry {}; };
+struct Right { template <class> struct Entry {}; };
+class Table : Left, Right
+{
+  using Left::Entry;
+
+public:
+  using Item = Entry<int>;
+};
+class QualifiedTable : Left, Right
+{
+  using Left::Entry;
+
+  // warn: 'public' access section appears after 'private'
+public:
+  using Item = Left::Entry<int>;
 };
 template <class T> class DependentQuery
 {

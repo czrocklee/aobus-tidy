@@ -184,8 +184,7 @@ namespace
 
     auto const* object = optionalObject(use);
     auto const optional = object != nullptr ? object->getType() : ast.DependentTy;
-    auto const other = context.otherOperand != nullptr ? context.otherOperand->IgnoreUnlessSpelledInSource()->getType()
-                                                       : clang::QualType{};
+    auto const* other = context.otherOperand != nullptr ? context.otherOperand->IgnoreUnlessSpelledInSource() : nullptr;
     auto const accepts = [&](clang::NamedDecl const& declaration)
     {
       auto const* function = declaration.getUnderlyingDecl()->getAsFunction();
@@ -195,27 +194,49 @@ namespace
         return false;
       }
 
-      auto const parameters = function->parameters();
-      auto const canTake = [&](std::size_t index, clang::QualType type)
-      { return clang::tidy::aobus::canPassArgument(type, parameters[index]->getType()); };
+      auto const parameters = function->parameters().take_back(function->getNumNonObjectParams());
+      auto const canTakeOptional = [&](std::size_t index)
+      { return clang::tidy::aobus::canPassArgument(optional, parameters[index]->getType()); };
+      auto const canTakeOther = [&](clang::QualType parameter)
+      { return other != nullptr && clang::tidy::aobus::canPassArgument(*other, parameter, ast); };
 
       if (auto const* method = llvm::dyn_cast<clang::CXXMethodDecl>(function); method != nullptr)
       {
-        auto const object = clang::QualType{ast.getCanonicalTagType(method->getParent())};
-        return !other.isNull() && parameters.size() == 1 && canTake(0, optional) &&
-               clang::tidy::aobus::canPassArgument(other, object);
+        return parameters.size() == 1 && canTakeOptional(0) &&
+               canTakeOther(ast.getCanonicalTagType(method->getParent()));
       }
 
-      if (other.isNull() || parameters.size() != 2)
+      if (other == nullptr || parameters.size() != 2)
       {
-        return parameters.size() == 1 && canTake(0, optional);
+        return parameters.size() == 1 && canTakeOptional(0);
       }
 
-      return (canTake(0, optional) && canTake(1, other)) || (canTake(0, other) && canTake(1, optional));
+      return (canTakeOptional(0) && canTakeOther(parameters[1]->getType())) ||
+             (canTakeOptional(1) && canTakeOther(parameters[0]->getType()));
     };
     auto const name = ast.DeclarationNames.getCXXOperatorName(context.operation);
+
+    // The namespace index does not visit function bodies. A local operand can also inherit an operator.
+    if (auto const* record = other != nullptr ? other->getType()->getAsCXXRecordDecl() : nullptr;
+        record != nullptr && record->isLocalClass() != nullptr)
+    {
+      auto const hasOperator = [&](clang::CXXRecordDecl const* owner)
+      { return llvm::any_of(owner->lookup(name), [&](clang::NamedDecl const* member) { return accepts(*member); }); };
+
+      if (!record->hasDefinition() || hasOperator(record) ||
+          !record->forallBases([&](clang::CXXRecordDecl const* base) { return !hasOperator(base); }))
+      {
+        return true;
+      }
+    }
+
     return index.hasNamespaceMember(ast, name, accepts) || index.hasTemplateFriend(ast, name, accepts) ||
            index.hasMemberOperator(ast, name, accepts);
+  }
+
+  bool hasConstantPrefix(llvm::StringRef name)
+  {
+    return name.size() > 1 && name.front() == 'k' && !clang::isLowercase(static_cast<unsigned char>(name[1]));
   }
 
   // The prefix must be a whole word: opt, optKey, opt_key and OPT_KEY, but not options.
@@ -311,25 +332,33 @@ namespace clang::tidy::aobus
 
     StringRef name = decl.getName();
 
-    while (!_ignoredPrefix.empty() && name.consume_front(_ignoredPrefix))
+    if (name.empty() || (name == "_" && _ignoredPrefix == "_"))
     {
+      return;
     }
 
-    // A constant can start with 'k'.
-    if (name.size() > 1 && name.front() == 'k' && !isLowercase(static_cast<unsigned char>(name[1])))
+    // The ignored prefix may itself start the optional word, as in 'O' and 'OptKey'.
+    auto const matches = [this](StringRef candidate)
     {
-      name = name.drop_front();
+      return startsWithWord(candidate, _optionalPrefix) ||
+             (!_ignoredPrefix.empty() && candidate.consume_front(_ignoredPrefix) &&
+              startsWithWord(candidate, _optionalPrefix));
+    };
 
-      while (!_ignoredPrefix.empty() && name.consume_front(_ignoredPrefix))
-      {
-      }
+    if (matches(name) || (hasConstantPrefix(name) && matches(name.drop_front())))
+    {
+      return;
     }
 
-    if (!name.empty() && !startsWithWord(name, _optionalPrefix))
+    // Allow the ignored prefix before 'k' too, but not on both sides.
+    if (!_ignoredPrefix.empty() && name.consume_front(_ignoredPrefix) && hasConstantPrefix(name) &&
+        startsWithWord(name.drop_front(), _optionalPrefix))
     {
-      diag(decl.getLocation(), "std::optional %0 %1 should start with '%2' to indicate it is optional")
-        << (llvm::isa<FieldDecl>(decl) ? "member" : "variable") << &decl << _optionalPrefix;
+      return;
     }
+
+    diag(decl.getLocation(), "std::optional %0 %1 should start with '%2' to indicate it is optional")
+      << (llvm::isa<FieldDecl>(decl) ? "member" : "variable") << &decl << _optionalPrefix;
   }
 
   void OptionalNamingAndUsageCheck::check(MatchFinder::MatchResult const& result)

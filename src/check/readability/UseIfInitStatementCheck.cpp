@@ -105,6 +105,27 @@ namespace clang::tidy::aobus
         return true;
       }
 
+      // The expression in [[assume(n > 0)]] is not a child of the statement.
+      bool VisitAttributedStmt(AttributedStmt* statement)
+      {
+        for (auto const* attribute : statement->getAttrs())
+        {
+          if (auto const* assume = dyn_cast<CXXAssumeAttr>(attribute); assume != nullptr)
+          {
+            TraverseStmt(assume->getAssumption());
+          }
+        }
+
+        return true;
+      }
+
+      // sizeof...(rest) names a binding pack without a DeclRefExpr.
+      bool VisitSizeOfPackExpr(SizeOfPackExpr* expr)
+      {
+        record(expr->getPack());
+        return true;
+      }
+
       bool VisitLambdaExpr(LambdaExpr* lambda)
       {
         for (auto const& capture : lambda->captures())
@@ -162,8 +183,7 @@ namespace clang::tidy::aobus
 
         if (_shortensLifetime)
         {
-          if (auto const* record = _varDecl->getType()->getBaseElementTypeUnsafe()->getAsCXXRecordDecl();
-              record != nullptr && !isFlatValueAggregate(*record))
+          if (!hasOnlyValueAggregates(_varDecl->getType()))
           {
             return false;
           }
@@ -345,38 +365,9 @@ namespace clang::tidy::aobus
   {
     using namespace clang::ast_matchers;
     finder->addMatcher(compoundStmt(unless(isInTemplateInstantiation())).bind("block"), this);
-    finder->addMatcher(ifStmt(hasConditionVariableStatement(declStmt(hasSingleDecl(varDecl().bind("condVar")))),
-                              unless(hasInitStatement(anything())),
-                              unless(isInTemplateInstantiation())),
-                       this);
   }
 
   void UseIfInitStatementCheck::check(MatchFinder::MatchResult const& result)
-  {
-    if (result.Nodes.getNodeAs<VarDecl>("condVar") != nullptr)
-    {
-      handleImplicitIf(result);
-    }
-    else
-    {
-      handleExplicitBlock(result);
-    }
-  }
-
-  void UseIfInitStatementCheck::handleImplicitIf(MatchFinder::MatchResult const& result)
-  {
-    auto const* condVar = result.Nodes.getNodeAs<VarDecl>("condVar");
-    auto const loc = condVar->getBeginLoc();
-
-    if (loc.isMacroID() || result.SourceManager->isInSystemHeader(loc))
-    {
-      return;
-    }
-
-    diag(loc, "prefer explicit init-statement style; test the initialized variable separately");
-  }
-
-  void UseIfInitStatementCheck::handleExplicitBlock(MatchFinder::MatchResult const& result)
   {
     auto const& sm = *result.SourceManager;
     auto const* block = result.Nodes.getNodeAs<CompoundStmt>("block");
@@ -411,6 +402,11 @@ namespace clang::tidy::aobus
                              sm,
                              result.Context->getLangOpts());
 
+      if (declText.empty() || declText.size() > _maxDeclarationLength)
+      {
+        continue;
+      }
+
       auto const isMentionedLater = [&](NamedDecl const* name)
       { return _conditionalCode.canMention(name->getName(), (*target)->getEndLoc(), block->getEndLoc()); };
       auto const* group = dyn_cast<DecompositionDecl>(varDecl);
@@ -422,16 +418,19 @@ namespace clang::tidy::aobus
         continue;
       }
 
+      // Moving a guard into the init-statement could release its resource at
+      // the end of the if or switch, even if nothing reads it afterward.
+      if (_raii.isScopedOrRaiiType(varDecl->getType(), *result.Context))
+      {
+        continue;
+      }
+
       if (!optUses)
       {
         optUses.emplace(*block);
       }
 
-      // Moving a guard into the init-statement could release its resource at
-      // the end of the if or switch, even if nothing reads it afterward.
-      if (declText.empty() || declText.size() > _maxDeclarationLength ||
-          _raii.isScopedOrRaiiType(varDecl->getType(), *result.Context) ||
-          !UsageVisitor{varDecl}.isUsedOnlyIn(*block, static_cast<std::size_t>(target - body.begin()), *optUses))
+      if (!UsageVisitor{varDecl}.isUsedOnlyIn(*block, static_cast<std::size_t>(target - body.begin()), *optUses))
       {
         continue;
       }

@@ -31,7 +31,8 @@ namespace clang::tidy::aobus
 
   /// Whether an initialization would do the same in another form. Accepts a VarDecl, CXXCtorInitializer, CXXNewExpr,
   /// CXXFunctionalCastExpr or CXXTemporaryObjectExpr. Unknown if a type depends on a template parameter, or if braces
-  /// could narrow a value that does. See isEquivalent for what is compared and SemaQuery for when to ask.
+  /// could narrow a value or change observable argument order. See isEquivalent for what is compared and SemaQuery for
+  /// when to ask.
   Equivalence compareInitialization(DynTypedNode const& initialization, InitializationForm form, ASTContext& context);
 
   /// The arguments in the parentheses of an initializer, without default arguments.

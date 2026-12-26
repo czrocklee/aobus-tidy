@@ -4,10 +4,13 @@
 
 #include "input/entry.h"
 #include "input/local.h"
+// warn at #: replace this include with forward declaration: struct Item;$
 #include "input/project/item.h"
 #include "header/accessor.h"
+#include "header/alias.h"
 #include "header/aligned.h"
 #include "header/checked.h"
+// warn at #: replace this include with forward declaration: struct Constant;$
 #include "header/constant.h"
 #include "header/derived.h"
 #include "header/element.h"
@@ -65,17 +68,15 @@ template <class T> struct not_shared_ptr
 
 template <class T> struct Pending
 {
-  // warn at knownPointee: use forward declaration instead of including the header for struct 'Item'
   std::pair<T, library::Handle<Item>> knownPointee;
   std::pair<T, library::Handle<T>> unknownPointee;
 };
 
+void inspect(Constant* ptr);
 void submit(library::Handle<Item> item);
 void submit(std::unique_ptr<int, ScalarDeleter> item);
 void inspect(PolicyPeer* ptr);
 inline int read(Accessor* ptr) { return ptr->get(); }
-// warn at ptr: use forward declaration instead of including the header for struct 'Constant'
-void inspect(Constant* ptr);
 void inspect(Product* ptr);
 inline std::shared_ptr<Product> create() { return std::make_shared<Product>(); }
 inline std::shared_ptr<Entry> adopt(Entry* ptr)
@@ -104,21 +105,20 @@ inline int limit(Statics*) { return Statics::kLimit; }
 inline int lookup(Query*) { return query(1); }
 
 // Only the pointer or wrapper needs a complete type.
-// warn: use forward declaration instead of including the header for struct 'Item'
 inline auto pointerSize(Item* ptr) { return sizeof(ptr) + alignof(Item*) + sizeof(library::Handle<Item>); }
 
 struct Client
 {
-  // warn: use forward declaration instead of including the header for struct 'Item'
   library::Handle<Item> item;
   Handle<Item> unrelated;
   not_shared_ptr<Item> unrelatedName;
-  // warn: use forward declaration instead of including the header for struct 'Item'
   HandleList<Item> list;
-  // warn: use forward declaration instead of including the header for struct 'Item'
   Collection<int, std::optional<other::Owner<Item const>>> owners;
-  // warn: use forward declaration instead of including the header for struct 'Item'
   std::pair<Stored, std::vector<library::Handle<Item>>> values;
+
+  ItemAlias* alias;
+  std::unique_ptr<ItemAlias> owned;
+  std::vector<std::shared_ptr<ItemAlias const>> aliases;
 
   std::optional<Handle<Item>> wrongNamespace;
   std::vector<other::shared_ptr<Item>> nonstandard;

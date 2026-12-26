@@ -26,6 +26,24 @@ struct State
   std::optional<int> _optKey;
 };
 
+// This check tests the optional word, not where a field prefix belongs.
+class Cache
+{
+  std::optional<int> optKey;
+};
+
+void unused(std::optional<int>, std::optional<int> _);
+
+void prefixed(std::optional<int> _optUser)
+{
+  auto _optCopy = _optUser;
+  // warn: std::optional variable '__optUser' should start with 'opt'
+  auto __optUser = _optUser;
+  if (_optCopy != std::nullopt && optKey == std::nullopt)
+  {
+  }
+}
+
 struct Result
 {
   bool has_value() const;
@@ -68,6 +86,13 @@ std::optional<int> OPT_KEY;
 std::optional<int> OptKey;
 constexpr std::optional<int> kOptKey;
 constexpr std::optional<int> k_opt_key;
+// warn: std::optional variable 'k_' should start with 'opt'
+constexpr std::optional<int> k_;
+constexpr std::optional<int> _kOptKey;
+// warn: std::optional variable '_k_opt_key' should start with 'opt'
+constexpr std::optional<int> _k_opt_key;
+// warn: std::optional variable 'k__opt_key' should start with 'opt'
+constexpr std::optional<int> k__opt_key;
 // warn: std::optional variable 'kOptions' should start with 'opt'
 constexpr std::optional<int> kOptions;
 // warn: std::optional variable 'koptKey' should start with 'opt'

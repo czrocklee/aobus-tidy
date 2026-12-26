@@ -29,6 +29,7 @@
 #include <cstddef>
 #include <string>
 #include <tuple>
+#include <utility>
 
 namespace clang::tidy::aobus
 {
@@ -37,15 +38,23 @@ namespace clang::tidy::aobus
     // Two leading slashes name a network share on Windows, but have no special meaning on other platforms.
     llvm::StringRef singleSlash(llvm::StringRef path)
     {
-      return llvm::sys::path::is_style_posix(llvm::sys::path::Style::native) && path.starts_with("//")
-               ? path.drop_front(path.find_first_not_of('/') - 1)
-               : path;
+      while (llvm::sys::path::is_style_posix(llvm::sys::path::Style::native) && path.starts_with("//"))
+      {
+        path = path.drop_front();
+      }
+
+      return path;
     }
 
-    std::string normalize(llvm::StringRef text)
+    std::string normalize(llvm::StringRef text, bool windows)
     {
       auto path = PathBuffer{text};
-      std::ranges::replace(path, '\\', '/');
+
+      if (windows)
+      {
+        std::ranges::replace(path, '\\', '/');
+      }
+
       std::ignore = llvm::sys::path::remove_dots(path, true, llvm::sys::path::Style::posix);
 
       while (path.size() > 1 && path.back() == '/')
@@ -92,28 +101,50 @@ namespace clang::tidy::aobus
       return;
     }
 
+    bool hasInvalidPath = false;
+
     for (auto const& value : *roots)
     {
-      auto const optRoot = value.getAsString().transform(singleSlash);
+      auto expanded = expandPathVariables(value.getAsString().value_or(""));
 
-      if (!optRoot || optRoot->contains('\0') ||
-          (!llvm::sys::path::is_absolute(*optRoot, llvm::sys::path::Style::posix) &&
-           !llvm::sys::path::is_absolute(*optRoot, llvm::sys::path::Style::windows_backslash)))
+      if (!expanded)
+      {
+        check.configurationDiag("invalid SourceRoots entry: %0") << llvm::toString(expanded.takeError());
+        continue;
+      }
+
+      auto const root = singleSlash(*expanded);
+      bool const windows = llvm::sys::path::is_absolute(root, llvm::sys::path::Style::windows_backslash);
+
+      if (root.contains('\0') || (!windows && !llvm::sys::path::is_absolute(root, llvm::sys::path::Style::posix)))
+      {
+        hasInvalidPath = true;
+        continue;
+      }
+
+      if (_excludedPattern.empty())
       {
         continue;
       }
 
-      bool const windows =
-        (optRoot->size() >= 2 && (*optRoot)[1] == ':') || optRoot->starts_with("//") || optRoot->starts_with(R"(\\)");
+      auto path = normalize(root, windows);
       auto real = PathBuffer{};
+      auto realPath = llvm::sys::fs::real_path(root, real) ? path : normalize(real, windows);
+
+      // Folding link/.. can change the directory. Keep a matching alias for longest-root selection.
+      if (path != realPath && containsParentDirectory(root) && !llvm::sys::fs::equivalent(path, realPath))
+      {
+        path = realPath;
+      }
+
       _roots.push_back({
-        .path = normalize(*optRoot),
-        .realPath = normalize(llvm::sys::fs::real_path(*optRoot, real) ? *optRoot : llvm::StringRef{real}),
+        .path = std::move(path),
+        .realPath = std::move(realPath),
         .windows = windows,
       });
     }
 
-    if (_roots.size() != roots->size())
+    if (hasInvalidPath)
     {
       check.configurationDiag("invalid SourceRoots entry: expected an absolute path string");
     }
@@ -170,7 +201,7 @@ namespace clang::tidy::aobus
       return false;
     }
 
-    if (_roots.empty() || _excludedPattern.empty())
+    if (_roots.empty())
     {
       return true;
     }

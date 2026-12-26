@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include "analysis/LookupIndex.h"
+
 #include <clang-tidy/ClangTidyCheck.h>
 #include <clang-tidy/ClangTidyDiagnosticConsumer.h>
 #include <clang-tidy/ClangTidyOptions.h>
@@ -28,6 +30,7 @@ namespace clang::tidy::aobus
   private:
     std::vector<StringRef> const _taskTypes;
     StringRef const _suffix;
+    LookupIndex _lookupIndex;
     llvm::SmallPtrSet<FunctionDecl const*, 16> _diagnosedFunctions;
   };
 } // namespace clang::tidy::aobus

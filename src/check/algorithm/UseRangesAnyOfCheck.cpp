@@ -54,8 +54,11 @@ namespace clang::tidy::aobus
 
   void UseRangesAnyOfCheck::check(MatchFinder::MatchResult const& result)
   {
-    _context = result.Context;
-    _candidates.push_back(result.Nodes);
+    if (algorithm::isEditableComparison(result.Nodes, *result.SourceManager))
+    {
+      _context = result.Context;
+      _candidates.push_back(result.Nodes);
+    }
   }
 
   void UseRangesAnyOfCheck::onEndOfTranslationUnit()
@@ -64,12 +67,9 @@ namespace clang::tidy::aobus
 
     for (auto const& nodes : _candidates)
     {
-      auto const& comparison = *algorithm::findComparison(nodes);
-
-      if (algorithm::isEndOfSearchRange(nodes, *_context) &&
-          algorithm::isEditable(comparison, _context->getSourceManager()))
+      if (algorithm::isEndOfSearchRange(nodes, *_context))
       {
-        findings.push_back({.expression = &comparison, .message = messageFor(nodes)});
+        findings.push_back({.expression = algorithm::findComparison(nodes), .message = messageFor(nodes)});
       }
     }
 

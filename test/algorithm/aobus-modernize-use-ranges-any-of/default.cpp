@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 
+#include "algorithm/range-end.h"
+
 #include <algorithm>
 #include <functional>
 #include <iterator>
@@ -30,6 +32,21 @@ constexpr CustomRange range;
 constexpr auto nonzero = [](int i) { return i != 0; };
 static_assert(std::ranges::find_if(range, nonzero) == range.cend());
 static_assert(!std::ranges::none_of(range, nonzero));
+
+template<class Range>
+constexpr bool supportsFindIf =
+  requires(Range const& values) { std::ranges::find_if(values, nonzero) != values.end(); };
+static_assert(supportsFindIf<Values> && !supportsFindIf<int[2]>);
+static_assert(requires(int const (&values)[2]) { std::ranges::any_of(values, nonzero); });
+
+template<class Range>
+  requires supportsFindIf<Range>
+bool hasNonzero(Range const& values)
+{
+  // warn: use std::ranges::any_of instead of std::ranges::find_if != end()
+  return std::ranges::find_if(values, nonzero) != values.end();
+}
+template bool hasNonzero(Values const&);
 
 struct Truncated : CustomRange
 {
@@ -153,96 +170,21 @@ void iterators(std::list<int>& list, std::map<int, int>& map, Values& v, std::li
   IS_END(std::ranges::find_if(v, nonzero));
 }
 
-// A search calls the free end() if the member does not return a sentinel.
-struct Prefix
-{
-  int data[3]{1, 2, 3};
-  constexpr int const* begin() const { return data; }
-  struct Point
-  {
-    int const* position;
-    Point() = delete;
-    constexpr Point(int const* pointer)
-      : position{pointer}
-    {
-    }
-    constexpr operator int const*() const { return position; }
-  };
-  constexpr Point end() const { return data + 1; }
-  friend constexpr int const* end(Prefix const& prefix) { return prefix.data + 3; }
-};
-constexpr Prefix prefix;
 constexpr auto isTwo = [](int value) { return value == 2; };
+static_assert(std::sentinel_for<Limit, int const*>);
+static_assert((std::ranges::find_if(limited, isTwo) != limited.end()).result);
+static_assert(&(std::ranges::find_if(limited, isTwo) == limited.end()) == &Limit::answers[0]);
+// warn: use std::ranges::any_of instead of std::ranges::find_if != end()
+static_assert(limited.end() != std::ranges::find_if(limited, isTwo));
+
 static_assert(std::ranges::find_if(prefix, isTwo) == prefix.end());
 static_assert(std::ranges::any_of(prefix, isTwo));
 
-// The free end() can also take an object that the range converts to.
-struct View
-{
-  int const* last;
-};
-constexpr int const* end(View view)
-{
-  return view.last;
-}
-struct Convertible
-{
-  int data[3]{1, 2, 3};
-  constexpr int const* begin() const { return data; }
-  constexpr Prefix::Point end() const { return data + 1; }
-  constexpr operator View() const { return {data + 3}; }
-};
-struct Sentinel
-{
-  int const* last;
-  constexpr Sentinel(struct Wrapped const& range);
-};
-struct Wrapped
-{
-  int data[3]{1, 2, 3};
-  constexpr int const* begin() const { return data; }
-  constexpr Prefix::Point end() const { return data + 1; }
-};
-constexpr Sentinel::Sentinel(Wrapped const& wrapped)
-  : last{wrapped.data + 3}
-{
-}
-constexpr int const* end(Sentinel sentinel)
-{
-  return sentinel.last;
-}
-constexpr Convertible convertible;
-constexpr Wrapped wrapped;
 static_assert(std::ranges::find_if(convertible, isTwo) == convertible.end());
 static_assert(std::ranges::any_of(convertible, isTwo));
 static_assert(std::ranges::find_if(wrapped, isTwo) == wrapped.end());
 static_assert(std::ranges::any_of(wrapped, isTwo));
 
-// Only one of the functions called end() returns the end that the search uses.
-struct Overlaid
-{
-  int data[3]{1, 2, 3};
-  constexpr int const* begin() const { return data; }
-  constexpr int const* end() const { return data + 3; }
-  template<int Size>
-  constexpr int const* end() const
-  {
-    return data + Size;
-  }
-};
-struct Dispatching
-{
-  int data[3]{1, 2, 3};
-  constexpr int const* begin() const { return data; }
-  virtual constexpr int const* end() const { return data + 3; }
-};
-struct Shortened : Dispatching
-{
-  constexpr int const* end() const override { return data + 1; }
-};
-constexpr Overlaid overlaid;
-constexpr Shortened shortened;
-constexpr Dispatching const& dispatching = shortened;
 static_assert(std::ranges::find_if(overlaid, isTwo) == overlaid.end<1>());
 static_assert(!std::ranges::none_of(overlaid, isTwo));
 static_assert(std::ranges::find_if(dispatching, isTwo) != dispatching.Dispatching::end());
@@ -262,23 +204,6 @@ bool pollStatus(std::vector<int>& registers)
   return std::ranges::find_if(status, nonzero) != status.end();
 }
 
-// The search prefers a member that returns a sentinel to any free end().
-struct Preferred
-{
-  int data[3]{1, 2, 3};
-  constexpr int const* begin() const { return data; }
-  constexpr int const* end() const { return data + 3; }
-  friend constexpr int const* end(Preferred const& range) { return range.data + 1; }
-};
-struct Mutable
-{
-  int data[3]{1, 2, 3};
-  constexpr int* begin() { return data; }
-  constexpr int* end() { return data + 3; }
-  constexpr int const* begin() const { return data; }
-  constexpr int const* end() const { return data + 1; }
-};
-constexpr Preferred preferred;
 constexpr bool findsInMutable()
 {
   Mutable range;
@@ -300,6 +225,29 @@ constexpr bool isAbsent(Range const& range)
 }
 static_assert(isMissing(prefix) && !isMissing(preferred) && !isMissing(overlaid));
 static_assert(!isAbsent(preferred) && !isAbsent(overlaid));
+
+template<class... Ranges>
+constexpr bool allHaveTwo(Ranges const&... ranges)
+{
+  return ((std::ranges::find_if(ranges, isTwo) != ranges.end()) && ...);
+}
+static_assert(!allHaveTwo(preferred, prefix));
+
+// Each search qualifies by itself, but one spelling cannot mean both any_of and !all_of.
+template<auto&... search>
+bool differentSearches(Values const& range)
+{
+  return ((search(range, isTwo) != range.end()) && ...);
+}
+template<auto&... search>
+bool sameSearches(Values const& range)
+{
+  // warn: use std::ranges::any_of instead of std::ranges::find_if != end()
+  return ((search(range, isTwo) != range.end()) && ...);
+}
+template bool differentSearches<std::ranges::find_if, std::ranges::find_if_not>(Values const&);
+template bool sameSearches<std::ranges::find_if, std::ranges::find_if>(Values const&);
+
 // warn: use std::ranges::any_of instead of std::ranges::find_if != end()
 static_assert(std::ranges::find_if(preferred, isTwo) != preferred.end());
 // warn: use std::ranges::any_of instead of std::ranges::find_if != end()

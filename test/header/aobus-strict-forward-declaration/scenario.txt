@@ -1,7 +1,122 @@
 # SPDX-License-Identifier: MIT
 #
-# Each case replaces the include of x.h with a forward declaration and compiles
+# Cases with `forward:` replace the include of x.h with a forward declaration and compile
 # the result, so the compiler, not the check, decides whether advice is valid.
+
+=== mixed_case_header
+checks: aobus-readability-header-function-definition,aobus-strict-forward-declaration
+main: main.Hh
+forward: struct X;
+after: compiles
+--- x.h
+struct X { };
+inline int included(int i) { ++i; return i; }
+--- main.Hh
+// warn at #: replace this include with forward declaration: struct X; [aobus-strict-forward-declaration]$
+#include "x.h"
+void use(X* x);
+inline int next(int i) { ++i; return i; } // warn: [aobus-readability-header-function-definition]
+
+=== hxx_header
+main: main.hxx
+forward: struct X;
+after: compiles
+--- x.h
+struct X { };
+--- main.hxx
+// warn at #: replace this include with forward declaration: struct X;$
+#include "x.h"
+void use(X* x);
+
+=== implementation_fragment
+checks: aobus-readability-header-function-definition,aobus-strict-forward-declaration
+main: main.iPp
+--- x.h
+struct X { };
+--- main.iPp
+#include "x.h"
+void use(X* x);
+inline int next(int i) { ++i; return i; }
+
+=== configured_fragment
+checks: aobus-readability-header-function-definition,aobus-strict-forward-declaration
+main: main.iPp
+header-extensions: ["hh", "IpP"]
+forward: struct X;
+after: compiles
+--- x.h
+struct X { };
+--- main.iPp
+// warn at #: replace this include with forward declaration: struct X; [aobus-strict-forward-declaration]$
+#include "x.h"
+void use(X* x);
+inline int next(int i) { ++i; return i; } // warn: [aobus-readability-header-function-definition]
+
+=== configured_extensions_replace_defaults
+checks: aobus-readability-header-function-definition,aobus-strict-forward-declaration
+header-extensions: ["ipp"]
+--- x.h
+struct X { };
+--- main.h
+#include "x.h"
+void use(X* x);
+inline int next(int i) { ++i; return i; }
+
+=== empty_extension_list
+checks: aobus-readability-header-function-definition,aobus-strict-forward-declaration
+header-extensions: []
+--- x.h
+struct X { };
+--- main.h
+#include "x.h"
+void use(X* x);
+inline int next(int i) { ++i; return i; }
+
+=== no_extension
+checks: aobus-readability-header-function-definition,aobus-strict-forward-declaration
+main: main
+header-extensions: [""]
+--- x.h
+struct X { };
+--- main
+#include "x.h"
+void use(X* x);
+inline int next(int i) { ++i; return i; }
+
+=== empty_extension
+checks: aobus-readability-header-function-definition,aobus-strict-forward-declaration
+main: main.
+header-extensions: [""]
+forward: struct X;
+after: compiles
+--- x.h
+struct X { };
+--- main.
+// warn at #: replace this include with forward declaration: struct X; [aobus-strict-forward-declaration]$
+#include "x.h"
+void use(X* x);
+inline int next(int i) { ++i; return i; } // warn: [aobus-readability-header-function-definition]
+
+=== source_with_presumed_header_name
+checks: aobus-readability-header-function-definition,aobus-strict-forward-declaration
+main: main.C
+--- x.h
+struct X { };
+--- main.C
+#include "x.h"
+#line 1 "main.h"
+void use(X* x);
+inline int next(int i) { ++i; return i; }
+
+=== c_header
+checks: aobus-readability-header-function-definition,aobus-strict-forward-declaration
+flags: -xc -std=c23
+--- x.h
+struct X { int i; };
+--- main.h
+#include "x.h"
+void use(struct X* x);
+inline int next(int i) { ++i; return i; }
 
 === default_arg_aggregate
 forward: struct X;
@@ -438,9 +553,9 @@ after: compiles
 --- x.h
 struct X { };
 --- main.h
+// warn at #: replace this include with forward declaration: struct X;$
 #include "x.h"
 #include <memory>
-// warn: use forward declaration instead of including the header for struct 'X'
 void byref(std::shared_ptr<X> const& x);
 
 === friend_only
@@ -449,8 +564,8 @@ after: compiles
 --- x.h
 struct X { };
 --- main.h
+// warn at #: replace this include with forward declaration: struct X;$
 #include "x.h"
-// warn: use forward declaration instead of including the header for struct 'X'
 struct Y { friend struct X; X* p; };
 
 === sink_unique
@@ -479,13 +594,13 @@ struct X : B { };
 inline std::shared_ptr<X> down(std::shared_ptr<B> const& b, X* fallback) { (void)fallback; return std::static_pointer_cast<X>(b); }
 
 === nested_ns_name
-forward: namespace a::inline v1 { class X; }
+forward: namespace a { inline namespace v1 { class X; } }
 after: compiles
 --- x.h
 namespace a::inline v1 { class X { }; }
 --- main.h
+// warn at #: replace this include with forward declaration: namespace a { inline namespace v1 { class X; } }$
 #include "x.h"
-// warn: use forward declaration instead of including the header for class 'a::v1::X'
 void run(a::X const& x);
 
 === span_field
@@ -565,11 +680,10 @@ after: compiles
 --- x.h
 struct X { double a; };
 --- main.h
+// warn at #: replace this include with forward declaration: struct X;$
 #include "x.h"
 inline bool same(
-  // warn: use forward declaration instead of including the header for struct 'X'
   X const& a,
-  // warn: use forward declaration instead of including the header for struct 'X'
   X const& b) { return &a == &b; }
 
 === addressof_only
@@ -578,12 +692,11 @@ after: compiles
 --- x.h
 struct X { double a; };
 --- main.h
+// warn at #: replace this include with forward declaration: struct X;$
 #include "x.h"
 struct S {
-  // warn: use forward declaration instead of including the header for struct 'X'
   explicit S(X& x) : _x{x} {}
   X& get() { return _x; }
-  // warn: use forward declaration instead of including the header for struct 'X'
   X& _x;
 };
 
@@ -593,8 +706,8 @@ after: compiles
 --- x.h
 struct X { double a; };
 --- main.h
+// warn at #: replace this include with forward declaration: struct X;$
 #include "x.h"
-// warn: use forward declaration instead of including the header for struct 'X'
 inline X& deref(X* p) { return *p; }
 
 === cond_member_ptr
@@ -766,8 +879,8 @@ after: compiles
 --- x.h
 struct X { int a; };
 --- main.h
+// warn at #: replace this include with forward declaration: struct X;$
 #include "x.h"
-// warn: use forward declaration instead of including the header for struct 'X'
 void draw(X items[], int count);
 
 === array_param_n
@@ -776,8 +889,8 @@ after: compiles
 --- x.h
 struct X { int a; };
 --- main.h
+// warn at #: replace this include with forward declaration: struct X;$
 #include "x.h"
-// warn: use forward declaration instead of including the header for struct 'X'
 void draw(X const items[4]);
 
 === inherited_typedef
@@ -1016,9 +1129,9 @@ after: compiles
 --- x.h
 struct X { int a; };
 --- main.h
+// warn at #: replace this include with forward declaration: struct X;$
 #include "x.h"
 #include <memory>
-// warn: use forward declaration instead of including the header for struct 'X'
 struct S { S(); ~S(); X& get() { return *p; } explicit operator bool() const { return p != nullptr; } std::unique_ptr<X> p; };
 
 === unique_default_ctor
@@ -1047,9 +1160,9 @@ after: compiles
 --- x.h
 struct X { int a; };
 --- main.h
+// warn at #: replace this include with forward declaration: struct X;$
 #include "x.h"
 #include <memory>
-// warn: use forward declaration instead of including the header for struct 'X'
 struct S { std::shared_ptr<X> p; void set(std::unique_ptr<X> x); };
 
 === range_views
@@ -1099,8 +1212,8 @@ after: compiles
 --- x.h
 struct X { int a; };
 --- main.h
+// warn at #: replace this include with forward declaration: struct X;$
 #include "x.h"
-// warn: use forward declaration instead of including the header for struct 'X'
 void f(struct X* p);
 
 === class_nested_fwd_in_ns
@@ -1109,8 +1222,8 @@ after: compiles
 --- x.h
 namespace a { struct X { int v; }; }
 --- main.h
+// warn at #: replace this include with forward declaration: namespace a { struct X; }$
 #include "x.h"
-// warn: use forward declaration instead of including the header for struct 'a::X'
 namespace b { struct X; void f(a::X* p); }
 
 === factory_call
@@ -1296,8 +1409,8 @@ after: compiles
 --- x.h
 struct X { };
 --- main.h
+// warn at #: replace this include with forward declaration: struct X;$
 #include "x.h"
-// warn: use forward declaration instead of including the header for struct 'X'
 void create(X** out);
 
 === container_of_pointers
@@ -1306,9 +1419,9 @@ after: compiles
 --- x.h
 struct X { };
 --- main.h
+// warn at #: replace this include with forward declaration: struct X;$
 #include "x.h"
 #include <vector>
-// warn: use forward declaration instead of including the header for struct 'X'
 struct S { std::vector<X*> all; };
 
 === array_of_pointers
@@ -1317,8 +1430,8 @@ after: compiles
 --- x.h
 struct X { };
 --- main.h
+// warn at #: replace this include with forward declaration: struct X;$
 #include "x.h"
-// warn: use forward declaration instead of including the header for struct 'X'
 struct S { X* all[4]; };
 
 === member_pointer_layout
@@ -1342,6 +1455,126 @@ struct X { };
 --- main.h
 void run(X const& x);
 
+=== already_declared_in_main
+forward: struct X;
+after: compiles
+--- x.h
+struct X { };
+--- main.h
+#include "x.h"
+struct X;
+void inspect(X const& object);
+
+=== only_an_alias_is_written
+forward: struct X;
+after: compiles
+--- x.h
+#pragma once
+struct X { };
+--- alias.h
+#include "x.h"
+using Alias = X;
+--- main.h
+#include "x.h"
+#include "alias.h"
+#include <memory>
+struct Client { Alias* alias; std::unique_ptr<Alias> owned; };
+
+=== sibling_stored_by_value
+forward: struct X; struct Stored;
+after: breaks
+--- x.h
+struct X { }; struct Stored { };
+--- main.h
+#include "x.h"
+#include <memory>
+#include <variant>
+struct Client { std::variant<Stored, std::shared_ptr<Stored>, std::shared_ptr<X>> choice; };
+
+=== sibling_used_as_deleter
+forward: struct X;
+after: breaks
+--- x.h
+struct X { }; struct ScalarDeleter { void operator()(int*) const; };
+--- main.h
+#include "x.h"
+#include <memory>
+struct Client { std::unique_ptr<int, ScalarDeleter> scalar; std::shared_ptr<X> peer; };
+
+=== nested_standard_smart_pointers
+forward: struct X; struct Y;
+after: compiles
+--- x.h
+struct X { }; struct Y { };
+--- main.h
+// warn at #: replace this include with forward declarations: struct X; struct Y;$
+#include "x.h"
+#include <map>
+#include <memory>
+#include <optional>
+#include <variant>
+#include <vector>
+struct Client {
+  std::map<int, std::vector<std::unique_ptr<X>>> objects;
+  std::variant<int, std::optional<std::shared_ptr<Y const>>> choice;
+};
+
+=== custom_smart_pointer_alias
+option: CustomSmartPointerNames=::library::Handle
+forward: struct X;
+after: compiles
+--- x.h
+struct X { };
+--- main.h
+// warn at #: replace this include with forward declaration: struct X;$
+#include "x.h"
+#include <vector>
+namespace library { template <class T> struct Handle { T* value; }; }
+template <class T> using HandleList = std::vector<library::Handle<T>>;
+struct Client { HandleList<X> objects; };
+
+=== custom_smart_pointer_in_dependent_pair
+option: CustomSmartPointerNames=::library::Handle
+forward: struct X;
+after: compiles
+--- x.h
+struct X { };
+--- main.h
+// warn at #: replace this include with forward declaration: struct X;$
+#include "x.h"
+#include <utility>
+namespace library { template <class T> struct Handle { T* value; }; }
+template <class T> struct Pending { std::pair<T, library::Handle<X>> knownPointee; };
+
+=== nested_custom_smart_pointer
+option: CustomSmartPointerNames=Owner
+forward: struct X;
+after: compiles
+--- x.h
+struct X { };
+--- main.h
+// warn at #: replace this include with forward declaration: struct X;$
+#include "x.h"
+#include <optional>
+namespace other { template <class T> struct Owner { T* value; }; }
+template <class... T> struct Collection { };
+struct Client { Collection<int, std::optional<other::Owner<X const>>> owners; };
+
+=== unrelated_wrappers
+option: CustomSmartPointerNames=::library::Handle
+forward: struct X;
+after: compiles
+--- x.h
+struct X { };
+--- main.h
+#include "x.h"
+#include <memory>
+template <class T> struct Handle { T* value; };
+namespace other { template <class T> struct shared_ptr { T* value; }; }
+template <class T> struct not_shared_ptr { T* value; };
+struct Client { Handle<X> otherNamespace; not_shared_ptr<X> unrelated; other::shared_ptr<X> nonstandard; std::weak_ptr<X> observer; };
+void submit(std::unique_ptr<X> item);
+
 === inline_namespace_option
 option: CustomSmartPointerNames=lib::v1::Ptr
 forward: struct X;
@@ -1351,9 +1584,9 @@ namespace lib::inline v1 { template <class T> struct Ptr { T* p; }; }
 --- x.h
 struct X { int a; };
 --- main.h
+// warn at #: replace this include with forward declaration: struct X;$
 #include "x.h"
 #include "p.h"
-// warn: use forward declaration instead of including the header for struct 'X'
 struct S { lib::Ptr<X> p; };
 
 === opaque_template
@@ -1363,9 +1596,9 @@ after: compiles
 --- x.h
 struct X { ~X(); };
 --- main.h
+// warn at #: replace this include with forward declaration: struct X;$
 #include "x.h"
 template <class T> void destroy(T*& p);
-// warn: use forward declaration instead of including the header for struct 'X'
 inline void drop(X* x) { destroy(x); }
 
 === constrained_opaque_template
@@ -1551,9 +1784,9 @@ after: compiles
 --- x.h
 struct X { int value; };
 --- main.h
+// warn at #: replace this include with forward declaration: struct X;$
 #include "x.h"
 template <class T> struct Api { using pointer = T*; T* object; T& get() const; void set(T const& value); };
-// warn: use forward declaration instead of including the header for struct 'X'
 struct User { Api<X> active; X* current; };
 
 === storage_of_pointers
@@ -1563,9 +1796,9 @@ after: compiles
 --- x.h
 struct X { int value; };
 --- main.h
+// warn at #: replace this include with forward declaration: struct X;$
 #include "x.h"
 template <class T, int N> struct Inline { alignas(T) unsigned char bytes[N * sizeof(T)]; };
-// warn: use forward declaration instead of including the header for struct 'X'
 struct Pool { Inline<X*, 4> slots; };
 
 === alias_of_a_template_of_pointers
@@ -1574,10 +1807,10 @@ after: compiles
 --- x.h
 struct X { int value; };
 --- main.h
+// warn at #: replace this include with forward declaration: struct X;$
 #include "x.h"
 template <class T, int N> struct Ring { T* objects[N]; };
 template <class T> using Pair = Ring<T, 2>;
-// warn: use forward declaration instead of including the header for struct 'X'
 struct User { Pair<X> active; X* current; };
 
 === dependent_return_type
@@ -1803,9 +2036,9 @@ after: compiles
 --- x.h
 struct X { int value; };
 --- main.h
+// warn at #: replace this include with forward declaration: struct X;$
 #include "x.h"
 #include <atomic>
-// warn: use forward declaration instead of including the header for struct 'X'
 struct Slot { std::atomic<X*> current; X* get() const { return current.load(); } };
 
 === reversed_pointers
@@ -1824,11 +2057,10 @@ after: compiles
 --- x.h
 struct X { int value; };
 --- main.h
+// warn at #: replace this include with forward declaration: struct X;$
 #include "x.h"
 struct List {
-  // warn: struct 'X'
   X* items[4];
-  // warn: struct 'X'
   X* find(X const* item) { for (auto*& next : items) { if (next == item && item) { return next ? next : nullptr; } } return nullptr; }
 };
 
@@ -1848,8 +2080,8 @@ after: compiles
 --- x.h
 struct X { int value; }; struct Token;
 --- main.h
+// warn at #: replace this include with forward declaration: struct X;$
 #include "x.h"
-// warn: use forward declaration instead of including the header for struct 'X'
 struct Interface { X* active; };
 
 === neighbour_declared_here
@@ -1858,9 +2090,9 @@ after: compiles
 --- x.h
 struct X { int value; }; struct Token;
 --- main.h
+// warn at #: replace this include with forward declaration: struct X;$
 #include "x.h"
 struct Token;
-// warn: use forward declaration instead of including the header for struct 'X'
 struct Interface { X* active; Token* token; };
 
 === neighbour_declared_later
@@ -1895,15 +2127,131 @@ struct Interface { X* active; void* get() { Token* token = nullptr; return token
 forward: struct X; struct Token;
 after: compiles
 --- x.h
-struct X { int value; }; struct Token { };
+struct Token { }; struct X { int value; };
 --- main.h
+// warn at #: replace this include with forward declarations: struct X; struct Token;$
 #include "x.h"
 struct Interface {
-  // warn: struct 'X'
   X* active;
-  // warn: struct 'Token'
   Token* token;
 };
+
+=== independent_replacements
+# Removing both includes would hide the need for X in both.h.
+forward: struct X;
+after: breaks
+--- x.h
+struct X { };
+--- both.h
+struct Y { X value; };
+--- main.h
+#include "x.h"
+// warn at #: replace this include with forward declaration: struct Y;$
+#include "both.h"
+struct Interface { X* x; Y* y; };
+
+=== late_transitive_include
+# The original include makes the second one a no-op.
+forward: struct X;
+after: breaks
+--- x.h
+#pragma once
+#ifdef LATE
+#error too late
+#endif
+struct X { };
+--- other.h
+#include "x.h"
+--- main.h
+#include "x.h"
+#define LATE
+#include "other.h"
+void use(X* x);
+
+=== literal_include_with_comments
+flags: -I@DIR@
+--- x.h
+struct X { };
+--- main.h
+// warn at #: replace this include with forward declaration: struct X;$
+  # /* project */ include /* interface */ <x.h> /* keep this comment */
+void use(X* object);
+
+=== macro_spelled_include
+--- x.h
+struct X { };
+--- main.h
+#define API_HEADER "x.h"
+#include API_HEADER
+void use(X* object);
+
+=== spliced_include_directive
+--- x.h
+struct X { };
+--- main.h
+#inc\
+lude "x.h"
+void use(X* object);
+
+=== duplicate_direct_include
+--- x.h
+#pragma once
+struct X { };
+--- main.h
+#include "x.h"
+#include "x.h"
+void use(X* x);
+
+=== four_trials_in_first_use_order
+forward: struct X;
+after: compiles
+--- x.h
+struct X { };
+--- a.h
+struct A { };
+--- b.h
+struct B { };
+--- c.h
+struct C { };
+--- d.h
+struct D { };
+--- main.h
+#include "x.h"
+// warn at #: replace this include with forward declaration: struct A;$
+#include "a.h"
+// warn at #: replace this include with forward declaration: struct B;$
+#include "b.h"
+// warn at #: replace this include with forward declaration: struct C;$
+#include "c.h"
+// warn at #: replace this include with forward declaration: struct D;$
+#include "d.h"
+void use(D* d, C* c, B* b, A* a, X* x);
+
+=== no_trial_left_for_isolation
+# X is still defined after the fourth replacement. The check cannot verify isolation.
+forward: struct X;
+after: compiles
+--- x.h
+#pragma once
+struct X { };
+--- other.h
+#include "x.h"
+--- a.h
+struct A { };
+--- b.h
+struct B { };
+--- c.h
+struct C { };
+--- main.h
+// warn at #: replace this include with forward declaration: struct A;$
+#include "a.h"
+// warn at #: replace this include with forward declaration: struct B;$
+#include "b.h"
+// warn at #: replace this include with forward declaration: struct C;$
+#include "c.h"
+#include "x.h"
+#include "other.h"
+void use(A* a, B* b, C* c, X* x);
 
 === elaborated_neighbour
 forward: struct X;
@@ -1911,8 +2259,8 @@ after: compiles
 --- x.h
 struct X { int value; }; struct Token;
 --- main.h
+// warn at #: replace this include with forward declaration: struct X;$
 #include "x.h"
-// warn: use forward declaration instead of including the header for struct 'X'
 struct Interface { X* active; struct Token* token; };
 
 === template_template_argument
@@ -2001,10 +2349,10 @@ after: compiles
 --- x.h
 struct X { int value; };
 --- main.h
+// warn at #: replace this include with forward declaration: struct X;$
 #include "x.h"
 template <class T> struct Slot { T value; };
 template <class T> struct Slot<T*> { T* value; char buffer[sizeof(T*)]; };
-// warn: use forward declaration instead of including the header for struct 'X'
 struct Pool { Slot<X*> slot; };
 
 === constrained_member
@@ -2219,6 +2567,7 @@ struct X {
 #include "names.def"
 };
 --- main.h
+// warn at #: replace this include with forward declaration: struct X;$
 #include "x.h"
 enum class Name {
 #define NAME(ID) ID,
@@ -2226,7 +2575,6 @@ enum class Name {
 };
 struct S {
   Name name;
-  // warn: use forward declaration instead of including the header for struct 'X'
   X* x;
 };
 
@@ -2254,9 +2602,9 @@ using Size = unsigned long;
 #include "size.h"
 struct X { Size a; };
 --- main.h
+// warn at #: replace this include with forward declaration: struct X;$
 #include "x.h"
 #include "size.h"
-// warn at x: use forward declaration instead of including the header for struct 'X'
 struct S { X* x; Size size; };
 
 === class_that_another_header_also_includes
@@ -2270,10 +2618,10 @@ struct X { int a; };
 #include "x.h"
 struct Other { X* x; };
 --- main.h
+// warn at #: replace this include with forward declaration: struct X;$
 #include "x.h"
 #include "other.h"
 struct S {
-  // warn: use forward declaration instead of including the header for struct 'X'
   X* x;
   Other other;
 };
@@ -2366,13 +2714,12 @@ after: compiles
 --- x.h
 struct X { int value; };
 --- main.h
+// warn at #: replace this include with forward declaration: struct X;$
 #include "x.h"
 template <class T> struct Holder {
-  // warn: use forward declaration instead of including the header for struct 'X'
   X* object;
   T value;
   X* get() const { return object; }
-  // warn: use forward declaration instead of including the header for struct 'X'
   void set(X* next) { object = next; }
 };
 
@@ -2462,12 +2809,11 @@ after: compiles
 --- x.h
 struct X { int value; };
 --- main.h
+// warn at #: replace this include with forward declaration: struct X;$
 #include "x.h"
 struct Holder {
-  // warn: use forward declaration instead of including the header for struct 'X'
   explicit Holder(X* next) : object(next) {}
   Holder() : Holder(nullptr) {}
-  // warn: use forward declaration instead of including the header for struct 'X'
   X* object;
 };
 
@@ -3231,11 +3577,11 @@ long deduce(...);
 #include "base.h"
 struct X { int value; };
 --- main.h
+// warn at #: replace this include with forward declaration: struct X;$
 #include "x.h"
 #include "base.h"
 struct Known : Base { };
 struct Client {
-  // warn: use forward declaration instead of including the header for struct 'X'
   X* object = nullptr;
   int number = pick(object);
   unsigned tag : pick(static_cast<Known*>(nullptr));
@@ -3250,14 +3596,13 @@ after: compiles
 --- x.h
 struct X { int value; };
 --- main.h
+// warn at #: replace this include with forward declaration: struct X;$
 #include "x.h"
 #include <algorithm>
 #include <span>
 #include <vector>
 struct Client {
-  // warn: use forward declaration instead of including the header for struct 'X'
   std::span<X* const> objects;
-  // warn: use forward declaration instead of including the header for struct 'X'
   bool contains(std::vector<X*> const& others) const {
     return std::ranges::find(others, nullptr) != others.end();
   }
@@ -3327,9 +3672,9 @@ after: compiles
 --- x.h
 struct X { int value; };
 --- main.h
+// warn at #: replace this include with forward declaration: struct X;$
 #include "x.h"
 #include <typeinfo>
-// warn: use forward declaration instead of including the header for struct 'X'
 inline bool match(X* object, std::type_info const& other) { return object != nullptr && typeid(int) == other; }
 
 === quiet_question_about_another_class
@@ -3338,11 +3683,11 @@ after: compiles
 --- x.h
 struct X { void reset(); };
 --- main.h
+// warn at #: replace this include with forward declaration: struct X;$
 #include "x.h"
 template <class T> concept Resettable = requires(T& value) { value.reset(); };
 struct Known { void reset(); };
 struct Client {
-  // warn: use forward declaration instead of including the header for struct 'X'
   X* object;
   unsigned tag : (Resettable<Known> ? 8 : 1);
 };
@@ -3353,10 +3698,10 @@ after: compiles
 --- x.h
 struct X { void reset(); };
 --- main.h
+// warn at #: replace this include with forward declaration: struct X;$
 #include "x.h"
 #include <type_traits>
 struct Client {
-  // warn: use forward declaration instead of including the header for struct 'X'
   X* object;
   static constexpr bool value = std::is_trivially_copyable_v<X*>;
 };
@@ -3368,15 +3713,13 @@ after: compiles
 --- x.h
 struct X { void reset(); };
 --- main.h
+// warn at #: replace this include with forward declaration: struct X;$
 #include "x.h"
 #include <optional>
 #include <vector>
 struct Client {
-  // warn: use forward declaration instead of including the header for struct 'X'
   std::vector<X*> objects;
-  // warn: use forward declaration instead of including the header for struct 'X'
   std::optional<X*> selected;
-  // warn: use forward declaration instead of including the header for struct 'X'
   void add(X* object) { objects.push_back(object); selected = object; }
 };
 
@@ -3386,10 +3729,10 @@ after: compiles
 --- x.h
 struct X { void reset(); };
 --- main.h
+// warn at #: replace this include with forward declaration: struct X;$
 #include "x.h"
 template <class T> concept Resettable = requires(T& value) { value.reset(); };
 struct Client {
-  // warn: use forward declaration instead of including the header for struct 'X'
   X* object;
   template <Resettable T> void use(T& value) { value.reset(); }
 };
@@ -3452,6 +3795,7 @@ after: compiles
 --- x.h
 struct X { int value; };
 --- main.h
+// warn at #: replace this include with forward declaration: struct X;$
 #include "x.h"
 template <class T, class U> struct Pair;
 using Level0 = X;
@@ -3461,7 +3805,6 @@ using Level3 = Pair<Level2, Level2>;
 using Level4 = Pair<Level3, Level3>;
 using Level5 = Pair<Level4, Level4>;
 struct Client {
-  // warn: use forward declaration instead of including the header for struct 'X'
   X* object;
   Level5* nested;
 };
@@ -3481,10 +3824,10 @@ template <class T> struct Info;
 template <class T> constexpr int sizeOf(T const&);
 struct X { int value; };
 --- main.h
+// warn at #: replace this include with forward declaration: struct X;$
 #include "x.h"
 #include "info.h"
 struct Client {
-  // warn: use forward declaration instead of including the header for struct 'X'
   X* object = nullptr;
   int size = Info<X*>::size + sizeOf(object);
 };
@@ -3504,12 +3847,11 @@ template <class T> struct Info;
 template <class T> int sizeOf(T const&);
 struct X { int value; };
 --- main.h
+// warn at #: replace this include with forward declaration: struct X;$
 #include "x.h"
 #include "info.h"
 struct Client {
-  // warn: use forward declaration instead of including the header for struct 'X'
   X* object = nullptr;
-  // warn: use forward declaration instead of including the header for struct 'X'
   Info<X*>* info = nullptr;
   int size = sizeOf(object);
 };
@@ -3527,12 +3869,11 @@ template <class T> struct Info<T*> { static constexpr int size = 8; };
 struct X { int value; };
 inline constexpr int sizeOfX = Info<X*>::size;
 --- main.h
+// warn at #: replace this include with forward declaration: struct X;$
 #include "x.h"
 #include "info.h"
 struct Client {
-  // warn: use forward declaration instead of including the header for struct 'X'
   X* object;
-  // warn: use forward declaration instead of including the header for struct 'X'
   Info<X*>* info;
 };
 
@@ -3713,6 +4054,35 @@ struct Mode { char data[pick(static_cast<X*>(nullptr))]; };
 #include "more.h"
 struct Client { X* object; };
 
+=== changed_field_offset_with_the_same_size_and_alignment
+flags: -Wno-pragma-pack
+forward: struct X;
+after: changes __builtin_offsetof(Record, value) == 1
+--- x.h
+#pragma pack(1)
+struct X { };
+--- main.h
+#include "x.h"
+struct alignas(8) Record { char flag; int value; };
+#pragma pack()
+static_assert(sizeof(Record) == 8 && alignof(Record) == 8);
+void use(X* object);
+
+=== same_field_offsets_despite_packing
+flags: -Wno-pragma-pack
+forward: struct X;
+after: compiles
+--- x.h
+#pragma pack(1)
+struct X { };
+--- main.h
+// warn at #: replace this include with forward declaration: struct X;$
+#include "x.h"
+struct alignas(8) Record { int value; char flag; };
+#pragma pack()
+static_assert(__builtin_offsetof(Record, flag) == sizeof(int));
+void use(X* object);
+
 === quiet_enumerator_of_another_header
 forward: struct X;
 after: changes mode == 1
@@ -3797,6 +4167,111 @@ inline constexpr int mode() { return SCALE; }
 #include "more.h"
 struct Client { X* object; };
 
+=== changed_binary_operator_in_another_header
+forward: struct X;
+after: changes combine(5, 3) == 8
+--- x.h
+struct X { };
+#define OP +
+--- calc.h
+#ifndef OP
+#define OP -
+#endif
+constexpr int combine(int a, int b) { return a OP b; }
+#undef OP
+--- main.h
+#include "x.h"
+#include "calc.h"
+void use(X* object);
+
+=== changed_unary_operator_in_another_header
+forward: struct X;
+after: changes apply(5) == -5
+--- x.h
+struct X { };
+#define OP -
+--- calc.h
+#ifndef OP
+#define OP +
+#endif
+constexpr int apply(int a) { return OP a; }
+#undef OP
+--- main.h
+#include "x.h"
+#include "calc.h"
+void use(X* object);
+
+=== equivalent_operator_in_another_header
+forward: struct X;
+after: compiles
+--- x.h
+struct X { };
+#define OP and
+--- calc.h
+#ifndef OP
+#define OP &&
+#endif
+constexpr bool combine(bool a, bool b) { return a OP b; }
+#undef OP
+--- main.h
+// warn at #: replace this include with forward declaration: struct X;$
+#include "x.h"
+#include "calc.h"
+void use(X* object);
+
+=== changed_string_in_another_header
+forward: struct X;
+after: changes tag()[1] == '2'
+--- x.h
+struct X { };
+#define WIRE_TAG "v2"
+--- defaults.h
+#ifndef WIRE_TAG
+#define WIRE_TAG "v1"
+#endif
+constexpr char const* tag() { return WIRE_TAG; }
+#undef WIRE_TAG
+--- main.h
+#include "x.h"
+#include "defaults.h"
+void send(X* object);
+
+=== same_string_in_another_header
+forward: struct X;
+after: compiles
+--- x.h
+struct X { };
+#define WIRE_TAG "v" "1"
+--- defaults.h
+#ifndef WIRE_TAG
+#define WIRE_TAG "v1"
+#endif
+constexpr char const* tag() { return WIRE_TAG; }
+#undef WIRE_TAG
+--- main.h
+// warn at #: replace this include with forward declaration: struct X;$
+#include "x.h"
+#include "defaults.h"
+static_assert(tag()[1] == '1');
+void send(X* object);
+
+=== changed_string_after_a_null_character
+forward: struct X;
+after: changes tag[2] == u'2'
+--- x.h
+struct X { };
+#define WIRE_TAG u"v\0002"
+--- defaults.h
+#ifndef WIRE_TAG
+#define WIRE_TAG u"v\0001"
+#endif
+inline constexpr char16_t tag[] = WIRE_TAG;
+#undef WIRE_TAG
+--- main.h
+#include "x.h"
+#include "defaults.h"
+void send(X* object);
+
 === quiet_macro_branch_in_another_header
 forward: struct X;
 after: changes mode() == 1
@@ -3853,10 +4328,10 @@ struct Other { X* object; Holder<X>* holder; Holder<int> number; explicit(sizeof
 enum { scale = SCALE };
 #undef SCALE
 --- main.h
+// warn at #: replace this include with forward declaration: struct X;$
 #include "x.h"
 #include "more.h"
 struct Client {
-  // warn: use forward declaration instead of including the header for struct 'X'
   X* object;
   Other* other;
 };
@@ -3869,10 +4344,10 @@ after: compiles
 --- x.h
 struct X { int value; };
 --- main.h
+// warn at #: replace this include with forward declaration: struct X;$
 #include "x.h"
 #include <typeinfo>
 struct Client {
-  // warn: use forward declaration instead of including the header for struct 'X'
   X* object;
 };
 template <class T> auto& member() { return typeid(int T::*); }
@@ -3887,9 +4362,9 @@ after: compiles
 --- x.h
 struct X { int value; };
 --- main.h
+// warn at #: replace this include with forward declaration: struct X;$
 #include "x.h"
 struct Client {
-  // warn: use forward declaration instead of including the header for struct 'X'
   X* object;
 };
 template <class T> void dispose(T thing) { delete thing; }
@@ -4202,6 +4677,150 @@ constexpr int find()
 #include "more.h"
 struct Client { X* object; };
 
+=== registration_at_startup
+forward: struct X;
+after: compiles
+--- count.h
+#pragma once
+inline int count;
+--- x.h
+#include "count.h"
+struct X { X() { ++count; } };
+inline X builtin;
+--- main.h
+#include "count.h"
+#include "x.h"
+struct Registry { X* current; int size() const { return count; } };
+
+=== registration_in_a_transitive_header
+forward: struct X;
+after: compiles
+--- detail.h
+bool install();
+inline bool installed = install();
+--- x.h
+#include "detail.h"
+struct X { };
+--- main.h
+#include "x.h"
+struct Registry { X* current; };
+
+=== registration_order_in_included_headers
+# The first inclusion of first.h moves past second.h: the trace becomes 21 instead of 12.
+forward: struct X;
+after: compiles
+--- first.h
+#pragma once
+static int first = add(1);
+--- second.h
+static int second = add(2);
+--- x.h
+#include "first.h"
+struct X { };
+--- main.h
+inline int trace;
+inline int add(int digit) { return trace = trace * 10 + digit; }
+#include "x.h"
+#include "second.h"
+#include "first.h"
+void use(X* object);
+
+=== registration_order_across_the_main_file
+forward: struct X;
+after: compiles
+--- first.h
+#pragma once
+static int first = add(1);
+--- x.h
+#include "first.h"
+struct X { };
+--- main.h
+inline int trace;
+inline int add(int digit) { return trace = trace * 10 + digit; }
+#include "x.h"
+static int second = add(2);
+#include "first.h"
+void use(X* object);
+
+=== unchanged_registration_order
+forward: struct X;
+after: compiles
+--- first.h
+#pragma once
+static int first = add(1);
+--- x.h
+#include "first.h"
+struct X { };
+--- main.h
+inline int trace;
+inline int add(int digit) { return trace = trace * 10 + digit; }
+// warn at #: replace this include with forward declaration: struct X;$
+#include "x.h"
+#include "first.h"
+static int second = add(2);
+void use(X* object);
+
+=== startup_function
+forward: struct X;
+after: compiles
+--- x.h
+struct X { };
+void install();
+[[gnu::constructor]] static void init() { install(); }
+--- main.h
+#include "x.h"
+void use(X* object);
+
+=== shutdown_function
+forward: struct X;
+after: compiles
+--- x.h
+struct X { };
+void flush();
+[[gnu::destructor]] static void finish() { flush(); }
+--- main.h
+#include "x.h"
+void use(X* object);
+
+=== ordinary_function_and_startup_declaration
+forward: struct X;
+after: compiles
+--- x.h
+struct X { };
+[[gnu::constructor]] void install();
+static void init() { install(); }
+--- main.h
+// warn at #: replace this include with forward declaration: struct X;$
+#include "x.h"
+void use(X* object);
+
+=== cleanup_at_exit
+forward: struct X;
+after: compiles
+--- x.h
+void flush();
+struct Cleanup { ~Cleanup() { flush(); } };
+struct X { static inline constinit Cleanup cleanup{}; };
+--- main.h
+#include "x.h"
+struct Registry { X* current; };
+
+=== objects_without_lifetime_effects
+forward: struct X;
+after: compiles
+--- x.h
+struct X { constexpr X() {} };
+inline constinit X builtin;
+inline int count;
+inline int initialCount = count;
+struct Cleanup { ~Cleanup(); };
+extern Cleanup cleanup;
+template<class T> inline Cleanup perType;
+--- main.h
+// warn at #: replace this include with forward declaration: struct X;$
+#include "x.h"
+struct Registry { X* current; };
+
 === header_that_only_the_class_includes
 forward: struct X;
 after: compiles
@@ -4224,9 +4843,71 @@ struct X { int value; };
 #include "entries.inc"
 #undef ENTRY
 --- main.h
+// warn at #: replace this include with forward declaration: struct X;$
 #include "x.h"
 #include "more.h"
 struct Client
 {
-  X* object; // warn: struct 'X'
+  X* object;
 };
+
+=== changed_init_priority
+flags: --target=x86_64-unknown-linux-gnu
+forward: struct X;
+after: compiles
+--- x.h
+struct X { };
+#define PRIORITY 201
+--- registrations.h
+#ifndef PRIORITY
+#define PRIORITY 203
+#endif
+struct Registration { Registration(int); };
+[[gnu::init_priority(PRIORITY)]] static Registration one(1);
+[[gnu::init_priority(202)]] static Registration two(2);
+#undef PRIORITY
+--- main.h
+#include "x.h"
+#include "registrations.h"
+void use(X* object);
+
+=== unchanged_init_priority
+flags: --target=x86_64-unknown-linux-gnu
+forward: struct X;
+after: compiles
+--- x.h
+struct X { };
+#define PRIORITY 201
+--- registrations.h
+#ifndef PRIORITY
+#define PRIORITY 201
+#endif
+struct Registration { Registration(int); };
+[[gnu::init_priority(PRIORITY)]] static Registration one(1);
+[[gnu::init_priority(202)]] static Registration two(2);
+#undef PRIORITY
+--- main.h
+// warn at #: replace this include with forward declaration: struct X;$
+#include "x.h"
+#include "registrations.h"
+void use(X* object);
+
+=== removed_explicit_init_priority
+flags: --target=x86_64-unknown-linux-gnu
+forward: struct X;
+after: compiles
+--- x.h
+struct X { };
+#define PRIORITY [[gnu::init_priority(65535)]]
+--- registrations.h
+#ifndef PRIORITY
+#define PRIORITY
+#endif
+struct Registration { Registration(int); };
+static Registration one(1);
+PRIORITY static Registration two(2);
+#undef PRIORITY
+--- main.h
+#include "x.h"
+#include "registrations.h"
+void use(X* object);

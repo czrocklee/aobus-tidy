@@ -15,6 +15,7 @@
 #include <clang/AST/Expr.h>
 #include <clang/AST/ExprCXX.h>
 #include <clang/AST/OperationKinds.h>
+#include <clang/AST/Stmt.h>
 #include <clang/AST/Type.h>
 #include <clang/Basic/LLVM.h>
 #include <llvm/ADT/STLExtras.h>
@@ -129,6 +130,30 @@ namespace clang::tidy::aobus
       return isa<ImplicitValueInitExpr, CXXScalarValueInitExpr, CXXDefaultInitExpr>(expression) ||
              (optParts && llvm::all_of(optParts->initializers, isEmpty) &&
               (optParts->filler == nullptr || isEmpty(optParts->filler)));
+    }
+
+    // The expression behind a default isn't one of its children. source_location::current(), for example,
+    // gets its location from a default argument.
+    bool hasSourceLocationBuiltin(Stmt const* statement)
+    {
+      if (statement == nullptr)
+      {
+        return false;
+      }
+
+      if (auto const* member = dyn_cast<CXXDefaultInitExpr>(statement); member != nullptr)
+      {
+        return hasSourceLocationBuiltin(member->getExpr());
+      }
+
+      if (auto const* argument = dyn_cast<CXXDefaultArgExpr>(statement); argument != nullptr)
+      {
+        return hasSourceLocationBuiltin(argument->getExpr());
+      }
+
+      auto const* list = dyn_cast<InitListExpr>(statement);
+      return isa<SourceLocExpr>(statement) || (list != nullptr && hasSourceLocationBuiltin(list->getArrayFiller())) ||
+             llvm::any_of(statement->children(), hasSourceLocationBuiltin);
     }
 
     // Whether a constructor of the library sets all members of the object. This includes the members of other classes
@@ -307,10 +332,12 @@ namespace clang::tidy::aobus
       return true;
     }
 
-    // T() can call a constructor where T{} initializes an aggregate.
+    // T() can call a constructor where T{} initializes an aggregate. Defaults then run at the braces instead
+    // of at the implicit constructor's definition.
     auto const* construct = dyn_cast<CXXConstructExpr>(&left);
     bool const wasCleared = construct == nullptr || construct->requiresZeroInitialization();
     return isEmptyInitialization(left) && isEmptyInitialization(right) &&
-           (construct == nullptr || !isa<CXXConstructExpr>(right)) && (!wasCleared || canSetAllMembers(right));
+           (construct == nullptr || (!isa<CXXConstructExpr>(right) && !hasSourceLocationBuiltin(&right))) &&
+           (!wasCleared || canSetAllMembers(right));
   }
 } // namespace clang::tidy::aobus

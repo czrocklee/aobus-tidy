@@ -7,15 +7,15 @@
 #include <clang/AST/ASTContext.h>
 #include <clang/AST/DeclBase.h>
 #include <clang/AST/Expr.h>
+#include <clang/AST/ExprCXX.h>
 #include <clang/AST/RecursiveASTVisitor.h>
+#include <clang/Basic/LLVM.h>
 #include <clang/Basic/SourceLocation.h>
 #include <clang/Basic/SourceManager.h>
 #include <llvm/ADT/ArrayRef.h>
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/DenseSet.h>
-#include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/ScopeExit.h>
-#include <llvm/ADT/SmallPtrSet.h>
 
 #include <utility>
 
@@ -23,8 +23,14 @@ namespace clang::tidy::aobus
 {
   namespace
   {
-    // Compares the declarations that have code at the place of a finding with the ones that have a finding there.
-    //
+    // For overloaded comparisons Clang stores the operator token in getRParenLoc(). For an ordinary call the
+    // closing ')' stays the same even if another instantiation calls a function object instead of a method.
+    SourceLocation placeOf(Expr const& expression)
+    {
+      auto const* call = dyn_cast<CallExpr>(&expression);
+      return call != nullptr ? call->getRParenLoc() : expression.getExprLoc();
+    }
+
     // RecursiveASTVisitor customization points intentionally shadow its CRTP defaults.
     class InstantiationVisitor final : public RecursiveASTVisitor<InstantiationVisitor>
     {
@@ -34,8 +40,16 @@ namespace clang::tidy::aobus
       {
         for (auto const& finding : findings)
         {
-          _findings.insert(finding.expression);
-          _places.try_emplace(finding.expression->getExprLoc());
+          auto const [place, inserted] = _places.try_emplace(placeOf(*finding.expression), &finding);
+
+          if (!inserted && place->second != nullptr && place->second->message != finding.message)
+          {
+            place->second = nullptr;
+          }
+
+          // A rewritten != contributes one vote, not another for the == synthesized inside it.
+          auto const* rewritten = dyn_cast<CXXRewrittenBinaryOperator>(finding.expression);
+          _findings.insert(rewritten != nullptr ? rewritten->getDecomposedForm().InnerBinOp : finding.expression);
         }
       }
 
@@ -50,49 +64,33 @@ namespace clang::tidy::aobus
           return true;
         }
 
-        auto const* outer = std::exchange(_declaration, declaration);
-        auto const restore = llvm::scope_exit{[&] { _declaration = outer; }};
+        auto const outer = std::exchange(_isTemplated, declaration->isTemplated());
+        auto const restore = llvm::scope_exit{[&] { _isTemplated = outer; }};
         return RecursiveASTVisitor::TraverseDecl(declaration);
       }
 
       bool VisitExpr(Expr* expression)
       {
-        if (auto const place = _places.find(expression->getExprLoc()); place != _places.end())
+        // Each pack element has its own call or binary operator, even in a single instantiation.
+        // Implicit casts and other wrappers at the same location do not vote.
+        if (!_isTemplated && isa<CallExpr, BinaryOperator>(expression) && !_findings.contains(expression))
         {
-          auto& [all, agreeing] = place->second;
-
-          if (_findings.contains(expression))
-          {
-            agreeing.insert(_declaration);
-          }
-
-          // Only an instantiation tells what the code of a template does.
-          if (!_declaration->isTemplated())
-          {
-            all.insert(_declaration);
-          }
+          _places.erase(placeOf(*expression));
         }
 
         return true;
       }
 
-      bool isUnanimous(Finding const& finding) const
+      bool shouldReport(Finding const& finding) const
       {
-        auto const& [all, agreeing] = _places.at(finding.expression->getExprLoc());
-        return llvm::all_of(all, [&](Decl const* declaration) { return agreeing.contains(declaration); });
+        return _places.lookup(placeOf(*finding.expression)) == &finding;
       }
 
     private:
-      struct Place final
-      {
-        llvm::SmallPtrSet<Decl const*, 2> all;
-        llvm::SmallPtrSet<Decl const*, 2> agreeing;
-      };
-
       SourceManager const& _sources;
       llvm::DenseSet<Expr const*> _findings;
-      llvm::DenseMap<SourceLocation, Place> _places;
-      Decl const* _declaration = nullptr;
+      llvm::DenseMap<SourceLocation, Finding const*> _places;
+      bool _isTemplated = false;
     };
   } // namespace
 
@@ -108,7 +106,7 @@ namespace clang::tidy::aobus
 
     for (auto const& finding : findings)
     {
-      if (visitor.isUnanimous(finding))
+      if (visitor.shouldReport(finding))
       {
         check.diag(finding.expression->getBeginLoc(), finding.message);
       }

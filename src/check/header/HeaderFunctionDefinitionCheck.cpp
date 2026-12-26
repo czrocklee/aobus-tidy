@@ -3,6 +3,8 @@
 
 #include "HeaderFunctionDefinitionCheck.h"
 
+#include "analysis/SourceLocations.h"
+
 #include <clang/AST/ASTContext.h>
 #include <clang/AST/Attr.h>
 #include <clang/AST/Decl.h>
@@ -20,9 +22,7 @@
 #include <clang/Basic/SourceLocation.h>
 #include <clang/Basic/SourceManager.h>
 #include <clang/Basic/Specifiers.h>
-#include <llvm/ADT/StringRef.h>
 #include <llvm/Support/Casting.h>
-#include <llvm/Support/Path.h>
 
 using namespace clang::ast_matchers;
 
@@ -30,20 +30,12 @@ namespace clang::tidy::aobus
 {
   namespace
   {
-    bool isHeaderMainFile(SourceManager const& sourceManager)
-    {
-      auto const mainLocation = sourceManager.getLocForStartOfFile(sourceManager.getMainFileID());
-      auto const extension = llvm::sys::path::extension(sourceManager.getFilename(mainLocation));
-      return extension.equals_insensitive(".h") || extension.equals_insensitive(".hh") ||
-             extension.equals_insensitive(".hpp") || extension.equals_insensitive(".hxx");
-    }
-
     // The name and the start of the definition can expand in different files.
-    AST_MATCHER(FunctionDecl, isNamedInMainHeader)
+    AST_MATCHER(FunctionDecl, isNamedInMainFile)
     {
       auto const& sm = Finder->getASTContext().getSourceManager();
       auto const location = sm.getExpansionLoc(Node.getLocation());
-      return location.isValid() && sm.isWrittenInMainFile(location) && isHeaderMainFile(sm);
+      return location.isValid() && sm.isWrittenInMainFile(location);
     }
 
     bool isLambdaCallOperator(FunctionDecl const& function)
@@ -172,11 +164,16 @@ namespace clang::tidy::aobus
   void HeaderFunctionDefinitionCheck::registerMatchers(MatchFinder* finder)
   {
     finder->addMatcher(
-      functionDecl(isDefinition(), isNamedInMainHeader(), unless(isExpansionInSystemHeader())).bind("function"), this);
+      functionDecl(isDefinition(), isNamedInMainFile(), unless(isExpansionInSystemHeader())).bind("function"), this);
   }
 
   void HeaderFunctionDefinitionCheck::check(MatchFinder::MatchResult const& result)
   {
+    if (!isHeaderMainFile(*result.SourceManager, getHeaderFileExtensions()))
+    {
+      return;
+    }
+
     auto const* function = result.Nodes.getNodeAs<FunctionDecl>("function");
 
     if (function == nullptr || function->isImplicit() || function->isDeleted() || function->isDefaulted() ||
@@ -186,6 +183,14 @@ namespace clang::tidy::aobus
     }
 
     auto const location = result.SourceManager->getExpansionLoc(function->getLocation());
+
+    if (!function->isExternallyVisible())
+    {
+      diag(location, "simplify the body of %0 in the header; this function is local to the translation unit")
+        << function;
+      return;
+    }
+
     diag(location,
          "move non-trivial function definition %0 out of the header; ordinary header definitions "
          "may contain only "

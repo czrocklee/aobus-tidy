@@ -48,13 +48,26 @@ namespace clang::tidy::aobus
     };
 
     void checkInclude(Directive const& directive, Preprocessor& pp);
+    void noteIncludeNext(SourceLocation loc, SourceManager const& sm);
 
   private:
+    struct DelimiterWarning final
+    {
+      SourceLocation hashLoc;
+      SourceLocation loc;
+      std::string fileName;
+      bool isAngled;
+      bool isSystem;
+    };
+
+    void warnDelimiter(SourceLocation loc, StringRef fileName, bool isAngled, bool isSystem);
+
     std::vector<StringRef> _projectIncludePrefixes;
     std::vector<StringRef> _ignoredIncludes;
     std::vector<StringRef> _ignoredIncludeSuffixes;
     std::string _mapFilename;
     IncludeSpellingMap _spellings;
+    std::vector<DelimiterWarning> _pendingDelimiters;
     std::vector<SourceLocation> _mainFileIncludeLocs;
     SourceLocation _firstMainFileDeclarationLoc;
     SourceLocation _lastMainFileIncludeLoc;

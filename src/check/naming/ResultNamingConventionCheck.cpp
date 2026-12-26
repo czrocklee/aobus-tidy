@@ -26,10 +26,10 @@ namespace clang::tidy::aobus
 {
   namespace
   {
-    function_naming::CallCandidates initializerCandidates(Expr const& init)
+    bool hasInitializerCandidates(Expr const& init)
     {
       auto const* call = dyn_cast<CallExpr>(init.IgnoreImplicitAsWritten());
-      return call != nullptr ? function_naming::callCandidates(*call) : function_naming::CallCandidates{};
+      return call != nullptr && !function_naming::callCandidates(*call).functions.empty();
     }
   } // namespace
 
@@ -55,12 +55,13 @@ namespace clang::tidy::aobus
     return type.isNull() ? StringRef{} : function_naming::matchedTypeName(type.getNonReferenceType(), _resultTypes);
   }
 
-  bool ResultNamingConventionCheck::hasResultInitializerContract(Expr const& source, Expr const& instantiated) const
+  bool ResultNamingConventionCheck::hasResultInitializerContract(Expr const& source, Expr const& instantiated)
   {
+    auto const* call = dyn_cast<CallExpr>(source.IgnoreImplicitAsWritten());
     auto const* instantiatedCall = dyn_cast<CallExpr>(instantiated.IgnoreImplicitAsWritten());
     auto const* resolved = instantiatedCall != nullptr ? instantiatedCall->getDirectCallee() : nullptr;
 
-    if (resolved == nullptr)
+    if (call == nullptr || resolved == nullptr)
     {
       return false;
     }
@@ -75,13 +76,12 @@ namespace clang::tidy::aobus
     // Resolve only a function named by the source lookup. An arbitrary callable
     // parameter gaining a Result-returning operator() at instantiation is not proof.
     // Neither is an overload set that also has functions with other results.
-    auto const candidates = initializerCandidates(source).functions;
-    return std::ranges::any_of(candidates,
+    auto const candidates = function_naming::callCandidates(*call);
+    return std::ranges::any_of(candidates.functions,
                                [&callee](FunctionDecl const* function)
                                { return &function_naming::sourceFunctionDeclaration(*function) == &callee; }) &&
-           std::ranges::all_of(candidates,
-                               [this](FunctionDecl const* function)
-                               { return !resultType(function->getReturnType()).empty(); });
+           candidates.hasMatchingReturns(
+             *call, _lookupIndex, [this](QualType type) { return !resultType(type).empty(); });
   }
 
   void ResultNamingConventionCheck::registerMatchers(MatchFinder* finder)
@@ -110,9 +110,14 @@ namespace clang::tidy::aobus
 
     auto const isAccepted = [this](StringRef name)
     {
-      return name.empty() || name == _shortName ||
-             (name.starts_with(_memberPrefix) && name.drop_front(_memberPrefix.size()) == _shortName) ||
-             (name.ends_with(_suffix) && name != _suffix);
+      if (name.empty() || name == _shortName ||
+          (name.starts_with(_memberPrefix) && name.drop_front(_memberPrefix.size()) == _shortName))
+      {
+        return true;
+      }
+
+      // The prefix alone is not a stem. Match the suffix first in case the two overlap.
+      return name.consume_back(_suffix) && !name.empty() && name != _memberPrefix;
     };
 
     // A trailing underscore can mark a member, or be part of the configured name.
@@ -135,7 +140,7 @@ namespace clang::tidy::aobus
 
     // Only an unresolved named call can still prove a contract at instantiation.
     // Avoid building Clang's TU-wide parent map for unrelated declarations.
-    if (typeName.empty() && (!initializedAuto || initializerCandidates(*variable->getInit()).functions.empty()))
+    if (typeName.empty() && (!initializedAuto || !hasInitializerCandidates(*variable->getInit())))
     {
       return;
     }
@@ -192,15 +197,15 @@ namespace clang::tidy::aobus
 
     if (isa<FieldDecl>(declaration) && !_memberPrefix.empty())
     {
-      diag(declaration.getLocation(),
-           "%0 field '%1' must be named '%2'/'%3%2' or end with '%4' (for example, 'open%4' or '%3open%4')")
+      diag(
+        declaration.getLocation(), "%0 field '%1' must be named '%2'/'%3%2' or end with '%4' after a descriptive stem")
         << typeName << name << _shortName << _memberPrefix << _suffix;
       return;
     }
 
     auto const* variableKind = isa<ParmVarDecl>(declaration) ? "parameter" : "variable";
     auto const* kind = isa<FieldDecl>(declaration) ? "field" : variableKind;
-    diag(declaration.getLocation(), "%0 %1 '%2' must be named '%3' or end with '%4'")
+    diag(declaration.getLocation(), "%0 %1 '%2' must be named '%3' or end with '%4' after a descriptive stem")
       << typeName << kind << name << _shortName << _suffix;
   }
 } // namespace clang::tidy::aobus

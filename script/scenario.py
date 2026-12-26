@@ -12,7 +12,11 @@ level and a fragment of its text. Only an `error: ` makes clang-tidy fail. The
 markers apply in either case. `unterminated:` names a file without a final newline,
 and `newline: cr` ends the lines of every file as in classic Mac OS. `first:` expects
 a message at the first line of the main file, which a marker would change. `@DIR@`
-stands for the directory of the case in flags, options and files.
+stands for the directory of the case in flags, options, files and environment values.
+`env: NAME=value` sets a variable for clang-tidy; `env: NAME` unsets it.
+`header-extensions:` sets clang-tidy's global HeaderFileExtensions with a JSON array.
+`system-headers: true` passes `--system-headers` to the host.
+`@NUL@` in an option value becomes a NUL character after `@DIR@` substitution.
 `checks:` overrides the check named by the parent directory and is required in
 c-input.txt. The markers then see each message with its check name, as in
 `message [aobus-license-header]`.
@@ -29,7 +33,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from verify import Marker, expected_warnings
+from verify import WARNING, Marker, expected_warnings
 
 SETTINGS = {
     "flags",
@@ -37,12 +41,15 @@ SETTINGS = {
     "std",
     "link",
     "option",
+    "env",
     "forward",
     "after",
     "unterminated",
     "newline",
     "invalid",
     "checks",
+    "header-extensions",
+    "system-headers",
     "first",
 }
 
@@ -103,7 +110,10 @@ def write(case: Case, root: Path) -> Path:
 def tidy_run(
     case: Case, root: Path, main: Path, checks: str, options: dict[str, str]
 ) -> tuple[int, str]:
-    config = json.dumps({"Checks": checks, "CheckOptions": options})
+    settings: dict[str, object] = {"Checks": checks, "CheckOptions": options}
+    if "header-extensions" in case.settings:
+        settings["HeaderFileExtensions"] = json.loads(case.get("header-extensions"))
+    config = json.dumps(settings)
     command = [
         tidy,
         f"--load={plugin}",
@@ -111,6 +121,7 @@ def tidy_run(
         "--quiet",
         f"--config={config}",
         "--header-filter=.*",
+        *(["--system-headers"] if case.get("system-headers") == "true" else []),
         str(main),
         "--",
         "-xc++",
@@ -121,8 +132,15 @@ def tidy_run(
             for flag in shlex.split(case.get("flags"))
         ),
     ]
+    env = os.environ.copy()
+    for entry in case.settings.get("env", []):
+        name, separator, value = entry.partition("=")
+        if separator:
+            env[name] = value.replace("@DIR@", root.as_posix())
+        else:
+            env.pop(name, None)
     result = subprocess.run(
-        command, check=False, text=True, capture_output=True, timeout=120
+        command, check=False, text=True, capture_output=True, timeout=120, env=env
     )
     return result.returncode, result.stdout + result.stderr
 
@@ -144,7 +162,9 @@ def check(case: Case) -> list[str]:
         options = {}
         for option in case.settings.get("option", []):
             key, _, value = option.partition("=")
-            options[f"{alias}.{key}"] = value.replace("@DIR@", root.as_posix())
+            options[f"{alias}.{key}"] = value.replace("@DIR@", root.as_posix()).replace(
+                "@NUL@", "\0"
+            )
         checks = case.get("checks")
         code, output = tidy_run(case, root, main, f"-*,{checks or alias}", options)
         lines = output.splitlines()
@@ -157,7 +177,7 @@ def check(case: Case) -> list[str]:
                 len(found) != 1
                 or not found[0].startswith(f"{level}: ")
                 or text not in found[0]
-                or bool(code) != (level == "error")
+                or code != (1 if level == "error" else 0)
             ):
                 problems.append(
                     f"expected one configuration message '{invalid}':\n{output}"
@@ -166,9 +186,7 @@ def check(case: Case) -> list[str]:
             problems.append(f"did not compile:\n{output}")
         markers = case_markers(case, root, main)
         for line in lines:
-            match = re.fullmatch(
-                r"(?:(.+):(\d+):(\d+): )?warning: (.*) \[([^]]+)\]", line
-            )
+            match = WARNING.fullmatch(line)
             if match is None:
                 # Below a message, clang-tidy repeats the source line after its number.
                 if re.search(r"\b(warning|error): ", line) and not re.match(
@@ -176,12 +194,12 @@ def check(case: Case) -> list[str]:
                 ):
                     problems.append(f"unexpected: {line}")
                 continue
-            path = Path(match[1]).resolve() if match[1] else root
-            marker = markers.pop((path, int(match[2] or 0)), None)
+            path = Path(match[1]).resolve()
+            marker = markers.pop((path, int(match[2])), None)
             message = f"{match[4]} [{match[5]}]" if checks else match[4]
             if (
                 marker is None
-                or not marker.matches(message, int(match[3] or 0))
+                or not marker.matches(message, int(match[3]))
                 or not (checks or match[5] == alias)
             ):
                 problems.append(f"unexpected: {line.replace(str(root) + '/', '')}")
@@ -207,36 +225,48 @@ def check_forward(case: Case, root: Path, main: Path) -> list[str]:
     ):
         return ["'forward' needs 'after: compiles', 'breaks' or 'changes <condition>'"]
 
-    def compile_with(replacement: str, assertion: str = "") -> tuple[bool, str]:
-        main.write_text(
-            text.replace(include, replacement) + assertion, encoding="utf-8"
-        )
+    def compile_with(replacement: str, assertion: str = "") -> tuple[int, str]:
+        source = text.replace(include, replacement)
+        if assertion:
+            source += f"\nstatic_assert({assertion});\n"
+        main.write_text(source, encoding="utf-8")
         # Any registered check will do: clang-tidy reports compiler errors regardless.
-        code, output = tidy_run(case, root, main, "-*,aobus-license-header", {})
-        return code == 0, output
+        return tidy_run(case, root, main, "-*,aobus-license-header", {})
+
+    def compiler_errors(code: int, output: str) -> bool:
+        if code != 1:
+            return False
+        found = False
+        for line in output.splitlines():
+            if "error: " not in line or re.match(r"\s*\d+ \|", line):
+                continue
+            # A diagnostic quoting a lambda can span several lines.
+            if not re.match(r".+:\d+:\d+: error: .+", line):
+                return False
+            found = True
+        return found
 
     forward = case.get("forward") + "\n"
     # Next to the definition, a declaration of another class makes the name ambiguous.
-    is_same_class, output = compile_with(forward + include)
-    if not is_same_class:
+    code, output = compile_with(forward + include)
+    if code:
         return [f"'forward' does not declare the class of x.h:\n{output}"]
-    compiles, output = compile_with(forward)
-    if compiles != (outcome != "breaks"):
-        return [
-            f"the forward declaration {'compiles' if compiles else 'breaks'}:\n{output}"
-        ]
+    code, output = compile_with(forward)
+    if outcome == "breaks":
+        if not compiler_errors(code, output):
+            return [f"expected a compiler error, got exit {code}:\n{output}"]
+        return []
+    if code:
+        return [f"the forward declaration failed with exit {code}:\n{output}"]
     if outcome != "changes":
         return []
-    assertion = f"static_assert({condition});\n"
-    was_true, output = compile_with(include, assertion)
-    if not was_true:
+    code, output = compile_with(include, condition)
+    if code:
         return [f"the condition is not true with x.h:\n{output}"]
-    is_true, output = compile_with(forward, assertion)
-    # Another error would not show that the meaning changes.
-    if is_true or output.count("error: ") != output.count(
-        "error: static assertion failed"
-    ):
-        return [f"the forward declaration does not change the condition:\n{output}"]
+    # A failed assertion might be inside a template. Require success without overloading `!`.
+    code, output = compile_with(forward, f"({condition}) ? false : true")
+    if code:
+        return [f"expected a false condition with the forward declaration:\n{output}"]
     return []
 
 

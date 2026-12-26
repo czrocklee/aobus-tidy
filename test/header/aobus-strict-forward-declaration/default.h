@@ -2,19 +2,22 @@
 
 #include "input/entry.h"
 #include "input/local.h"
+// warn at #: replace this include with forward declaration: struct Item;$
 #include "input/project/item.h"
+// warn at #: replace this include with forward declaration: struct Accessor;$
 #include "header/accessor.h"
-#include "header/alias.h"
 #include "header/aligned.h"
 #include "header/checked.h"
 #include "header/constant.h"
 #include "header/derived.h"
 #include "header/element.h"
+// warn at #: replace this include with forward declaration: struct Managed;$
 #include "header/managed.h"
 #include "header/metadata.h"
 #include "header/nested.h"
 #include "header/policy.h"
 #include "header/position.h"
+// warn at #: replace this include with forward declaration: struct Query;$
 #include "header/query.h"
 #include "header/sized.h"
 #include "header/statics.h"
@@ -43,14 +46,23 @@ inline void forward(other::Sink& sink)
 {
   sink.reset(other::make_shared<Managed>().get());
 }
-// warn: use forward declaration instead of including the header for struct 'Accessor'
 void inspect(Accessor* ptr);
-// warn: use forward declaration instead of including the header for struct 'Item'
 void inspect(Item const& item);
-void inspect(Entry const& entry);
-void inspect(Stored const& stored);
+
+struct Observer
+{
+  std::weak_ptr<Managed> observer;
+  Managed* observed;
+};
 
 void query(Metadata* ptr, Metadata::Kind* kind);
+// This overload is local. The provider's own calls, casts and static accesses do not retain it.
+int query(char const*);
+inline int lookup(Query*) { return query("local"); }
+inline void* erased(Query* ptr) { return static_cast<void*>(ptr); }
+
+void inspect(Entry const& entry);
+void inspect(Stored const& stored);
 inline auto const& info(Aligned* ptr) { return typeid(*ptr); }
 
 inline int limit(Constant*) { return kLimit; }
@@ -65,16 +77,7 @@ void inspect(Checked* ptr);
 inline Checked* checked(Base* ptr) { return dynamic_cast<Checked*>(ptr); }
 inline int inherited(Statics* ptr) { return ptr->kDefault; }
 
-// This overload is local. The provider's own calls, casts and static accesses do not retain it.
-int query(char const*);
-// warn: use forward declaration instead of including the header for struct 'Query'
-inline int lookup(Query*) { return query("local"); }
-// warn: use forward declaration instead of including the header for struct 'Query'
-inline void* erased(Query* ptr) { return static_cast<void*>(ptr); }
-
-// warn: use forward declaration instead of including the header for struct 'Item'
 inline Item& front(Item* ptr) { return *ptr; }
-// warn: use forward declaration instead of including the header for struct 'Item'
 inline bool empty(Item* ptr) { return ptr == nullptr; }
 
 template <class T> struct Handle
@@ -83,28 +86,17 @@ template <class T> struct Handle
 
 struct Client
 {
-  // warn: use forward declaration instead of including the header for struct 'Item'
   Item* item;
-  std::weak_ptr<Managed> observer;
-  // warn: use forward declaration instead of including the header for struct 'Managed'
-  Managed* observed;
   std::weak_ptr<Outer::Nested> nested;
   Outer* enclosing;
   Handle<Local> value;
   std::vector<Handle<Item>> notConfigured;
 
-  // warn: use forward declaration instead of including the header for struct 'Item'
   std::vector<std::unique_ptr<Item>> items;
-  // warn: use forward declaration instead of including the header for struct 'Item'
   std::optional<std::shared_ptr<Item>> maybe;
-  // warn: use forward declaration instead of including the header for struct 'Managed'
   std::map<int, std::vector<std::unique_ptr<Managed>>> byId;
-  // warn: use forward declaration instead of including the header for struct 'Managed'
   std::variant<Stored, std::shared_ptr<Stored>, std::optional<std::shared_ptr<Managed const>>> choice;
 
-  ItemAlias* alias;
-  std::unique_ptr<ItemAlias> owned;
-  std::vector<std::shared_ptr<ItemAlias const>> aliases;
   std::vector<std::shared_ptr<Stored>> alsoByValue;
   std::optional<std::shared_ptr<SameProvider>> needsStoredHeader;
   std::vector<std::unique_ptr<int, ScalarDeleter>> scalar;

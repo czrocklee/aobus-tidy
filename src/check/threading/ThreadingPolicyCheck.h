@@ -22,7 +22,7 @@ namespace clang::tidy::aobus
   /// Enforces the threading policy:
   /// - Prefer std::jthread over std::thread.
   /// - Prefer std::scoped_lock over std::unique_lock where possible.
-  /// - Flag volatile variables without trying to infer which ones are shared.
+  /// - Flag volatile variables and fields without trying to infer which ones are shared.
   /// These are suggestions, not automatic fixes.
   class ThreadingPolicyCheck : public ClangTidyCheck
   {
@@ -40,10 +40,11 @@ namespace clang::tidy::aobus
     void registerPPCallbacks(SourceManager const& sm, Preprocessor* pp, Preprocessor* moduleExpanderPP) override;
 
   private:
+    bool isScopedLockEnabled() const;
     bool isMentionedLater(VarDecl const& variable);
-    void checkThread(DeclaratorDecl const& declaration);
 
     std::vector<StringRef> const _rules;
+    std::vector<StringRef> const _ignoredVolatileRecords;
     ConditionalCode _conditionalCode;
     std::vector<DeclaratorDecl const*> _threads;
   };

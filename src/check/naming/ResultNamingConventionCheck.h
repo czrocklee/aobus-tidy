@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include "analysis/LookupIndex.h"
+
 #include <clang-tidy/ClangTidyCheck.h>
 #include <clang-tidy/ClangTidyDiagnosticConsumer.h>
 #include <clang-tidy/ClangTidyOptions.h>
@@ -32,7 +34,7 @@ namespace clang::tidy::aobus
 
   private:
     StringRef resultType(QualType type) const;
-    bool hasResultInitializerContract(Expr const& source, Expr const& instantiated) const;
+    bool hasResultInitializerContract(Expr const& source, Expr const& instantiated);
     void diagnoseDeclaration(ValueDecl const& declaration, StringRef typeName);
 
     std::vector<StringRef> const _resultTypes;
@@ -40,6 +42,7 @@ namespace clang::tidy::aobus
     StringRef const _suffix;
     StringRef const _memberPrefix;
 
+    LookupIndex _lookupIndex;
     llvm::DenseMap<unsigned, VarDecl const*> _sourceAutoVariables;
     llvm::SmallVector<VarDecl const*> _instantiatedAutoVariables;
     llvm::DenseSet<unsigned> _diagnosedLocations;

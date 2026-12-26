@@ -14,7 +14,8 @@
 
 namespace clang::tidy::aobus
 {
-  bool isFlatValueAggregate(CXXRecordDecl const& record);
+  /// Whether every class stored by value is a trivial aggregate with only arithmetic or enum leaves.
+  bool hasOnlyValueAggregates(QualType type);
   ArrayRef<TemplateArgument> standardValueArguments(NamedDecl const* decl, ArrayRef<TemplateArgument> arguments);
   /// The type at this position, or null for a missing argument, a pack or a non-type argument.
   QualType typeArgumentAt(ArrayRef<TemplateArgument> arguments, std::size_t index);

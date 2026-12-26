@@ -32,7 +32,7 @@ namespace clang::tidy::aobus
     // A template declares a defaulted copy constructor even if each instantiation deletes it.
     bool isDeferred(CXXConstructorDecl const& constructor)
     {
-      return constructor.isDependentContext() && constructor.isDefaulted() && !constructor.isDeleted();
+      return constructor.isDependentContext() && constructor.isDefaulted();
     }
 
     template<class Predicate>
@@ -194,7 +194,7 @@ namespace clang::tidy::aobus
     if (standard)
     {
       if (name == "unique_ptr" || name == "future" || name == "lock_guard" || name == "unique_lock" ||
-          name == "shared_lock" || name == "scoped_lock")
+          name == "shared_lock" || name == "scoped_lock" || name == "jthread")
       {
         return true;
       }
@@ -209,7 +209,9 @@ namespace clang::tidy::aobus
     // depends on every element, not through arbitrary templates or views.
     if (requirement == Requirement::NoncopyableOwner)
     {
-      if (!standard || (name != "tuple" && name != "variant" && name != "pair" && name != "optional"))
+      bool const fixedArray = name == "array" && arguments.size() == 2 && !arguments[1].isDependent();
+
+      if (!standard || (!fixedArray && name != "tuple" && name != "variant" && name != "pair" && name != "optional"))
       {
         return false;
       }
@@ -218,7 +220,8 @@ namespace clang::tidy::aobus
     {
       return true;
     }
-    else if (requirement == Requirement::Owned)
+
+    if (requirement != Requirement::Scoped)
     {
       arguments = standardValueArguments(decl, arguments);
     }

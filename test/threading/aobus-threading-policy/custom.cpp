@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: MIT
-// option: Rules=Jthread;ScopedLock
+// option: Rules=Jthread;ScopedLock;Volatile
+// option: IgnoredVolatileRecords=Worker;::hw::Registers;hw::Bank;hw::Alias;hw::Port<int>
 
 #include <array>
 #include <chrono>
+#include <cstddef>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -23,6 +26,64 @@ struct Worker
   volatile int device;
 };
 
+namespace hw
+{
+  struct Registers
+  {
+    volatile int data[2];
+    // warn at count: 'count' is volatile
+    static volatile int count;
+    void poll()
+    {
+      // warn at sample: 'sample' is volatile
+      volatile int sample = data[0];
+    }
+    struct Nested
+    {
+      // warn at flag: 'flag' is volatile
+      volatile bool flag;
+    };
+  };
+
+  template<class T>
+  struct Bank
+  {
+    volatile T data;
+  };
+  template<>
+  struct Bank<int>
+  {
+    volatile int value;
+  };
+
+  template<class T>
+  struct Port;
+  template<>
+  struct Port<int>
+  {
+    // warn at status: 'status' is volatile
+    volatile int status;
+  };
+  using Alias = Port<int>;
+}
+
+namespace app
+{
+  struct Registers
+  {
+    // warn at data: 'data' is volatile
+    volatile int data[2];
+  };
+  struct Worker
+  {
+    // warn at device: 'device' is volatile
+    volatile int device;
+  };
+}
+
+// warn at snapshot: 'snapshot' is volatile
+volatile hw::Registers snapshot;
+// warn at status: 'status' is volatile
 volatile int status;
 
 void useLock(std::unique_lock<std::mutex>& guard);
@@ -426,6 +487,86 @@ void exchange(std::thread& other, std::thread&& input, std::thread*& output, Wor
   filled.push_back(std::move(input));
   std::array<std::thread, 1> aggregate{std::move(input)};
 }
+
+struct ThreadAccess
+{
+  std::thread& operator[](int);
+  std::thread& operator*();
+  void operator[](std::thread&);
+};
+void exchangeElements(ThreadAccess& external)
+{
+  std::thread indexed;
+  indexed.swap(external[0]);
+  std::thread dereferenced;
+  (*external).swap(dereferenced);
+  std::thread argument;
+  external[argument];
+
+  // warn: prefer std::jthread over std::thread for 'workers'
+  std::vector<std::thread> workers(2);
+  // warn: prefer std::jthread over std::thread for 'first'
+  std::thread first;
+  first.swap(workers[0]);
+  // warn: prefer std::jthread over std::thread for 'second'
+  std::thread second;
+  auto position = workers.begin();
+  ++position;
+  (*position).swap(second);
+}
+
+template<class Access, class Index>
+void exchangeAt(Access& external, std::vector<std::thread>& borrowed, Index index)
+{
+  std::thread unknown;
+  unknown.swap(external[index]);
+  std::thread fixed;
+  fixed.swap(borrowed[index]);
+  // warn: prefer std::jthread over std::thread for 'workers'
+  std::vector<std::thread> workers(1);
+  // warn: prefer std::jthread over std::thread for 'local'
+  std::thread local;
+  local.swap(workers[index]);
+}
+template void exchangeAt(ThreadAccess&, std::vector<std::thread>&, int);
+
+struct ThreadCursor
+{
+  using value_type = std::thread;
+  using difference_type = std::ptrdiff_t;
+  using iterator_category = std::bidirectional_iterator_tag;
+  using pointer = std::thread*;
+  using reference = std::thread&;
+  ThreadCursor& operator++();
+  ThreadCursor operator++(int);
+  ThreadCursor& operator--();
+  ThreadCursor operator--(int);
+  bool operator==(ThreadCursor const&) const;
+  std::thread& operator*() const;
+  std::thread* operator->() const;
+};
+static_assert(std::bidirectional_iterator<ThreadCursor>);
+void exchangeAdapted(std::reverse_iterator<ThreadCursor> position)
+{
+  std::thread external;
+  external.swap(*position);
+}
+
+void factories(std::thread (*start)(), std::function<std::thread()> const& make, std::function<void()> (*work)())
+{
+  auto indirect = start();
+  indirect.join();
+  auto erased = make();
+  erased.join();
+  std::thread assigned;
+  assigned = std::invoke(start);
+  assigned.join();
+  // Only the task comes from the factory.
+  // warn: prefer std::jthread over std::thread for 'local'
+  std::thread local{work()};
+  local.join();
+}
+
 // The library treats these as if std::bind had made them, and std::jthread does not.
 struct Task
 {
@@ -498,6 +639,28 @@ void inTemplate(Callable callable, void (*function)(Callable), Arguments... argu
   // warn: prefer std::jthread over std::thread for 'method'
   std::thread method(&Callable::run, &callable);
 }
+struct WithObject
+{
+  void operator()(this WithObject, int);
+  void operator()(this WithObject, std::stop_token, int);
+};
+struct WithConversion
+{
+  using Function = void (*)(std::stop_token, int);
+  operator Function() const;
+  void operator()(int) const;
+};
+static_assert(std::is_invocable_v<WithObject, std::stop_token, int>);
+static_assert(std::is_invocable_v<WithConversion, std::stop_token, int>);
+template<class T> void dependentArgument(T value)
+{
+  std::thread explicitObject{WithObject{}, value};
+  std::thread converted{WithConversion{}, value};
+  // warn: prefer std::jthread over std::thread for 'plain'
+  std::thread plain{[](int) {}, value};
+}
+template void dependentArgument(int);
+
 // Local variables can change together, unless one of them is fixed.
 void exchangeLocally(std::thread& other)
 {

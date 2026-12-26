@@ -4,6 +4,7 @@
 #include "AsyncFunctionNamingCheck.h"
 
 #include "FunctionNaming.h"
+#include "analysis/LookupIndex.h"
 
 #include <clang-tidy/ClangTidyCheck.h>
 #include <clang-tidy/ClangTidyDiagnosticConsumer.h>
@@ -68,7 +69,10 @@ namespace clang::tidy::aobus
       }
     }
 
-    bool isTaskFactoryCall(Expr const& source, Expr const& instantiated, ArrayRef<StringRef> taskTypes)
+    bool isTaskFactoryCall(Expr const& source,
+                           Expr const& instantiated,
+                           ArrayRef<StringRef> taskTypes,
+                           LookupIndex& index)
     {
       auto const* call = dyn_cast<CallExpr>(&source);
       auto const* resolved = dyn_cast<CallExpr>(&instantiated);
@@ -82,17 +86,20 @@ namespace clang::tidy::aobus
       // A callable parameter, an overload found only by ADL or an overload set that also has functions with other
       // results is not a source contract.
       auto const& callee = function_naming::sourceFunctionDeclaration(*target);
-      auto const candidates = function_naming::callCandidates(*call).functions;
-      return std::ranges::any_of(candidates,
+      auto const candidates = function_naming::callCandidates(*call);
+      return std::ranges::any_of(candidates.functions,
                                  [&callee](FunctionDecl const* function)
                                  { return function->getCanonicalDecl() == &callee; }) &&
-             std::ranges::all_of(
-               candidates,
-               [taskTypes](FunctionDecl const* function)
-               { return !function_naming::matchedTypeName(function->getReturnType(), taskTypes).empty(); });
+             candidates.hasMatchingReturns(*call,
+                                           index,
+                                           [taskTypes](QualType type)
+                                           { return !function_naming::matchedTypeName(type, taskTypes).empty(); });
     }
 
-    bool hasTaskContract(FunctionDecl const& source, FunctionDecl const& function, ArrayRef<StringRef> taskTypes)
+    bool hasTaskContract(FunctionDecl const& source,
+                         FunctionDecl const& function,
+                         ArrayRef<StringRef> taskTypes,
+                         LookupIndex& index)
     {
       if (QualType const type = source.getReturnType();
           !source.isDependentContext() || type->getContainedAutoType() == nullptr)
@@ -113,13 +120,13 @@ namespace clang::tidy::aobus
       collectReturns(function.getBody(), instances);
 
       return std::ranges::any_of(instances,
-                                 [&patterns, taskTypes](auto const& entry)
+                                 [&patterns, taskTypes, &index](auto const& entry)
                                  {
                                    auto const& [location, value] = entry;
                                    auto const* pattern = patterns.lookup(location);
                                    return pattern != nullptr &&
                                           (!function_naming::matchedTypeName(pattern->getType(), taskTypes).empty() ||
-                                           isTaskFactoryCall(*pattern, *value, taskTypes));
+                                           isTaskFactoryCall(*pattern, *value, taskTypes, index));
                                  });
     }
   } // namespace
@@ -162,7 +169,7 @@ namespace clang::tidy::aobus
       return;
     }
 
-    if (!hasTaskContract(source, *function, _taskTypes) ||
+    if (!hasTaskContract(source, *function, _taskTypes, _lookupIndex) ||
         function_naming::hasRequiredName(source, *result.SourceManager))
     {
       return;

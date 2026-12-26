@@ -1,5 +1,22 @@
 # SPDX-License-Identifier: MIT
 
+=== member_spelled_in_excluded_macro
+option: SourceRoots=["@DIR@"]
+option: ExcludedPathPattern=^vendor/
+--- vendor/macros.h
+#define VENDOR_CALL(p) p.string()
+#define VENDOR_PARENS(p) (p).string()
+#define RECEIVER(p) (p)
+--- main.cpp
+#include <filesystem>
+#include "vendor/macros.h"
+void convert(std::filesystem::path const& p) {
+  (void)VENDOR_CALL(p);
+  (void)VENDOR_PARENS(p);
+  // warn: narrow string conversion
+  (void)RECEIVER(p).string();
+}
+
 === malformed_source_roots
 option: SourceRoots=["src"
 invalid: warning: invalid SourceRoots JSON
@@ -30,6 +47,58 @@ invalid: warning: invalid SourceRoots entry: expected an absolute path string
 --- main.cpp
 int value;
 
+=== expand_decoded_source_root_once
+# JSON decoding introduces the first dollar; the quote and reference in the value are data.
+env: AOBUS_DIR=@DIR@
+env: _tree2=tree "${AOBUS_DIR}"
+option: SourceRoots=["\u0024{AOBUS_DIR}/${_tree2}"]
+option: ExcludedPathPattern=^skip/
+main: tree "${AOBUS_DIR}"/skip/main.cpp
+--- tree "${AOBUS_DIR}"/skip/main.cpp
+#include <filesystem>
+std::filesystem::path make(char const* text) { return std::filesystem::path{text}; }
+
+=== unset_source_root_keeps_valid_sibling
+env: AOBUS_TREE
+env: AOBUS_DIR=@DIR@
+option: SourceRoots=["@DIR@/${AOBUS_TREE}", "${AOBUS_DIR}/app"]
+option: ExcludedPathPattern=.*
+invalid: warning: environment variable 'AOBUS_TREE' is unset or empty
+--- app/inside.h
+inline void inside(char const* text) { (void)std::filesystem::path{text}; }
+--- ${AOBUS_TREE}/outside.h
+// warn: construction from narrow text has an ambient encoding; make the source encoding explicit
+inline void outside(char const* text) { (void)std::filesystem::path{text}; }
+--- main.cpp
+#include <filesystem>
+#include "app/inside.h"
+#include "${AOBUS_TREE}/outside.h"
+
+=== empty_source_root_variable
+env: AOBUS_TREE=
+option: SourceRoots=["${AOBUS_TREE}"]
+invalid: warning: environment variable 'AOBUS_TREE' is unset or empty
+--- main.cpp
+int value;
+
+=== source_root_variable_starts_with_digit
+option: SourceRoots=["@DIR@/${2TREE}"]
+invalid: warning: invalid environment variable reference
+--- main.cpp
+int value;
+
+=== non_ascii_source_root_variable
+option: SourceRoots=["@DIR@/${TRÉE}"]
+invalid: warning: invalid environment variable reference
+--- main.cpp
+int value;
+
+=== empty_source_root_variable_name
+option: SourceRoots=["@DIR@/${}"]
+invalid: warning: invalid environment variable reference
+--- main.cpp
+int value;
+
 === source_root_behind_a_link
 # link/.. is vendor, not app, because link leaves the directory.
 option: SourceRoots=["@DIR@/app"]
@@ -49,6 +118,51 @@ struct Other { };
 #include <filesystem>
 #include "link/../outside.h"
 #include "sub/../inside.h"
+
+=== parent_of_a_link_in_a_source_root
+# The link leaves app, so its parent is vendor, not app.
+env: AOBUS_LINK=@DIR@/app/link
+option: SourceRoots=["${AOBUS_LINK}/.."]
+option: ExcludedPathPattern=.*
+link: app/link -> ../vendor/dir
+--- vendor/dir/keep.h
+struct Keep { };
+--- vendor/inside.h
+inline void inside(char const* text) { (void)std::filesystem::path{text}; }
+--- app/outside.h
+// warn: construction from narrow text
+inline void outside(char const* text) { (void)std::filesystem::path{text}; }
+--- main.cpp
+#include <filesystem>
+#include "vendor/inside.h"
+#include "app/outside.h"
+
+=== parent_below_a_link_in_a_source_root
+# Removing sub/.. still names the same directory. Keep link as the more specific root.
+option: SourceRoots=["@DIR@", "@DIR@/link/sub/.."]
+option: ExcludedPathPattern=^skip/
+link: link -> app
+main: link/skip/main.cpp
+--- app/sub/keep.h
+struct Keep { };
+--- app/skip/main.cpp
+#include <filesystem>
+std::filesystem::path make(char const* text) { return std::filesystem::path{text}; }
+
+=== backslash_in_a_source_root
+flags: -Wno-invalid-filename
+env: AOBUS_TREE=@DIR@/raw\dir
+option: SourceRoots=["${AOBUS_TREE}"]
+option: ExcludedPathPattern=.*
+--- raw\dir/inside.h
+inline void inside(char const* text) { (void)std::filesystem::path{text}; }
+--- raw/dir/outside.h
+// warn: construction from narrow text
+inline void outside(char const* text) { (void)std::filesystem::path{text}; }
+--- main.cpp
+#include <filesystem>
+#include "raw\dir/inside.h"
+#include "raw/dir/outside.h"
 
 === backslash_in_a_file_name
 flags: -Wno-invalid-filename
@@ -84,6 +198,14 @@ main: link/included/main.cpp
 --- app/included/main.cpp
 #include <filesystem>
 // warn at std::filesystem::path{: construction from narrow text
+std::filesystem::path make(char const* text) { return std::filesystem::path{text}; }
+
+=== posix_root_only_slashes
+env: AOBUS_ROOT=/
+option: SourceRoots=["${AOBUS_ROOT}/"]
+option: ExcludedPathPattern=.*
+--- main.cpp
+#include <filesystem>
 std::filesystem::path make(char const* text) { return std::filesystem::path{text}; }
 
 === posix_root_with_two_slashes

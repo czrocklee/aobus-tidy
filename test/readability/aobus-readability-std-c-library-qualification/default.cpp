@@ -69,6 +69,28 @@ std::size_t imported(char const* text)
   return strlen(text);
 }
 
+namespace app
+{
+  namespace std { int strlen(char const*); }
+  auto length(char const* text) { return ::strlen(text); }
+} // namespace app
+
+template <class std> auto templateLength(std text) { return ::strlen(text); }
+template auto templateLength(char const*);
+
+void localNames(char const* text)
+{
+  {
+    namespace std = app::std;
+    (void)::strlen(text);
+  }
+  if (using std = int; ::strlen(text)) {}
+  int std = 0;
+  // A value cannot hide a namespace before '::'.
+  // warn: C standard library function 'strlen' should use 'std::strlen'
+  (void)::strlen(text);
+}
+
 void overloads(float narrow, double wide, int whole)
 {
   // The std:: overload returns float, so the replacement can change the type and the value.

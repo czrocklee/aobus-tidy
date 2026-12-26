@@ -6,7 +6,6 @@
 #include <llvm/ADT/ArrayRef.h>
 
 #include <string>
-#include <vector>
 
 namespace clang
 {
@@ -15,7 +14,7 @@ namespace clang
 
 namespace clang::tidy::aobus
 {
-  /// Containers and similar objects of the standard library whose elements have one of these incomplete classes. The
-  /// standard seldom allows them, and whoever uses the object needs the definition. Not every library notices.
-  std::vector<std::string> findIncompleteElements(ASTContext const& context, llvm::ArrayRef<std::string> classNames);
+  /// Checks whether a standard library container or similar object has an incomplete class from `classNames` as an
+  /// element. The standard seldom allows this, and not every library diagnoses it.
+  bool hasIncompleteElements(ASTContext const& context, llvm::ArrayRef<std::string> classNames);
 } // namespace clang::tidy::aobus

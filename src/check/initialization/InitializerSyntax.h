@@ -6,6 +6,7 @@
 namespace clang
 {
   class ASTContext;
+  class CXXConstructExpr;
   class CXXRecordDecl;
   class Expr;
   class ParenListExpr;
@@ -19,6 +20,10 @@ namespace clang::tidy::aobus
   /// For a dependent specialization, this can be the primary template's record,
   /// not the specialization that instantiation will select.
   CXXRecordDecl const* sourceKnownRecord(QualType type);
+
+  /// Replaces a bare class template parameter with the corresponding argument of the owner. Null if unknown;
+  /// other types pass through unchanged.
+  QualType substituteClassParameter(QualType owner, QualType type);
 
   /// Checks constructor signatures, not viability for a particular initializer.
   bool hasInitializerListConstructor(CXXRecordDecl const& record);
@@ -38,8 +43,12 @@ namespace clang::tidy::aobus
   /// std::vector(other) copies the other vector or holds it.
   bool canSuggestBraces(QualType type, Expr const& initializer);
 
-  /// Whether braces could narrow an argument in some instantiation of type(args), which is still unresolved.
-  bool canNarrowInTemplate(QualType type, ParenListExpr const& list, ASTContext const& context);
+  /// Whether changing a constructor call to braces could reorder observable argument evaluations.
+  bool canChangeArgumentOrder(CXXConstructExpr const& call, ASTContext const& context);
+
+  /// Whether unresolved parentheses could hide narrowing or order-sensitive evaluations. A null list means
+  /// default-initialization, which can still evaluate default arguments.
+  bool needsParenthesesInTemplate(QualType type, ParenListExpr const* list, ASTContext const& context);
 
   /// Whether type{args} would do the same as the unresolved initialization type(args) in every instantiation.
   bool canUseBracesInTemplate(QualType type, Expr const& initializer, ASTContext const& context);

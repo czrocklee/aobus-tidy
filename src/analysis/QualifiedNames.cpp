@@ -24,7 +24,7 @@ namespace clang::tidy::aobus
       auto const* named = dyn_cast<NamedDecl>(context);
       auto const* ns = dyn_cast<NamespaceDecl>(context);
 
-      if (named == nullptr)
+      if (named == nullptr || named->getIdentifier() == nullptr)
       {
         return false;
       }

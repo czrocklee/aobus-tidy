@@ -13,11 +13,9 @@
 #include <clang/AST/Type.h>
 #include <clang/Basic/LLVM.h>
 #include <llvm/ADT/STLExtras.h>
-#include <llvm/Support/raw_ostream.h>
 
 #include <array>
 #include <string>
-#include <vector>
 
 namespace clang::tidy::aobus
 {
@@ -61,10 +59,8 @@ namespace clang::tidy::aobus
     }
   } // namespace
 
-  std::vector<std::string> findIncompleteElements(ASTContext const& context, ArrayRef<std::string> classNames)
+  bool hasIncompleteElements(ASTContext const& context, ArrayRef<std::string> classNames)
   {
-    auto found = std::vector<std::string>{};
-
     for (auto const* space : context.getTranslationUnitDecl()->lookup(&context.Idents.get("std")))
     {
       for (auto const name : kElementTemplates)
@@ -84,14 +80,13 @@ namespace clang::tidy::aobus
                 llvm::any_of(specialization->getTemplateArgs().asArray(),
                              [&](TemplateArgument const& argument) { return isIncompleteClass(argument, classNames); }))
             {
-              auto stream = llvm::raw_string_ostream{found.emplace_back()};
-              specialization->getNameForDiagnostic(stream, context.getPrintingPolicy(), true);
+              return true;
             }
           }
         }
       }
     }
 
-    return found;
+    return false;
   }
 } // namespace clang::tidy::aobus

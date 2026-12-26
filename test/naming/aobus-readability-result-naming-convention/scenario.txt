@@ -12,3 +12,48 @@ Result res_;
 Result fileRes_;
 // warn: must be named 'res_' or end with 'Res_'
 Result file_;
+
+=== overlapping_names
+option: ResultTypes=Result
+option: MemberPrefix=m_
+option: ShortName=m_out
+option: Suffix=_Outcome
+--- main.cpp
+struct Result {};
+Result m_out;
+Result m_m_out;
+Result m_Outcome;
+// warn: variable 'm__Outcome'
+Result m__Outcome;
+
+=== member_prefix_is_not_a_stem
+option: ResultTypes=Result
+option: MemberPrefix=open
+--- main.cpp
+struct Result {};
+struct File
+{
+  // warn: Result field 'openRes' must be named 'res'/'openres' or end with 'Res' after a descriptive stem$
+  Result openRes;
+  Result openReadRes;
+};
+
+=== short_name_is_also_the_suffix
+option: ResultTypes=Result
+option: ShortName=Res
+--- main.cpp
+struct Result {};
+Result Res;
+Result _Res;
+// warn: variable 'res'
+Result res;
+
+=== no_member_prefix
+option: ResultTypes=Result
+option: MemberPrefix=
+--- main.cpp
+struct Result {};
+Result res;
+Result readRes;
+// warn: variable '_res'
+Result _res;

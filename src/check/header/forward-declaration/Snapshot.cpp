@@ -10,6 +10,7 @@
 
 #include <clang/AST/ASTContext.h>
 #include <clang/AST/ASTTypeTraits.h>
+#include <clang/AST/Attr.h>
 #include <clang/AST/Decl.h>
 #include <clang/AST/DeclBase.h>
 #include <clang/AST/DeclCXX.h>
@@ -91,12 +92,12 @@ namespace clang::tidy::aobus
     class Describer final
     {
     public:
-      Describer(Sema& sema, Replaced const& replaced, Extent extent)
+      Describer(Sema& sema, ArrayRef<std::string> classNames, Extent extent)
         : _sema{sema}
         , _context{sema.getASTContext()}
         , _sources{_context.getSourceManager()}
         , _policy{_context.getPrintingPolicy()}
-        , _replaced{replaced}
+        , _classNames{classNames}
         , _extent{extent}
       {
         _policy.SuppressInlineNamespace = llvm::to_underlying(PrintingPolicy::SuppressInlineNamespaceMode::None);
@@ -255,7 +256,7 @@ namespace clang::tidy::aobus
       {
         auto const name = nameOf(specialization);
         return llvm::any_of(
-          _replaced.classNames, [&](std::string const& className) { return StringRef{name}.contains(className); });
+          _classNames, [&](std::string const& className) { return StringRef{name}.contains(className); });
       }
 
       // Whether the type names a class or an enumeration from outside the standard library.
@@ -334,6 +335,18 @@ namespace clang::tidy::aobus
         if (auto const* cast = dyn_cast<CastExpr>(&expression); cast != nullptr)
         {
           out << ' ' << cast->getCastKindName();
+        }
+        else if (auto const* binary = dyn_cast<BinaryOperator>(&expression); binary != nullptr)
+        {
+          out << ' ' << llvm::to_underlying(binary->getOpcode());
+        }
+        else if (auto const* unary = dyn_cast<UnaryOperator>(&expression); unary != nullptr)
+        {
+          out << ' ' << llvm::to_underlying(unary->getOpcode());
+        }
+        else if (auto const* literal = dyn_cast<StringLiteral>(&expression); literal != nullptr)
+        {
+          out.write_escaped(literal->getBytes());
         }
         else if (auto const* reference = dyn_cast<DeclRefExpr>(&expression); reference != nullptr)
         {
@@ -552,24 +565,7 @@ namespace clang::tidy::aobus
 
       void addText(Snapshot::Entries& entries, std::string const& key, StringRef text) const
       {
-        if (_extent == Extent::MainFile)
-        {
-          entries[key].insert(text.str());
-          return;
-        }
-
-        // The text of all files together can be large. Keep what tells the cause of a difference.
-        auto summary = llvm::utohexstr(llvm::xxh3_64bits(text));
-
-        for (auto const& name : llvm::concat<std::string const>(_replaced.classNames, _replaced.files))
-        {
-          if (text.contains(name))
-          {
-            summary += ' ' + name;
-          }
-        }
-
-        entries[key].insert(std::move(summary));
+        entries[key].insert(_extent == Extent::MainFile ? text.str() : llvm::utohexstr(llvm::xxh3_64bits(text)));
       }
 
       void add(NamedDecl const& declaration, Source source, std::string const& text)
@@ -617,11 +613,37 @@ namespace clang::tidy::aobus
         auto const* body = function.isThisDeclarationADefinition() ? function.getBody() : nullptr;
         describe(out, body);
 
+        if (body != nullptr && !function.isTemplated())
+        {
+          auto const recordHook = [&](char const* kind, auto const* attribute)
+          {
+            if (attribute != nullptr)
+            {
+              _result.lifetimeEffects.push_back(kind + identityOf(function));
+              describe(out, attribute->getPriority());
+            }
+          };
+          recordHook("constructor ", function.getAttr<ConstructorAttr>());
+          recordHook("destructor ", function.getAttr<DestructorAttr>());
+        }
+
         // Only one analysis might need the body of an instantiation or include a file that declares the function again.
         if (body != nullptr || source == Source::MainFile)
         {
           add(function, source, text);
         }
+      }
+
+      bool hasLifetimeEffects(VarDecl const& object) const
+      {
+        if (!object.isFileVarDecl() || object.isTemplated())
+        {
+          return false;
+        }
+
+        auto const* initializer = object.getInit();
+        return object.needsDestruction(_context) != QualType::DK_none ||
+               (initializer != nullptr && !object.hasConstantInitialization() && initializer->HasSideEffects(_context));
       }
 
       void addVariable(DeclaratorDecl const& variable, Expr const* initializer, Source source)
@@ -630,11 +652,23 @@ namespace clang::tidy::aobus
         auto out = llvm::raw_string_ostream{text};
         describe(out, initializer);
 
-        if (auto const* object = dyn_cast<VarDecl>(&variable);
-            source == Source::MainFile || object == nullptr ||
-            object->isThisDeclarationADefinition() != VarDecl::DeclarationOnly)
+        auto const* object = dyn_cast<VarDecl>(&variable);
+        bool const isDefinition =
+          object != nullptr && object->isThisDeclarationADefinition() != VarDecl::DeclarationOnly;
+
+        if (source == Source::MainFile || object == nullptr || isDefinition)
         {
           add(variable, source, text);
+        }
+
+        if (isDefinition && hasLifetimeEffects(*object))
+        {
+          auto& effect = _result.lifetimeEffects.emplace_back(identityOf(*object));
+
+          if (auto const* priority = object->getAttr<InitPriorityAttr>(); priority != nullptr)
+          {
+            effect += " init_priority " + std::to_string(priority->getPriority());
+          }
         }
       }
 
@@ -652,6 +686,11 @@ namespace clang::tidy::aobus
         {
           auto const& layout = _context.getASTRecordLayout(&record);
           out << layout.getSize().getQuantity() << ' ' << layout.getAlignment().getQuantity();
+
+          for (std::uint32_t index = 0; index < layout.getFieldCount(); ++index)
+          {
+            out << ' ' << layout.getFieldOffset(index);
+          }
         }
 
         for (auto const& base : record.bases())
@@ -787,7 +826,7 @@ namespace clang::tidy::aobus
       ASTContext& _context;
       SourceManager const& _sources;
       PrintingPolicy _policy;
-      Replaced const& _replaced;
+      ArrayRef<std::string> _classNames;
       Extent _extent;
       // In other files, only the instantiations tell what dependent code does.
       bool _isLenient = false;
@@ -800,43 +839,25 @@ namespace clang::tidy::aobus
     };
   } // namespace
 
-  Snapshot takeSnapshot(Sema& sema, Replaced const& replaced, Extent extent)
+  Snapshot takeSnapshot(Sema& sema, ArrayRef<std::string> classNames, Extent extent)
   {
-    return Describer{sema, replaced, extent}.take();
+    return Describer{sema, classNames, extent}.take();
   }
 
-  std::vector<std::string> findDifferences(Snapshot const& before, Snapshot const& after)
+  bool hasSameMeaning(Snapshot const& before, Snapshot const& after)
   {
-    auto differences = std::vector<std::string>{};
-    auto const addDifference = [&](StringRef key, std::set<std::string> const& left, std::set<std::string> const& right)
-    { differences.push_back((key + "\n" + llvm::join(left, "\n") + "\n" + llvm::join(right, "\n")).str()); };
-
-    for (auto const& entry : before.declarations)
+    if (!before.isComplete || !after.isComplete || before.lifetimeEffects != after.lifetimeEffects ||
+        before.declarations != after.declarations)
     {
-      if (auto const other = after.declarations.find(entry.getKey()); other == after.declarations.end())
-      {
-        addDifference(entry.getKey(), entry.getValue(), {});
-      }
-      else if (other->getValue() != entry.getValue())
-      {
-        addDifference(entry.getKey(), entry.getValue(), other->getValue());
-      }
+      return false;
     }
 
-    for (auto const& entry : after.others)
-    {
-      if (auto const other = before.others.find(entry.getKey());
-          other != before.others.end() && !llvm::includes(other->getValue(), entry.getValue()))
-      {
-        addDifference(entry.getKey(), other->getValue(), entry.getValue());
-      }
-    }
-
-    if (!before.isComplete || !after.isComplete)
-    {
-      differences.emplace_back("the code is too complex to compare");
-    }
-
-    return differences;
+    // Only one version may need an instantiation or include the file that declares it.
+    return llvm::all_of(after.others,
+                        [&](auto const& entry)
+                        {
+                          auto const other = before.others.find(entry.getKey());
+                          return other == before.others.end() || llvm::includes(other->getValue(), entry.getValue());
+                        });
   }
 } // namespace clang::tidy::aobus

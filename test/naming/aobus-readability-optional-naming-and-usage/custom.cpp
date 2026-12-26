@@ -8,11 +8,17 @@
 
 using Lookup = std::optional<int>;
 Lookup lookup();
+// warn: std::optional variable 'm_' should start with 'maybe'
+void read(Lookup m_);
 
 struct Record
 {
   Lookup m_maybeCount;
+  Lookup m_MaybeTotal;
+  // warn at m_m_MaybeTotal: std::optional member 'm_m_MaybeTotal' should start with 'maybe'
   Lookup m_m_MaybeTotal;
+  // warn: std::optional member 'M_maybeCount' should start with 'maybe'
+  Lookup M_maybeCount;
   // warn at m_countMaybe: std::optional member 'm_countMaybe' should start with 'maybe'
   Lookup m_countMaybe;
   // warn at m_optCount: std::optional member 'm_optCount' should start with 'maybe'

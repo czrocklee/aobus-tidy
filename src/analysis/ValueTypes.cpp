@@ -38,6 +38,24 @@ namespace clang::tidy::aobus
       return optValue && optValue->isZero();
     }
 
+    // A trivial aggregate can still have a member whose constructor publishes its address.
+    bool isValueLayer(CXXRecordDecl const& record, bool allowNested)
+    {
+      auto const* definition = record.getDefinition();
+      return definition != nullptr && definition->isCompleteDefinition() && !definition->isInvalidDecl() &&
+             !definition->isDependentContext() && !definition->isUnion() && definition->isAggregate() &&
+             definition->getNumBases() == 0 && definition->isTrivial() &&
+             llvm::all_of(definition->fields(),
+                          [allowNested](FieldDecl const* field)
+                          {
+                            // Different fields can share a class definition but not its qualifiers.
+                            auto const type = field->getType();
+                            return !type.isVolatileQualified() &&
+                                   (type->isArithmeticType() || type->isEnumeralType() ||
+                                    (allowNested && type->getAsCXXRecordDecl() != nullptr));
+                          });
+    }
+
     // Remembers the classes that it has seen, because nested classes can share their members, as in pair<T, T>.
     bool containsClass(QualType type,
                        llvm::function_ref<bool(CXXRecordDecl const&)> isWanted,
@@ -58,18 +76,12 @@ namespace clang::tidy::aobus
     }
   } // namespace
 
-  // Even a trivial aggregate can contain a member that publishes its address during construction.
-  bool isFlatValueAggregate(CXXRecordDecl const& record)
+  bool hasOnlyValueAggregates(QualType type)
   {
-    auto const* definition = record.getDefinition();
-    return definition != nullptr && definition->isAggregate() && definition->getNumBases() == 0 &&
-           definition->isTrivial() &&
-           llvm::all_of(definition->fields(),
-                        [](FieldDecl const* field)
-                        {
-                          auto const type = field->getType();
-                          return !type.isVolatileQualified() && (type->isArithmeticType() || type->isEnumeralType());
-                        });
+    // Array bindings are limited to flat elements.
+    return !containsClass(type,
+                          [type](CXXRecordDecl const& record)
+                          { return type.isVolatileQualified() || !isValueLayer(record, !type->isArrayType()); });
   }
 
   // Iterators, views and allocator policies can name an element type without storing it.

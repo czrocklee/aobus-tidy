@@ -45,27 +45,23 @@ void inspect(int input, int* ptr)
   default:
     break;
   }
-  // warn: test the initialized variable separately
+  // Condition declarations are already scoped to the if.
   if (bool ready = input > 0)
   {
   }
-  // warn: test the initialized variable separately
-  if (int n = input)
-  {
-  }
-  // warn: test the initialized variable separately
-  if (double ratio = input / 2.0)
-  {
-  }
-  // warn: test the initialized variable separately
-  if (auto field = &Slot::ready)
-  {
-  }
-  // warn: test the initialized variable separately
   if (auto* p = ptr)
   {
   }
-  if (auto* p = ptr; p != nullptr)
+  if (auto opt = std::optional{input})
+  {
+  }
+
+  int initial = input;
+  if (int n = initial)
+  {
+  }
+  int* savedPtr = ptr;
+  if (auto* p = savedPtr; p != nullptr)
   {
   }
 
@@ -185,6 +181,17 @@ constexpr int arrayElement()
 }
 static_assert(arrayElement() == 3);
 
+struct Group { Item item; };
+static_assert(std::is_aggregate_v<Group> && std::is_trivial_v<Group>);
+constexpr int registeredMember()
+{
+  int* ptr = nullptr;
+  Group group{{3, ptr}};
+  if (!group.item.value) return 0;
+  return *ptr;
+}
+static_assert(registeredMember() == 3);
+
 constexpr int optionalElement()
 {
   int* p = nullptr;
@@ -209,46 +216,6 @@ void capturedBinding(Pair pair)
   auto [key, value] = pair;
   if (key) return;
   auto read = [value] { return value; };
-}
-
-template <class T> bool testCondition(T input)
-{
-  // warn: prefer explicit init-statement style; test the initialized variable separately
-  if (auto value = input)
-    return true;
-  return false;
-}
-
-template bool testCondition(int);
-template bool testCondition(int*);
-template bool testCondition(bool);
-
-template <class T> constexpr bool fixedCondition(T input)
-{
-  // warn: test the initialized variable separately
-  if (int value = input)
-    return true;
-  return false;
-}
-static_assert(!fixedCondition(0.5));
-static_assert(fixedCondition(short{1}));
-
-template <class T> void checkPointer(T& input)
-{
-  // warn: test the initialized variable separately
-  if (auto* ptr = &input) {}
-}
-template void checkPointer(short&);
-
-struct Handle
-{
-  Handle(Handle const&) = delete;
-  explicit operator bool() const;
-};
-void checkHandle(Handle& handle)
-{
-  // warn: test the initialized variable separately
-  if (auto& local = handle) {}
 }
 
 constexpr int borrowed(int input)
@@ -277,6 +244,54 @@ constexpr int borrowedInCondition(int input)
   return *ptr;
 }
 static_assert(borrowedInCondition(3) == 3);
+
+struct Nested { Pair pair; };
+constexpr int borrowedMember()
+{
+  int const* ptr = nullptr;
+  Nested local{{1, 2}};
+  if (remember(local.pair.b, ptr))
+  {
+  }
+  return *ptr;
+}
+static_assert(borrowedMember() == 2);
+
+struct Flag
+{
+  int value;
+  static inline int const* saved;
+  operator bool() const { saved = &value; return true; }
+};
+struct State { Flag flag; };
+int converted(Flag input)
+{
+  // warn: variable 'flag' is only used inside the following 'if' statement
+  Flag flag = input;
+  if (!flag.value) return 0;
+  State state{input};
+  if (state.flag)
+  {
+  }
+  return *Flag::saved;
+}
+
+struct Mixed { Pair first; volatile int second; };
+struct QualifiedPair { Pair first; volatile Pair second; };
+static_assert(std::is_trivial_v<Mixed>);
+void qualified()
+{
+  Mixed mixed{};
+  if (mixed.first.a) return;
+  QualifiedPair both{};
+  if (both.first.a) return;
+  volatile Nested observed{};
+  if (observed.pair.a) return;
+  // warn: variable 'plain' is only used inside the following 'if' statement
+  Nested plain{};
+  if (plain.pair.a) return;
+  return;
+}
 
 struct Observer
 {
@@ -391,7 +406,12 @@ int load(int);
 void log(int);
 void stop();
 #define CHECK_OK(rc) if ((rc) != 0) stop()
+#ifdef DEBUG
+#define TRACE(value) log(value)
+#else
 #define TRACE(value)
+#endif
+#define DEBUG_LOG TRACE
 #define TWICE(value) ((value) + (value))
 void configurations(int input)
 {
@@ -429,6 +449,11 @@ void configurations(int input)
     return;
   TRACE(TWICE(input) + fifth);
 
+  int traced = load(input);
+  if (traced < 0)
+    return;
+  DEBUG_LOG(traced);
+
   auto [sixth, seventh] = Pair{1, 2};
   if (sixth < 0)
     return;
@@ -445,6 +470,7 @@ void configurations(int input)
     log(eighth);
 #endif
     assert(eighth > -10);
+    DEBUG_LOG(eighth);
   }
 
   // Neither a comment, a string nor another block uses the variable.
@@ -457,6 +483,18 @@ void configurations(int input)
   log(input);
 #endif
   log(TWICE(input));
+}
+
+void assumptions(int input)
+{
+  int n = load(input);
+  if (n <= 0) return;
+  [[assume(n > 0)]];
+
+  // warn: variable 'm' is only used inside the following 'if' statement
+  int m = load(input);
+  if (m > 0) log(m);
+  [[assume(input > 1)]];
 }
 
 void otherBlock(int ninth)

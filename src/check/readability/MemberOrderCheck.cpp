@@ -14,6 +14,7 @@
 #include <clang/AST/ExprCXX.h>
 #include <clang/AST/RecursiveASTVisitor.h>
 #include <clang/AST/Stmt.h>
+#include <clang/AST/TemplateName.h>
 #include <clang/AST/Type.h>
 #include <clang/AST/TypeLoc.h>
 #include <clang/ASTMatchers/ASTMatchFinder.h>
@@ -95,7 +96,8 @@ namespace clang::tidy::aobus
           _deferred.insert(type->getNoexceptExpr());
         }
 
-        return true;
+        // Unlike noexcept, explicit(...) must resolve names at the declaration.
+        return TraverseStmt(ExplicitSpecifier::getFromDecl(function).getExpr());
       }
 
       bool VisitFieldDecl(FieldDecl* field)
@@ -122,14 +124,17 @@ namespace clang::tidy::aobus
         return llvm::all_of(expr->decls(), [this](NamedDecl* found) { return tryVisitUse(found); });
       }
 
+      // RecursiveASTVisitor passes only the underlying template to TraverseTemplateName for a specialization.
       bool VisitTemplateSpecializationTypeLoc(TemplateSpecializationTypeLoc type)
       {
-        return tryVisitUse(type.getTypePtr()->getTemplateName().getAsTemplateDecl());
+        return tryVisitUse(type.getTypePtr()->getTemplateName().getAsUsingShadowDecl());
       }
 
-      bool VisitDeducedTemplateSpecializationTypeLoc(DeducedTemplateSpecializationTypeLoc type)
+      // A template template argument names the template without forming a specialization.
+      bool TraverseTemplateName(TemplateName name)
       {
-        return tryVisitUse(type.getTypePtr()->getTemplateName().getAsTemplateDecl());
+        return tryVisitUse(name.getAsTemplateDecl()) && tryVisitUse(name.getAsUsingShadowDecl()) &&
+               RecursiveASTVisitor::TraverseTemplateName(name);
       }
 
     private:

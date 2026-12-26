@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: MIT
+
+=== both_lists_empty_disables_the_check
+option: Prefixes=
+option: AllowedNames=
+--- main.cpp
+bool ready();
+
+=== empty_prefixes_leave_exact_names_active
+option: Prefixes=
+--- main.cpp
+bool empty();
+// warn: source-fixed bool function 'isReady'
+bool isReady();
+
+=== empty_allowed_names_leave_prefixes_active
+option: AllowedNames=
+--- main.cpp
+bool isReady();
+// warn: source-fixed bool function 'empty'
+bool empty();

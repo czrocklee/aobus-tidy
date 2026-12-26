@@ -39,9 +39,17 @@ inline int add(int a, int b)
        + b;
 }
 
-// warn: move non-trivial function definition
+// warn: simplify the body of 'increment' in the header
 static int increment(int x) { ++x; return x; }
 // clang-format on
+
+static int nextSerial();
+// warn: simplify the body of 'nextSerial' in the header
+int nextSerial()
+{
+  static int serial = 0;
+  return ++serial;
+}
 
 struct Counter
 {
@@ -51,6 +59,12 @@ struct Counter
   int value;
   void reset() { value = 0; }
   int next();
+  // warn: move non-trivial function definition 'step'
+  static int step(int x)
+  {
+    ++x;
+    return x;
+  }
 };
 
 // warn: move non-trivial function definition
@@ -303,7 +317,7 @@ namespace
 {
   struct Internal
   {
-    // warn: move non-trivial function definition
+    // warn: simplify the body of 'read' in the header
     int read(int x)
     {
       ++x;
@@ -311,3 +325,10 @@ namespace
     }
   };
 } // namespace
+
+// warn: simplify the body of 'readInternal' in the header
+inline int readInternal(Internal value)
+{
+  int result = value.read(1);
+  return result;
+}

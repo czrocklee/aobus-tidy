@@ -4,6 +4,10 @@
 #include "UseRangesMinMaxCheck.h"
 
 #include "AlgorithmMatch.h"
+#include "RangeAlgorithms.h"
+#include "analysis/ClassFinder.h"
+#include "analysis/QualifiedNames.h"
+#include "analysis/ValueTypes.h"
 
 #include <clang/AST/ASTTypeTraits.h>
 #include <clang/AST/Decl.h>
@@ -59,56 +63,70 @@ namespace clang::tidy::aobus
       return !parameter->isReferenceType() || parameter.getNonReferenceType().isConstQualified();
     }
 
-    // Whether a callable treats the elements alike in ranges::min. This needs a comparator's result to convert
-    // implicitly to bool, and passes the elements of a mutable range as such even if the search used cbegin().
-    bool isInterchangeable(Expr const& argument, bool needsBool, bool isConstSearch)
+    // A well-formed call can still select a different overload when the search used cbegin() on a mutable range.
+    bool isInterchangeable(Expr const* argument)
     {
-      auto const type = argument.getType().getNonReferenceType().getCanonicalType();
+      if (argument->isDefaultArgument())
+      {
+        return true;
+      }
+
+      auto type = argument->getType().getNonReferenceType().getCanonicalType();
+
+      // std::ref and std::cref forward the element's qualifiers to the wrapped overload set.
+      if (auto const [wrapper, arguments] = getSpecialization(type);
+          wrapper != nullptr && hasQualifiedName(*wrapper, "std::reference_wrapper"))
+      {
+        type = typeArgumentAt(arguments, 0);
+
+        if (type.isNull())
+        {
+          return false;
+        }
+      }
 
       if (auto const callee = type->isPointerType() ? type->getPointeeType() : type; callee->isFunctionProtoType())
       {
-        auto const* prototype = callee->castAs<FunctionProtoType>();
-        return (!needsBool || prototype->getReturnType().getNonReferenceType()->isScalarType()) &&
-               (!isConstSearch || llvm::all_of(prototype->param_types(), acceptsAnyConstness));
+        return llvm::all_of(callee->castAs<FunctionProtoType>()->param_types(), acceptsAnyConstness);
       }
 
       auto const* record = type->getAsCXXRecordDecl();
 
-      if (record == nullptr || record->isInStdNamespace())
+      if (record == nullptr)
       {
-        return record != nullptr || type->isMemberPointerType();
+        return type->isMemberPointerType();
+      }
+
+      if (hasAnyQualifiedName(
+            *record, {"std::less", "std::greater", "std::ranges::less", "std::ranges::greater", "std::identity"}))
+      {
+        return true;
       }
 
       auto const operators = record->lookup(record->getASTContext().DeclarationNames.getCXXOperatorName(OO_Call));
-      auto const returnsScalar = [](FunctionDecl const* function)
-      { return function->getReturnType().getNonReferenceType()->isScalarType(); };
-
-      return !operators.empty() && (!isConstSearch || operators.isSingleResult()) &&
-             llvm::all_of(
-               operators,
-               [&](NamedDecl const* found)
-               {
-                 auto const* function = found->getUnderlyingDecl()->getAsFunction();
-                 auto const* pattern = function->getDescribedFunctionTemplate();
-                 return (!needsBool || (pattern != nullptr ? llvm::all_of(pattern->specializations(), returnsScalar)
-                                                           : returnsScalar(function))) &&
-                        (!isConstSearch || llvm::all_of(function->parameters(),
-                                                        [](ParmVarDecl const* parameter)
-                                                        { return acceptsAnyConstness(parameter->getType()); }));
-               });
+      auto const* function =
+        operators.isSingleResult() ? operators.front()->getUnderlyingDecl()->getAsFunction() : nullptr;
+      return function != nullptr &&
+             llvm::all_of(function->parameters(),
+                          [](ParmVarDecl const* parameter) { return acceptsAnyConstness(parameter->getType()); });
     }
 
-    bool isWholeRangeSearch(CallExpr const& call, ASTContext& context)
+    bool canUseExtremum(CallExpr const& call, StringRef name, ASTContext& context)
     {
       auto const isObject = isa<CXXOperatorCallExpr>(call);
-      auto const arguments = llvm::ArrayRef{call.getArgs(), call.getNumArgs()}.drop_front(isObject ? 1 : 0);
-      auto const areInterchangeable = [&](llvm::ArrayRef<Expr const*> callables, bool isConstSearch)
+
+      // Explicit template arguments can convert the comparator or make a mutable iterator const.
+      if (!isObject)
       {
-        return llvm::all_of(
-          callables,
-          [&](Expr const* callable)
-          { return isa<CXXDefaultArgExpr>(callable) || isInterchangeable(*callable, !isObject, isConstSearch); });
-      };
+        auto const* reference = dyn_cast<DeclRefExpr>(call.getCallee()->IgnoreParenImpCasts());
+
+        if (reference == nullptr || reference->hasExplicitTemplateArgs())
+        {
+          return false;
+        }
+      }
+
+      auto const arguments = llvm::ArrayRef{call.getArgs(), call.getNumArgs()}.drop_front(isObject ? 1 : 0);
 
       // The range is evaluated once in both forms, so it can be any expression.
       if (isObject && algorithm::isMultipassRange(*arguments[0], context))
@@ -122,11 +140,28 @@ namespace clang::tidy::aobus
       }
 
       auto const* first = algorithm::beginRange(*arguments[0]);
-      auto const* last = algorithm::endRange(*arguments[1]);
-      return first != nullptr && last != nullptr &&
-             algorithm::isMultipassRange(*first->IgnoreParenImpCasts(), context) &&
-             algorithm::isStableRange(*first, last) &&
-             areInterchangeable(arguments.drop_front(2), algorithm::isConstBegin(*arguments[0]));
+
+      if (auto const* last = algorithm::endRange(*arguments[1]);
+          first == nullptr || last == nullptr || !algorithm::isMultipassRange(*first->IgnoreParenImpCasts(), context) ||
+          !algorithm::isStableRange(*first, last))
+      {
+        return false;
+      }
+
+      auto const callables = arguments.drop_front(2);
+
+      // std::begin<const int>(items) can add const just as std::cbegin(items) does.
+      bool const addsConst =
+        first->getType().isConstQualified() && !first->IgnoreParenImpCasts()->getType().isConstQualified();
+
+      if ((addsConst || algorithm::isConstBegin(*arguments[0])) && !llvm::all_of(callables, isInterchangeable))
+      {
+        return false;
+      }
+
+      // Unlike std::min_element, ranges::min requires an indirect strict weak order even on a const range.
+      return callables.empty() || callables.front()->isDefaultArgument() ||
+             acceptsExtremum(*first, callables, name, context);
     }
   } // namespace
 
@@ -134,14 +169,27 @@ namespace clang::tidy::aobus
   {
     auto const* root = result.Nodes.getNodeAs<Expr>("dereference");
 
-    if (!algorithm::isEditable(*root, *result.SourceManager) ||
-        !isWholeRangeSearch(*result.Nodes.getNodeAs<CallExpr>("element"), *result.Context))
+    if (algorithm::isEditable(*root, *result.SourceManager))
     {
-      return;
+      _candidates.push_back(result.Nodes);
+    }
+  }
+
+  void UseRangesMinMaxCheck::onEndOfTranslationUnit()
+  {
+    for (auto const& nodes : _candidates)
+    {
+      auto const* algorithm = nodes.getNodeAs<NamedDecl>("algorithm");
+
+      if (bool const isMin = algorithm->getName() == "min_element";
+          canUseExtremum(*nodes.getNodeAs<CallExpr>("element"), isMin ? "min" : "max", algorithm->getASTContext()))
+      {
+        diag(nodes.getNodeAs<Expr>("dereference")->getBeginLoc(),
+             "use std::ranges::%select{min|max}0 instead of dereferencing %select{min|max}0_element")
+          << (isMin ? 0 : 1);
+      }
     }
 
-    bool const isMin = result.Nodes.getNodeAs<NamedDecl>("algorithm")->getName() == "min_element";
-    diag(root->getBeginLoc(), "use std::ranges::%select{min|max}0 instead of dereferencing %select{min|max}0_element")
-      << (isMin ? 0 : 1);
+    _candidates.clear();
   }
 } // namespace clang::tidy::aobus

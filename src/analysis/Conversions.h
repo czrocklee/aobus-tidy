@@ -5,6 +5,8 @@
 
 namespace clang
 {
+  class ASTContext;
+  class Expr;
   class QualType;
 } // namespace clang
 
@@ -15,4 +17,7 @@ namespace clang::tidy::aobus
   /// considers only the type of the argument and its bases. An argument such as List<T> is assumed to have no bases or
   /// conversions.
   bool canPassArgument(QualType source, QualType parameter);
+
+  /// Also considers null pointer constants and the bases of a dependent class template's primary definition.
+  bool canPassArgument(Expr const& argument, QualType parameter, ASTContext& context);
 } // namespace clang::tidy::aobus

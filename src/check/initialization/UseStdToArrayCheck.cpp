@@ -36,7 +36,7 @@ namespace clang::tidy::aobus
       }
 
       auto const* record = type->getAsCXXRecordDecl();
-      return record == nullptr || (isFlatValueAggregate(*record) && record->hasSimpleMoveConstructor());
+      return record == nullptr || (hasOnlyValueAggregates(type) && record->hasSimpleMoveConstructor());
     }
 
     // Whether the list writes each element of the array. In std::array<T, 1>{1}, the braces of T{1} can be missing,

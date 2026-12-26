@@ -118,7 +118,7 @@ namespace clang::tidy::aobus
     : ClangTidyCheck{name, context}
     , _prefixes{
         utils::options::parseStringList(Options.get("Prefixes",
-                    "is;was;has;can;should;supports;needs;matches;accepts;covers;try;contains;startsWith;endsWith")),
+                    "is;was;has;can;should;supports;needs;matches;accepts;covers;try;contains;startsWith;endsWith;allows;must")),
       }
     , _allowedNames{
         utils::options::parseStringList(Options.get("AllowedNames", "empty;compare_exchange_strong;compare_exchange_weak")),
@@ -134,7 +134,10 @@ namespace clang::tidy::aobus
 
   void BoolFunctionNamingCheck::registerMatchers(MatchFinder* finder)
   {
-    finder->addMatcher(functionDecl().bind("function"), this);
+    if (!_prefixes.empty() || !_allowedNames.empty())
+    {
+      finder->addMatcher(functionDecl().bind("function"), this);
+    }
   }
 
   void BoolFunctionNamingCheck::check(MatchFinder::MatchResult const& result)

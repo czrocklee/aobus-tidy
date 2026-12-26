@@ -14,6 +14,9 @@
 
 namespace clang::tidy::aobus
 {
+  // Query individual names in std without indexing its classes and nested namespaces.
+  DeclContextLookupResult lookupInStd(DeclarationName name, ASTContext const& context);
+
   // Finds the functions that argument-dependent lookup, a using directive or an instantiation could bring in. It
   // ignores namespace std. An index serves one translation unit and is filled when it is first used.
   class LookupIndex final
@@ -31,6 +34,7 @@ namespace clang::tidy::aobus
   private:
     using Functions = llvm::DenseMap<DeclarationName, llvm::SmallVector<NamedDecl const*, 1>>;
 
+    static bool hasMatch(Functions const& functions, DeclarationName name, Predicate predicate);
     void fill(ASTContext const& context);
     void addScope(DeclContext const& scope);
     void addClass(Decl const& declaration);

@@ -23,8 +23,11 @@ static_assert(__is_same(int64_t, long));
 long long ticks;
 // warn: 'std::uint64_t' over 'unsigned long long'; they are different types on this target
 auto bits = static_cast<unsigned long long>(ticks);
-// warn: prefer explicit sized integer type 'std::ptrdiff_t' over 'long'$
-auto narrow = static_cast<long>(ticks);
+static_assert(__is_same(__PTRDIFF_TYPE__, long) && __is_same(__SIZE_TYPE__, unsigned long));
+// warn: prefer explicit sized integer types over 'long' (review external C API compatibility)$
+auto signedTicks = static_cast<long>(ticks);
+// warn: prefer explicit sized integer types over 'unsigned long' (review external C API compatibility)$
+auto unsignedTicks = static_cast<unsigned long>(ticks);
 
 === int64_is_long_long_although_long_is_as_wide
 flags: --target=arm64-apple-macos15
@@ -34,7 +37,7 @@ using int64_t = __INT64_TYPE__;
 static_assert(__is_same(int64_t, long long) && sizeof(long) == sizeof(int64_t));
 // warn: prefer explicit sized integer type 'std::int64_t' over 'long long'$
 long long ticks;
-// warn: prefer explicit sized integer type 'std::ptrdiff_t' over 'long'$
+// warn: prefer explicit sized integer types over 'long' (review external C API compatibility)$
 auto narrow = static_cast<long>(ticks);
 
 === ptrdiff_is_int
@@ -54,6 +57,17 @@ main: main.cpp
 static_assert(sizeof(int) == 2);
 // warn: prefer explicit sized integer type 'std::int16_t' over 'int'$
 int count;
+
+=== c_global_in_system_header
+main: main.cpp
+--- api.h
+#pragma clang system_header
+extern "C" long long counter;
+--- main.cpp
+#include "api.h"
+long long* location = &counter;
+// warn: 'std::int64_t' over 'long long'
+long long copy = counter;
 
 === objective_c_ivars
 flags: -xobjective-c++ -Wno-objc-root-class

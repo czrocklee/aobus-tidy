@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 TEST = Path(__file__).resolve().parents[1] / "test"
+WARNING = re.compile(r"(.+):(\d+):(\d+): warning: (.*) \[([^]]+)\]")
 
 
 def run(*args: str) -> str:
@@ -113,7 +114,9 @@ def expected_warnings(lines: list[str]) -> dict[int, Marker]:
         target = index if text[: found.start()].strip() else index + 1
         column = 0
         if found[1]:
-            column = lines[target].find(found[1]) + 1
+            # Clang counts UTF-8 bytes, not code points.
+            code = text[: found.start()] if target == index else lines[target]
+            column = code.encode("utf-8").find(found[1].encode("utf-8")) + 1
             if not column:
                 sys.exit(f"line {target + 1}: no '{found[1]}' for the marker")
         if target + 1 in expected:
@@ -140,17 +143,32 @@ def fixture_config(source: Path, alias: str, omit: str) -> str:
 
 
 def verify(
-    source: Path, standard: str, *includes: str, silent: bool = False, omit: str = ""
+    source: Path,
+    standard: str,
+    *includes: str,
+    silent: bool = False,
+    omit: str = "",
+    strict: bool = False,
 ) -> None:
-    check = source.stem if source.stem.startswith("aobus-") else source.parent.name
+    if strict:
+        check = source.stem
+        config = (
+            f"--config-file={TEST.parent / '.clang-tidy'}",
+            "--warnings-as-errors=-*",
+        )
+    else:
+        check = source.stem if source.stem.startswith("aobus-") else source.parent.name
+        config = (
+            f"--config={fixture_config(source, check, omit)}",
+            "--header-filter=.*",
+        )
     expected = expected_warnings(source.read_text(encoding="utf-8").splitlines())
     if not expected:
         sys.exit(f"{source}: no // warn: markers")
     if silent:
         expected.clear()
     output = run(
-        f"--config={fixture_config(source, check, omit)}",
-        "--header-filter=.*",
+        *config,
         str(source),
         "--",
         "-xc++",
@@ -164,7 +182,7 @@ def verify(
     for diagnostic in output.splitlines():
         if "warning:" not in diagnostic or re.match(r"\s*\d+ \|", diagnostic):
             continue
-        match = re.fullmatch(r"(.+):(\d+):(\d+): warning: (.*) \[([^]]+)\]", diagnostic)
+        match = WARNING.fullmatch(diagnostic)
         if not match:
             sys.exit(f"Unexpected diagnostic: {diagnostic}")
         path, lineno, column, message, alias = match.groups()
@@ -189,6 +207,13 @@ if __name__ == "__main__":
     tidy, plugin, fixture, *flags = sys.argv[1:]
     if fixture == "--registry":
         verify_registry()
+    elif fixture == "--dependent":
+        output = run(*flags)
+        advice = "replace this include with forward declaration: struct Complete;"
+        if f"warning: {advice} [aobus-strict-forward-declaration]" not in output:
+            sys.exit(f"Missing forward declaration advice for 'Complete':\n{output}")
+    elif fixture == "--strict":
+        verify(Path(flags[0]), *flags[1:], strict=True)
     elif fixture == "--silent":
         verify(Path(flags[0]), *flags[1:], silent=True)
     elif fixture == "--silent-without":

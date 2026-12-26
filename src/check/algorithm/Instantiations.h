@@ -26,8 +26,7 @@ namespace clang::tidy::aobus
     llvm::StringRef message;
   };
 
-  /// Reports what is right for all instantiations of a template. The same code can do something else in another
-  /// instantiation, so this drops a finding if any of them lacks one at the same place. Call it at the end of the
-  /// translation unit with the findings in all instantiations.
+  /// Report a call or comparison once if all its instantiations and pack elements agree on the advice.
+  /// Pass all findings for the check at the end of the translation unit.
   void reportUnanimous(ClangTidyCheck& check, ASTContext* context, llvm::ArrayRef<Finding> findings);
 } // namespace clang::tidy::aobus

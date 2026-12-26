@@ -25,7 +25,10 @@
 #include <clang/Lex/Lexer.h>
 #include <llvm/ADT/ArrayRef.h>
 #include <llvm/ADT/STLExtras.h>
+#include <llvm/ADT/Sequence.h>
 #include <llvm/ADT/SmallPtrSet.h>
+
+#include <algorithm>
 
 namespace clang::tidy::aobus
 {
@@ -60,6 +63,22 @@ namespace clang::tidy::aobus
     return nullptr;
   }
 
+  QualType substituteClassParameter(QualType owner, QualType type)
+  {
+    auto const* parameter = type->getAs<TemplateTypeParmType>();
+
+    if (parameter == nullptr)
+    {
+      return type;
+    }
+
+    auto const* specialization = owner.getCanonicalType()->getAs<TemplateSpecializationType>();
+    auto const* primary = specialization != nullptr ? specialization->getTemplateName().getAsTemplateDecl() : nullptr;
+    return primary != nullptr && primary->getTemplateParameters()->getDepth() == parameter->getDepth()
+             ? typeArgumentAt(specialization->template_arguments(), parameter->getIndex())
+             : QualType{};
+  }
+
   bool hasInitializerListConstructor(CXXRecordDecl const& record)
   {
     auto const* definition = record.getDefinition();
@@ -69,6 +88,12 @@ namespace clang::tidy::aobus
            llvm::any_of(definition->decls(),
                         [](Decl const* member)
                         {
+                          // An unresolved 'using Base<T>::Base' may also inherit a list constructor.
+                          if (auto const* usingDecl = dyn_cast<UnresolvedUsingValueDecl>(member); usingDecl != nullptr)
+                          {
+                            return usingDecl->getDeclName().getNameKind() == DeclarationName::CXXConstructorName;
+                          }
+
                           if (auto const* inherited = dyn_cast<ConstructorUsingShadowDecl>(member);
                               inherited != nullptr)
                           {
@@ -83,6 +108,12 @@ namespace clang::tidy::aobus
 
   namespace
   {
+    bool hasFixedBinding(QualType type)
+    {
+      return type->isReferenceType() ||
+             (type->isPointerType() && type.isConstQualified() && !type.isVolatileQualified());
+    }
+
     // Also looks into types, as in decltype(x), and into lambdas.
     class ReferenceVisitor final : public RecursiveASTVisitor<ReferenceVisitor>
     {
@@ -92,10 +123,50 @@ namespace clang::tidy::aobus
       {
       }
 
-      bool VisitDeclRefExpr(DeclRefExpr* reference) { return reference->getDecl() != &_variable; }
+      bool VisitDeclRefExpr(DeclRefExpr* expr)
+      {
+        auto const* reference = expr;
+
+        while (reference != nullptr)
+        {
+          if (declaresSameEntity(reference->getDecl(), &_variable))
+          {
+            return false;
+          }
+
+          // Follow references and constant pointers to earlier declarations at most once.
+          auto const* alias = dyn_cast<VarDecl>(reference->getDecl());
+
+          if (alias == nullptr || isa<ParmVarDecl>(alias) || !hasFixedBinding(alias->getType()) ||
+              !_aliases.insert(alias->getCanonicalDecl()).second)
+          {
+            break;
+          }
+
+          auto const* init = alias->getAnyInitializer();
+
+          if (auto const* list = dyn_cast_or_null<InitListExpr>(init); list != nullptr && list->isTransparent())
+          {
+            init = list->getInit(0);
+          }
+
+          init = init != nullptr ? init->IgnoreParenImpCasts() : nullptr;
+
+          if (auto const* address = dyn_cast_or_null<UnaryOperator>(init);
+              address != nullptr && address->getOpcode() == UO_AddrOf)
+          {
+            init = address->getSubExpr()->IgnoreParenImpCasts();
+          }
+
+          reference = dyn_cast_or_null<DeclRefExpr>(init);
+        }
+
+        return true;
+      }
 
     private:
       VarDecl const& _variable;
+      llvm::SmallPtrSet<VarDecl const*, 4> _aliases;
     };
 
     // Looks for an unqualified name in a type. Before '::', a name can only mean a type or a namespace.
@@ -228,6 +299,28 @@ namespace clang::tidy::aobus
 
   namespace
   {
+    // A call can affect the value of another argument even if that argument only reads a variable.
+    struct ArgumentOrder final
+    {
+      bool hasEffect = false;
+      bool hasRuntimeArgument = false;
+
+      bool hasConflict(Expr const& argument, ASTContext const& context, bool unknownConversion = false)
+      {
+        bool const effect = unknownConversion || argument.HasSideEffects(context);
+
+        if (!effect && !argument.isInstantiationDependent() && argument.isPRValue() && argument.isEvaluatable(context))
+        {
+          return false;
+        }
+
+        bool const conflict = hasEffect || (effect && hasRuntimeArgument);
+        hasEffect |= effect;
+        hasRuntimeArgument = true;
+        return conflict;
+      }
+    };
+
     // Whether the type can be arithmetic in some instantiation.
     bool canBeArithmetic(QualType type)
     {
@@ -245,50 +338,106 @@ namespace clang::tidy::aobus
 
     // The type of a parameter that the constructor of the class template declares as T, seen from a use of the
     // template. Null if the constructor deduces the type.
-    QualType parameterTypeAt(QualType type, FunctionTemplateDecl const* pattern, ParmVarDecl const& parameter)
+    QualType parameterTypeAt(QualType owner, FunctionTemplateDecl const* pattern, ParmVarDecl const& parameter)
     {
       auto const parameterType = parameter.getType().getNonReferenceType();
       auto const* templateType = parameterType->getAs<TemplateTypeParmType>();
 
-      if (templateType == nullptr)
-      {
-        return parameterType;
-      }
-
-      if (pattern != nullptr && templateType->getDepth() == pattern->getTemplateDepth())
+      if (templateType != nullptr && pattern != nullptr && templateType->getDepth() == pattern->getTemplateDepth())
       {
         return {};
       }
 
-      auto const* specialization = type.getCanonicalType()->getAs<TemplateSpecializationType>();
-      auto const arguments =
-        specialization != nullptr ? specialization->template_arguments() : ArrayRef<TemplateArgument>{};
-      auto const argument = typeArgumentAt(arguments, templateType->getIndex());
+      auto const argument = substituteClassParameter(owner, parameterType);
       return argument.isNull() ? parameterType : argument;
     }
 
-    bool canNarrowForConstructor(QualType type,
-                                 Decl const& member,
-                                 llvm::ArrayRef<Expr*> arguments,
-                                 ASTContext const& context)
+    Expr const* defaultArgument(ParmVarDecl const& parameter)
     {
-      auto const* pattern = dyn_cast<FunctionTemplateDecl>(&member);
+      if (parameter.hasUnparsedDefaultArg())
+      {
+        return nullptr;
+      }
+
+      return parameter.hasUninstantiatedDefaultArg() ? parameter.getUninstantiatedDefaultArg()
+                                                     : parameter.getDefaultArg();
+    }
+
+    bool needsParensForConstructor(QualType type,
+                                   Decl const& member,
+                                   llvm::ArrayRef<Expr*> arguments,
+                                   ASTContext const& context)
+    {
+      auto const* inherited = dyn_cast<ConstructorUsingShadowDecl>(&member);
+      auto const* declaration = inherited != nullptr ? inherited->getTargetDecl() : &member;
+      auto const* pattern = dyn_cast<FunctionTemplateDecl>(declaration);
       auto const* constructor =
-        dyn_cast<CXXConstructorDecl>(pattern != nullptr ? pattern->getTemplatedDecl() : &member);
-      return constructor != nullptr && constructor->getMinRequiredArguments() <= arguments.size() &&
-             llvm::any_of(llvm::zip(arguments, constructor->parameters()),
-                          [&](auto const& pair)
-                          {
-                            auto const& [argument, parameter] = pair;
-                            auto const target = parameterTypeAt(type, pattern, *parameter);
-                            return !target.isNull() && canNarrowInTemplate(*argument, target, context);
-                          });
+        dyn_cast<CXXConstructorDecl>(pattern != nullptr ? pattern->getTemplatedDecl() : declaration);
+
+      if (constructor == nullptr || constructor->getMinRequiredArguments() > arguments.size() ||
+          (arguments.size() > constructor->getNumParams() && !constructor->isVariadic() &&
+           !llvm::any_of(
+             constructor->parameters(), [](ParmVarDecl const* parameter) { return parameter->isParameterPack(); })))
+      {
+        return false;
+      }
+
+      auto order = ArgumentOrder{};
+
+      for (auto const index : llvm::seq(std::max(arguments.size(), constructor->param_size())))
+      {
+        auto const* parameter = index < constructor->param_size() ? constructor->parameters()[index] : nullptr;
+        bool const written = index < arguments.size();
+
+        if (!written && !parameter->hasDefaultArg())
+        {
+          continue;
+        }
+
+        auto const* argument = written ? arguments[index] : defaultArgument(*parameter);
+        auto const target = parameter != nullptr ? parameterTypeAt(type, pattern, *parameter) : QualType{};
+        auto const source = argument != nullptr ? argument->getType() : QualType{};
+
+        if (source.isNull() || (written && !target.isNull() && canNarrowInTemplate(*argument, target, context)))
+        {
+          return true;
+        }
+
+        // Before overload resolution, conversion to or from a class can itself call user code.
+        bool const conversion = source.isVolatileQualified() || (!target.isNull() && !target->isScalarType()) ||
+                                (!source->isScalarType() && !source->isArrayType() && !source->isFunctionType());
+
+        if (order.hasConflict(*argument, context, conversion))
+        {
+          return true;
+        }
+      }
+
+      return false;
     }
   } // namespace
 
-  bool canNarrowInTemplate(QualType type, ParenListExpr const& list, ASTContext const& context)
+  bool canChangeArgumentOrder(CXXConstructExpr const& call, ASTContext const& context)
   {
-    auto const arguments = list.exprs();
+    auto order = ArgumentOrder{};
+    return call.getNumArgs() > 1 &&
+           llvm::any_of(call.arguments(),
+                        [&](Expr const* argument)
+                        {
+                          auto const* omitted = dyn_cast<CXXDefaultArgExpr>(argument);
+                          return order.hasConflict(omitted != nullptr ? *omitted->getExpr() : *argument, context);
+                        });
+  }
+
+  bool needsParenthesesInTemplate(QualType type, ParenListExpr const* list, ASTContext const& context)
+  {
+    auto const arguments = list != nullptr ? list->exprs() : ArrayRef<Expr*>{};
+
+    if (llvm::any_of(arguments, [](Expr const* argument) { return isa<PackExpansionExpr>(argument); }))
+    {
+      return true;
+    }
+
     auto const* record = sourceKnownRecord(type);
 
     if (record == nullptr)
@@ -296,9 +445,11 @@ namespace clang::tidy::aobus
       return arguments.size() == 1 && canNarrowInTemplate(*arguments[0], type, context);
     }
 
-    return record->hasDefinition() &&
-           llvm::any_of(record->decls(),
-                        [&](Decl const* member) { return canNarrowForConstructor(type, *member, arguments, context); });
+    auto const* definition = record->getDefinition();
+    return definition != nullptr &&
+           llvm::any_of(definition->decls(),
+                        [&](Decl const* member)
+                        { return needsParensForConstructor(type, *member, arguments, context); });
   }
 
   bool canUseBracesInTemplate(QualType type, Expr const& initializer, ASTContext const& context)
@@ -306,6 +457,6 @@ namespace clang::tidy::aobus
     auto const* list = dyn_cast<ParenListExpr>(initializer.IgnoreImplicit());
     auto const* record = type->getAsCXXRecordDecl();
     return list != nullptr && record != nullptr && record->hasDefinition() && !record->isAggregate() &&
-           !hasInitializerListConstructor(*record) && !canNarrowInTemplate(type, *list, context);
+           !hasInitializerListConstructor(*record) && !needsParenthesesInTemplate(type, list, context);
   }
 } // namespace clang::tidy::aobus

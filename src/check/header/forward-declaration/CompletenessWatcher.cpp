@@ -4,6 +4,7 @@
 #include "CompletenessWatcher.h"
 
 #include "ExpressionSorter.h"
+#include "SourceVariant.h"
 #include "analysis/ClassFinder.h"
 #include "analysis/Declarations.h"
 #include "analysis/SemaQuery.h"
@@ -29,12 +30,6 @@
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/STLFunctionalExtras.h>
 #include <llvm/ADT/SmallVector.h>
-#include <llvm/ADT/StringSet.h>
-#include <llvm/Support/raw_ostream.h>
-
-#include <string>
-#include <utility>
-#include <vector>
 
 namespace clang::tidy::aobus
 {
@@ -93,22 +88,24 @@ namespace clang::tidy::aobus
     }
   } // namespace
 
-  void CompletenessWatcher::watch(Decl const& declaration, llvm::StringSet<> const& files)
+  void CompletenessWatcher::watch(Decl const& declaration)
   {
     if (auto const* space = dyn_cast<NamespaceDecl>(&declaration); space != nullptr)
     {
-      llvm::for_each(space->decls(), [&](Decl const* member) { watch(*member, files); });
+      llvm::for_each(space->decls(), [this](Decl const* member) { watch(*member); });
     }
     else if (auto const* record = dyn_cast<CXXRecordDecl>(&declaration); record != nullptr && !record->hasDefinition())
     {
       auto const& sources = _sema.getSourceManager();
+      auto const [file, offset] = sources.getDecomposedExpansionLoc(record->getLocation());
 
-      if (files.contains(sources.getFilename(sources.getExpansionLoc(record->getLocation()))))
+      if (sources.getFileEntryForID(file) == &_file && offset >= _replacement.declarationOffset &&
+          offset - _replacement.declarationOffset < _replacement.declarationLength)
       {
         _classes.insert(record->getCanonicalDecl());
       }
 
-      // Otherwise, Clang does not ask about this declaration.
+      // Clang can ask about a later redeclaration outside the generated range.
       record->setHasExternalLexicalStorage(isWatched(*record));
     }
   }
@@ -135,16 +132,13 @@ namespace clang::tidy::aobus
       }
     }
 
-    llvm::erase_if(_questions, [&](Question const& question) { return ordinaryPlaces.contains(question.trigger); });
+    _triggers.remove_if([&](SourceLocation trigger) { return ordinaryPlaces.contains(trigger); });
     _isAskingForUsers = true;
     auto const scope = FileScope{_sema};
 
     for (auto const& [declaration, location] : references.getReferences())
     {
-      if (containsWatchedClass(*declaration))
-      {
-        instantiate(*declaration, location);
-      }
+      instantiate(*declaration, location);
     }
   }
 
@@ -160,13 +154,14 @@ namespace clang::tidy::aobus
   void CompletenessWatcher::instantiate(ValueDecl& declaration, SourceLocation location)
   {
     if (auto* function = dyn_cast<FunctionDecl>(&declaration);
-        function != nullptr && function->isTemplateInstantiation() && !function->isDefined())
+        function != nullptr && function->isTemplateInstantiation() && !function->isDefined() &&
+        containsWatchedClass(*function))
     {
       _sema.InstantiateFunctionDefinition(location, function, true, false, true);
     }
     else if (auto* variable = dyn_cast<VarDecl>(&declaration);
              variable != nullptr && isTemplateInstantiation(variable->getTemplateSpecializationKind()) &&
-             !variable->hasInit())
+             !variable->hasInit() && containsWatchedClass(*variable))
     {
       _sema.InstantiateVariableDefinition(location, variable, true, false, true);
     }
@@ -183,7 +178,7 @@ namespace clang::tidy::aobus
       return;
     }
 
-    auto question = Question{.record = record->getCanonicalDecl(), .trigger = SourceLocation{}};
+    auto trigger = SourceLocation{};
 
     // Only one of both programs has what users would instantiate.
     if (auto const& contexts = _sema.CodeSynthesisContexts; !_isAskingForUsers && llvm::all_of(contexts, isVisible))
@@ -196,32 +191,10 @@ namespace clang::tidy::aobus
         return;
       }
 
-      question.trigger = contexts.empty() ? SourceLocation{} : contexts.front().PointOfInstantiation;
+      trigger = contexts.empty() ? SourceLocation{} : contexts.front().PointOfInstantiation;
     }
 
-    if (!llvm::is_contained(_questions, question))
-    {
-      _questions.push_back(question);
-    }
-  }
-
-  std::vector<std::string> CompletenessWatcher::describeQuestions() const
-  {
-    auto descriptions = std::vector<std::string>{};
-
-    for (auto const& question : _questions)
-    {
-      auto description = std::string{"the meaning can depend on the definition of "};
-      auto stream = llvm::raw_string_ostream{description};
-      question.record->printQualifiedName(stream);
-
-      if (!llvm::is_contained(descriptions, description))
-      {
-        descriptions.push_back(std::move(description));
-      }
-    }
-
-    return descriptions;
+    _triggers.insert(trigger);
   }
 
   bool CompletenessWatcher::isWatched(CXXRecordDecl const& record) const

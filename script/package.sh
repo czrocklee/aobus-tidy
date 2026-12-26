@@ -8,7 +8,7 @@ shopt -s globstar
 mkdir -p dist
 tar --no-recursion --mtime=@0 --owner=0 --group=0 --numeric-owner --mode='u=rwX,go=rX' \
   --transform='s,^,aobus-tidy/,' -cf - \
-  LICENSE README.md CHECKS.md CONTRIBUTING.md doc/development/*.md shell.nix \
+  LICENSE README.md CHECKS.md CONTRIBUTING.md doc/**/*.md shell.nix \
   CMakeLists.txt CMakePresets.json BUILD.bazel .clang-format .clang-tidy \
   src/**/*.{cpp,h} cmake/*.cmake script/*.{py,sh} script/fuzz/*.py \
   test/**/*.{cpp,h,inc,json,txt} \

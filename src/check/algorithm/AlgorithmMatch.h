@@ -4,6 +4,7 @@
 #pragma once
 
 #include <clang/AST/Expr.h>
+#include <clang/AST/Type.h>
 #include <clang/ASTMatchers/ASTMatchFinder.h>
 #include <clang/ASTMatchers/ASTMatchers.h>
 #include <clang/ASTMatchers/ASTMatchersInternal.h>
@@ -33,6 +34,7 @@ namespace clang::tidy::aobus::algorithm
 
   // The comparison that `matchSearchComparisons()` found.
   Expr const* findComparison(ast_matchers::BoundNodes const& nodes);
+  bool isEditableComparison(ast_matchers::BoundNodes const& nodes, SourceManager const& sm);
 
   // Whether a comparison that matched `rangeEnd()` compares with the end that the search used for its range. This asks
   // Clang, so wait for the end of the translation unit.
@@ -78,6 +80,8 @@ namespace clang::tidy::aobus::algorithm
   }
 
   bool isMultipassRange(Expr const& range, ASTContext& context);
+  // Only for arrays and known standard containers matched by multipassRange().
+  QualType rangeValueType(QualType range, ASTContext const& context);
 
   // Visit resolved calls in template instantiations, but not the synthesized
   // == inside a rewritten != (which would reverse the advice).
@@ -88,10 +92,12 @@ namespace clang::tidy::aobus::algorithm
     using namespace ast_matchers;
     auto const synthesized =
       anyOf(hasParent(cxxRewrittenBinaryOperator()), hasParent(unaryOperator(hasParent(cxxRewrittenBinaryOperator()))));
+    // A requirement can test for a member end() that the replacement would not need.
+    auto const query = unless(hasAncestor(expr(requiresExpr())));
     auto const add = [&](auto const& binary)
     {
-      finder.addMatcher(binary(hasOperatorName("=="), operands, unless(synthesized)).bind("equal"), check);
-      finder.addMatcher(binary(hasOperatorName("!="), operands).bind("unequal"), check);
+      finder.addMatcher(binary(hasOperatorName("=="), operands, unless(synthesized), query).bind("equal"), check);
+      finder.addMatcher(binary(hasOperatorName("!="), operands, query).bind("unequal"), check);
     };
     add(binaryOperator);
     add(cxxOperatorCallExpr);

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 
 #include <coroutine>
+#include <iterator>
+#include <type_traits>
 
 struct Awaiter
 {
@@ -52,6 +54,33 @@ bool await_ready();
 // warn: bool function 'await_suspend'
 bool await_suspend(std::coroutine_handle<>);
 
+struct BitCursor
+{
+  struct Proxy
+  {
+    operator bool() const;
+  };
+  Proxy operator*() const;
+  friend bool iter_move(BitCursor cursor) noexcept { return *cursor; }
+};
+static_assert(std::is_same_v<std::iter_rvalue_reference_t<BitCursor>, bool>);
+
+struct Cursor
+{
+  bool& operator*() const;
+  // warn: bool function 'iter_move'
+  bool iter_move(BitCursor);
+};
+bool iter_move(Cursor const&, int = 0);
+static_assert(std::is_same_v<std::iter_rvalue_reference_t<Cursor>, bool>);
+
+// warn: bool function 'iter_move'
+bool iter_move();
+// warn: bool function 'iter_move'
+bool iter_move(int);
+// warn: bool function 'iter_move'
+bool iter_move(BitCursor, int);
+
 bool isReady();
 bool WasResumed();
 bool HasItems();
@@ -61,6 +90,10 @@ bool supportsSeeking();
 bool needsRefresh();
 bool matchesPattern();
 bool acceptsValue();
+bool allowsAccess();
+bool mustRetry();
+// warn: bool function 'mayRetry'
+bool mayRetry();
 bool covers();
 bool tryOpen();
 bool contains(int);
@@ -83,6 +116,21 @@ bool compare_exchange_weak();
 bool emptyCache();
 // warn: bool function 'ready' must use a configured predicate prefix
 bool ready();
+
+// Following a dependent base back to its primary template need not reach the specialization.
+template <int N> struct Chain : Chain<N - 1>
+{
+  bool ready();
+};
+template <> struct Chain<0> {};
+
+template <int N> struct ConcreteChain : ConcreteChain<N - 1>
+{
+  // warn: bool function 'ready'
+  bool ready();
+};
+template <> struct ConcreteChain<0> {};
+static_assert(sizeof(ConcreteChain<1>) > 0);
 
 // A coroutine also finds these names if the parameters have defaults or form a pack.
 struct Yielding

@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: MIT
+
+=== system_field_does_not_mask_user_field
+--- state.h
+#pragma clang system_header
+int _generated;
+--- main.cpp
+struct Cache
+{
+private:
+#include "state.h"
+  // warn at _total: struct data members should be public
+  int _total;
+};

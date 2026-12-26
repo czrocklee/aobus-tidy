@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+#include <cstddef>
 #include <cstdint>
 #include <type_traits>
 
@@ -95,9 +96,19 @@ void transfer()
   // warn: prefer explicit sized integer types over 'unsigned long' (review external C API compatibility)
   unsigned long size = 0;
   send(&value);
-  // warn at unsigned: prefer explicit sized integer type 'std::size_t' over 'unsigned long'$
+  // warn at unsigned: prefer explicit sized integer types over 'unsigned long' (review external C API compatibility)$
   auto asSize = static_cast<unsigned long>(value);
   auto preserved = static_cast<std::uint32_t>(size);
+}
+
+void inspect(char const* begin, char const* end)
+{
+  std::ptrdiff_t distance = end - begin;
+  std::size_t length = static_cast<std::size_t>(distance);
+  std::intptr_t first = reinterpret_cast<std::intptr_t>(begin);
+  std::uintptr_t last = reinterpret_cast<std::uintptr_t>(end);
+  // warn at int: prefer explicit sized integer type 'std::int32_t' over 'int'$
+  for (int i = 0; i < length; ++i) {}
 }
 
 struct Packet
@@ -124,7 +135,7 @@ int main(int argc, char** argv)
   int input = 1;
   // warn: prefer explicit sized integer type 'std::int32_t' over 'int'$
   int offset = 2;
-  // warn: prefer explicit sized integer type 'std::ptrdiff_t' over 'long'$
+  // warn: prefer explicit sized integer types over 'long' (review external C API compatibility)$
   return external(input) + static_cast<long>(offset);
 }
 
@@ -223,6 +234,20 @@ template <class T> struct Implementation : T
 // A pointer or reference that a C function returns has a fixed type. So do all declarators next to a fixed one.
 extern "C" long* borrow();
 extern "C" long& cell();
+extern "C" long storage;
+extern "C" void clear(long* input)
+{
+  long* slot = input;
+  long* address = &storage;
+  // warn: prefer explicit sized integer types over 'long' (review external C API compatibility)
+  long copy = *input;
+  // warn: prefer explicit sized integer types over 'long' (review external C API compatibility)
+  long local = storage;
+  // warn: prefer explicit sized integer types over 'long' (review external C API compatibility)
+  long* localAddress = &local;
+  // warn at long*>: prefer explicit sized integer types over 'long' (review external C API compatibility)$
+  auto cast = static_cast<long*>(input);
+}
 struct Borrower
 {
   long* direct = borrow();
@@ -248,6 +273,7 @@ void declarators()
   long reversed[8]{};
   send(1 + reversed);
   long* data = borrow();
+  long& entry = *borrow();
   long& reference = cell();
   // warn: prefer explicit sized integer types over 'long' (review external C API compatibility)
   long value = cell();
@@ -276,6 +302,78 @@ void registerCallbacks()
   register_callback(+[](long* value) {});
   // warn: prefer explicit sized integer types over 'long' (review external C API compatibility)
   auto unrelated = [](long* value) {};
+}
+
+// Parenthesized initialization of a dependent function pointer has no expression type yet.
+template<class Result, class Arg, class Callable> void prepare(Callable input)
+{
+  Result (*callback)(Arg)(input);
+  // warn: prefer explicit sized integer type 'std::int32_t' over 'int'$
+  int count = 0;
+}
+
+extern "C" void register_filter(long long (*filter)(long long));
+long long indirect(long long value);
+long long indirect(long long value) { return value; }
+// warn: 'std::int64_t' over 'long long'
+long long localFilter(
+    // warn: 'std::int64_t' over 'long long'
+    long long value) { return value; }
+
+// The return type comes from C, but the function is not a callback.
+long* lookup(
+    // warn: 'std::int64_t' over 'long long'
+    long long key) { return borrow(); }
+void installFilter()
+{
+  auto const filter = &indirect;
+  register_filter(filter);
+  register_filter([](long long input) -> long long { return input; });
+  register_filter(+[](long long input) -> long long { return input; });
+  auto const closure = [](long long input) -> long long { return input; };
+  auto const pointer = +[](long long input) -> long long { return input; };
+  register_filter(closure);
+  register_filter(pointer);
+  // warn: 'std::int64_t' over 'long long'
+  auto const unregistered = +[](long long input)
+      // warn: 'std::int64_t' over 'long long'
+      -> long long { return input; };
+  auto const local = &localFilter;
+  auto const read = &lookup;
+}
+
+// C fixes the returned callback's signature regardless of where the factory is defined.
+using Filter = long long (*)(long long);
+using Factory = Filter (*)();
+extern "C" void register_factory(Factory);
+long long earlyFilter(long long value) { return value; }
+long long lateFilter(long long value) { return value; }
+Filter earlyFactory() { return earlyFilter; }
+Filter lateFactory();
+void installFactories()
+{
+  auto early = &earlyFactory;
+  auto late = &lateFactory;
+  register_factory(early);
+  register_factory(late);
+}
+Filter lateFactory() { return lateFilter; }
+
+// C requires the result to match, not the factory's own parameters.
+long long selectedFilter(long long value) { return value; }
+Filter selectFilter(
+    // warn: 'std::int64_t' over 'long long'
+    long long key) { return selectedFilter; }
+extern "C" void publish(long long* address);
+long long* take(long long* value) { return value; }
+// warn: 'std::int64_t' over 'long long'
+long long sample() { return 0; }
+void publishResults()
+{
+  register_filter(selectFilter(1));
+  long long value = 0;
+  publish(take(&value));
+  external(sample());
 }
 
 // A pointer or a reference connects the types of its operands.
@@ -324,11 +422,44 @@ void connections()
   send(later);
   // warn: prefer explicit sized integer types over 'long' (review external C API compatibility)
   long cast = 0;
-  // warn at long*>: prefer explicit sized integer type 'std::ptrdiff_t' over 'long'
+  // warn at long*>: prefer explicit sized integer types over 'long' (review external C API compatibility)$
   long* castAddress = reinterpret_cast<long*>(&cast);
   send(castAddress);
   // warn: prefer explicit sized integer types over 'long' (review external C API compatibility)
   long copied = value;
+}
+
+// An address or reference must match the C API. A condition or a by-value operand need not.
+extern "C" void adjust(int& value);
+void alternatives(
+    // warn: prefer explicit sized integer type 'std::int32_t' over 'int'$
+    int first)
+{
+  long left = 0;
+  long right = 0;
+  send(first ? &left : &right);
+  long before = 0;
+  long after = 0;
+  long* selected = first ? &before : &after;
+  send(selected);
+  long low = 0;
+  long high = 0;
+  long& entry = first ? low : high;
+  send(&entry);
+  int lhs = 1;
+  int rhs = 2;
+  adjust(first ? lhs : rhs);
+  // warn: prefer explicit sized integer types over 'long' (review external C API compatibility)
+  long source = 0;
+  // warn at long*>: prefer explicit sized integer types over 'long' (review external C API compatibility)$
+  send(first ? static_cast<long*>(&source) : nullptr);
+  // warn: prefer explicit sized integer type 'std::int32_t' over 'int'$
+  int one = 1;
+  // warn: prefer explicit sized integer type 'std::int32_t' over 'int'$
+  int two = 2;
+  external(first ? one : two);
+  int copy = first ? one : two;
+  external(copy);
 }
 
 // A template parameter stands for a different type in each call.
