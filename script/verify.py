@@ -44,14 +44,14 @@ def verify_policy(command: list[str]) -> set[str]:
     subprocess.run([*command, "--verify-config"], check=True)
     enabled = subprocess.check_output([*command, "--list-checks"], text=True).split()
     if "readability-braces-around-statements" not in enabled:
-        sys.exit("Self-lint must enforce readability-braces-around-statements")
+        sys.exit("Expected readability-braces-around-statements to be enabled")
     checks = {name for name in enabled if name.startswith("aobus-")}
     expected = {path.stem for path in check_inputs()}
     if not checks or checks != expected:
-        sys.exit(f"Unexpected self-lint checks: {sorted(checks ^ expected)}")
+        sys.exit(f"Unexpected Aobus checks: {sorted(checks ^ expected)}")
     config = subprocess.check_output([*command, "--dump-config"], text=True)
     if not re.search(r"^WarningsAsErrors:\s+'\*'$", config, re.MULTILINE):
-        sys.exit("Self-lint must treat all warnings as errors")
+        sys.exit("Expected all warnings to be treated as errors")
     return checks
 
 
@@ -165,17 +165,15 @@ def verify(
     *includes: str,
     silent: bool = False,
     omit: str = "",
-    strict: bool = False,
+    config_file: str = "",
 ) -> None:
     source = source.absolute()
-    if strict:
+    check = source.parent.name
+    if not check.startswith("aobus-"):
         check = source.stem
-        config = (
-            f"--config-file={TEST.parent / '.clang-tidy'}",
-            "--warnings-as-errors=-*",
-        )
+    if config_file:
+        config = (config_file, "--warnings-as-errors=-*")
     else:
-        check = source.stem if source.stem.startswith("aobus-") else source.parent.name
         config = (
             f"--config={fixture_config(source, check, omit)}",
             "--header-filter=.*",
@@ -226,7 +224,16 @@ if __name__ == "__main__":
     if fixture == "--registry":
         verify_registry()
     elif fixture == "--lint-policy":
-        verify_policy([tidy, f"--load={plugin}", *flags])
+        if len(flags) != 2 or not all(
+            arg.startswith("--config-file=") for arg in flags
+        ):
+            sys.exit("--lint-policy requires public and self-lint --config-file=PATH")
+        public, strict = flags
+        for policy in (public, strict):
+            verify_policy([tidy, f"--load={plugin}", policy])
+        license_case = TEST / "header/aobus-license-header/custom.cpp"
+        verify(license_case, "-std=c++23", config_file=public, silent=True)
+        verify(license_case, "-std=c++23", config_file=strict)
     elif fixture == "--strict-policy":
         run(*flags, quiet=False)
     elif fixture == "--dependent":
@@ -235,7 +242,9 @@ if __name__ == "__main__":
         if f"warning: {advice} [aobus-strict-forward-declaration]" not in output:
             sys.exit(f"Missing forward declaration advice for 'Complete':\n{output}")
     elif fixture == "--strict":
-        verify(Path(flags[0]), *flags[1:], strict=True)
+        if len(flags) < 2 or not flags[0].startswith("--config-file="):
+            sys.exit("--strict requires --config-file=PATH and a source file")
+        verify(Path(flags[1]), *flags[2:], config_file=flags[0])
     elif fixture == "--silent":
         verify(Path(flags[0]), *flags[1:], silent=True)
     elif fixture == "--silent-without":

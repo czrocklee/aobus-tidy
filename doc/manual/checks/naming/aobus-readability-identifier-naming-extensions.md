@@ -44,6 +44,30 @@ The check skips static members, unnamed fields, fields in system headers and nam
 
 This check has no options. Remove the former `ClassMemberPrefix` key from existing configurations.
 
-For a different prefix such as `m_`, disable this check and configure LLVM's `readability-identifier-naming.PrivateMemberPrefix` and `ProtectedMemberPrefix` instead. If you started from [STRICT](../../../../.clang-tidy), also remove its private and protected member ignore patterns. The LLVM naming check does not enforce the class and struct access policy above.
+To require `m_readCount` instead of `_readCount`, disable this check and use LLVM's `readability-identifier-naming`. LLVM does not enforce the class and struct access policy above.
+
+With [Bazel](../../integration.md#bazel-plugin), remove the inherited ignore patterns with `None` and set both case and prefix. The [optional](aobus-readability-optional-naming-and-usage.md) and [result](aobus-readability-result-naming-convention.md) checks also need to recognize `m_` to accept fields such as `m_optLimit` and `m_res`:
+
+```starlark
+load("@aobus_tidy//:options.bzl", "aobus_options")
+
+aobus_options(
+    name = "project_options",
+    checks = ["-aobus-readability-identifier-naming-extensions"],
+    check_options = {
+        "readability-identifier-naming.MemberIgnoredRegexp": None,
+        "readability-identifier-naming.PrivateMemberIgnoredRegexp": None,
+        "readability-identifier-naming.ProtectedMemberIgnoredRegexp": None,
+        "readability-identifier-naming.PrivateMemberCase": "camelBack",
+        "readability-identifier-naming.ProtectedMemberCase": "camelBack",
+        "readability-identifier-naming.PrivateMemberPrefix": "m_",
+        "readability-identifier-naming.ProtectedMemberPrefix": "m_",
+        "aobus-readability-optional-naming-and-usage.IgnoredPrefix": "m_",
+        "aobus-readability-result-naming-convention.MemberPrefix": "m_",
+    },
+)
+```
+
+Pass `options = ":project_options"` to `clang_tidy`. For [`.clang-tidy`](../../../../.clang-tidy), append the same negative glob to `Checks`. Under `CheckOptions`, delete the three entries marked `None` and set the remaining values as shown, including `IgnoredPrefix` and `MemberPrefix`.
 
 [Check index](../../../../CHECKS.md) · [Default examples](../../../../test/naming/aobus-readability-identifier-naming-extensions/default.cpp) · [Result names](aobus-readability-result-naming-convention.md) · [Optional names](aobus-readability-optional-naming-and-usage.md)

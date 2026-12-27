@@ -147,7 +147,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: czrocklee/aobus-toolchain
-          ref: 5dbe96f00950d3b13647a09e53a793cf86d5e000
+          ref: 4a853c12cd3844f7f7e441f3fb78057635001512
           path: build/toolchain
           persist-credentials: false
           sparse-checkout: script

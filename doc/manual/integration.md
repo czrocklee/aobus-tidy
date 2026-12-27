@@ -67,7 +67,9 @@ When adapting the example:
 
 ## Bazel plugin
 
-Use Bazel 9.2.0, Git and the [LLVM 23 plugin SDK](getting-started.md#choose-a-toolchain). From the Aobus source directory, run `./script/check-bazel.sh` in the [Linux development shell](../../shell.nix) or with the [native macOS tools](getting-started.md#macos). This builds the plugin and runs `//test:check` in the working tree before testing the example as a separate module. The [consumer](../../example/BUILD.bazel) builds both C++20 samples without a usable SDK, then loads the plugin for `lint-good` and `lint-bad`. Expect the same four errors as in the CMake example and a successful script exit.
+Use Bazel 9.2.0, Git and the [LLVM 23 plugin SDK](getting-started.md#choose-a-toolchain). The [shared options](../../options.bzl) and full Bazel suite require an `aobus_toolchain` revision that exports `clang_tidy_options` and `DEFAULT_CHECK_OPTIONS` from `//rules/analysis:defs.bzl`. If your toolchain pin predates those exports, use `@aobus_tidy//:plugin` with `config` or `extra_checks` in your own build. The [plugin](../../plugin/BUILD.bazel) loads independently of the [options package](../../lint/BUILD.bazel).
+
+With a compatible toolchain, run `./script/check-bazel.sh` from the Aobus source directory in the [Linux development shell](../../shell.nix) or with the [native macOS tools](getting-started.md#macos). This builds the plugin and runs `//test:check` in the working tree before testing the [consumer](../../example/BUILD.bazel) as a separate module. The consumer builds both C++20 samples without a usable SDK, then loads the plugin for `lint-good`, `lint-options` and `lint-bad`. The first two should pass. The script succeeds when `lint-bad` reports the same four errors as in the CMake example.
 
 If you currently build `AobusTidy` with `FetchContent`, the corresponding Bazel dependency is `@aobus_tidy//:plugin`. Pass the label to `clang_tidy` rather than constructing a `--load` path. The analysis action builds the plugin for the host and uses the application's compile flags. The source archive contains the plugin sources, not a prebuilt library. To keep a CMake application, you can instead [build the plugin separately](getting-started.md#build-and-load) and point `-p` at the application’s database.
 
@@ -77,7 +79,7 @@ In **your root module**, adapt [example/MODULE.bazel](../../example/MODULE.bazel
 - The plugin declares its own SDK. The example also declares `local_llvm_sdk` for the analysis rule's default **host**. Use `dev_dependency = True` for that host if only your root uses it.
 - Pass `--repo_env=PATH --repo_env=CC --repo_env=CLANG_INCLUDE_DIR --action_env=PATH` as in [`.bazelrc`](../../.bazelrc). Set `CC=clang` on Linux. On macOS, pass the [native compiler and SDK flags](getting-started.md#macos) to Bazel. When LLVM and Clang install headers separately, set `CLANG_INCLUDE_DIR` to the directory containing `clang-tidy/`.
 
-For example, to add a single Aobus check to the toolchain's built-in profile in `BUILD.bazel`:
+To use the shared selection with the toolchain's per-file profiles, add both labels in `BUILD.bazel`:
 
 ```starlark
 load("@aobus_toolchain//rules/analysis:defs.bzl", "clang_tidy")
@@ -85,16 +87,31 @@ load("@aobus_toolchain//rules/analysis:defs.bzl", "clang_tidy")
 clang_tidy(
     name = "lint",
     targets = [":app"],
+    options = "@aobus_tidy//:options",
     plugin = "@aobus_tidy//:plugin",
-    extra_checks = ["aobus-implicit-bool-conversion-in-init"],
 )
 ```
 
-Run `bazel build //:lint`. Loading the plugin does not enable checks. Review [overlaps](adoption.md#choose-one-policy-for-each-overlap) before using `extra_checks = ["aobus-*"]`.
+Run `bazel build //:lint`. The `plugin` label loads the checks but does not enable them. The `options` label enables `aobus-*`, adjusts [overlapping LLVM checks](adoption.md#choose-one-policy-for-each-overlap) and treats warnings as errors. Unlike this repository's self-lint, the shared options accept any nonempty [SPDX identifier](checks/header/aobus-license-header.md). The example's `lint-options` target uses this combination on `good.cpp`.
 
-Use `config` only for a self-contained policy like [the example](../../example/.clang-tidy). The pinned rule neither forwards `PROJECT_ROOT` (even with `--action_env=PROJECT_ROOT`) nor declares the JSON file named by `SpellingMap` as an input. If your policy needs either, [run clang-tidy directly](#command-line) with the [required paths](configuration.md#share-paths-across-checkouts).
+To require MIT instead, load the macro at the top of `BUILD.bazel`, define a local target and change the lint rule to `options = ":project_options"`:
 
-The plugin and lint targets are manual. Ordinary builds of `:module`, `:sources` and `:headers` need no LLVM SDK. `bazel fetch --configure` and queries that follow the plugin's dependencies can still require the SDK.
+```starlark
+load("@aobus_tidy//:options.bzl", "aobus_options")
+
+aobus_options(
+    name = "project_options",
+    check_options = {"aobus-license-header.RequiredLicense": "MIT"},
+)
+```
+
+`check_options` overrides individual strings. Set a key to `None` to remove it. Use `checks` for additional ordered globs or `warnings_as_errors = ""` to start in report-only mode. For files using the relaxed profile, the toolchain applies its exclusions after these options. It applies `extra_checks` last.
+
+To add just one Aobus check to the LLVM defaults, omit `options` and use `extra_checks = ["aobus-implicit-bool-conversion-in-init"]`. To supply a self-contained policy like [the four-check example](../../example/.clang-tidy), use `config` without `options` or `profile`.
+
+The pinned rule neither forwards `PROJECT_ROOT` (even with `--action_env=PROJECT_ROOT`) nor declares the JSON file named by `SpellingMap` as an input. If your policy needs either, [run clang-tidy directly](#command-line) with the [required paths](configuration.md#share-paths-across-checkouts).
+
+The plugin, `:options` and lint targets are manual. Ordinary builds of `:module`, `:sources`, `:headers` and `:options` need no LLVM SDK. `bazel fetch --configure` and queries that follow the plugin's dependencies can still require the SDK.
 
 ## Bazel host
 

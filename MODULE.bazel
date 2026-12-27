@@ -5,7 +5,7 @@ bazel_dep(name = "rules_cc", version = "0.2.27")
 
 git_override(
     module_name = "aobus_toolchain",
-    commit = "5dbe96f00950d3b13647a09e53a793cf86d5e000",
+    commit = "4a853c12cd3844f7f7e441f3fb78057635001512",
     remote = "https://github.com/czrocklee/aobus-toolchain.git",
 )
 

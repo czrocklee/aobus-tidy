@@ -57,7 +57,7 @@ clang-tidy --load="$plugin" --config='{}' \
 
 Choose a [check](CHECKS.md). Under `CheckOptions`, join the full check name and the option name with a dot, as in `aobus-readability-async-function-naming.Suffix`. The [option index](doc/manual/checks/README.md) links to the accepted values, defaults and example configurations for each configurable check. See [Configuration](doc/manual/configuration.md) for an example that combines two naming rules with an LLVM check.
 
-Review [overlapping policies](doc/manual/adoption.md#choose-one-policy-for-each-overlap) before enabling whole families. The [.clang-tidy](.clang-tidy) here is the project's STRICT self-lint policy, not the plugin default or a required starting point for consumers.
+Review [overlapping policies](doc/manual/adoption.md#choose-one-policy-for-each-overlap) before enabling whole families. Bazel consumers can pair `@aobus_tidy//:plugin` with [`@aobus_tidy//:options`](doc/manual/integration.md#bazel-plugin) or configure individual checks. Loading the plugin alone does not enable them. This project's self-lint adds an MIT license requirement to the shared options.
 
 ## Try a pinned source archive
 
@@ -68,13 +68,15 @@ Download the source `.tar.gz` for a [GitHub release](https://github.com/czrockle
 ./example/smoke.sh ARCHIVE SHA256       # CMake FetchContent
 ```
 
-The Bazel test needs an archive containing the [Bazel example](example/MODULE.bazel) and lockfile. On Linux it uses GCC for the SDK-free build and Clang for analysis. Both tests build C++20 samples. Expect `lint-bad` to fail: the script succeeds only when `lint-good` passes and `lint-bad` reports all four selected checks, including the `Later` suffix from the [consumer profile](example/.clang-tidy). Look for `lint-good passed and lint-bad reported all four checks.` and exit status zero.
+The Bazel test verifies the archive before extracting it. Use an archive containing the [Bazel example](example/MODULE.bazel) and lockfile. On Linux it uses GCC for the SDK-free build and Clang for analysis. For archives that ship `options.bzl`, it also runs `lint-options` with the [shared options](doc/manual/integration.md#bazel-plugin).
+
+Both tests build C++20 samples. Expect `lint-bad` to fail: the script succeeds only when `lint-good` passes and `lint-bad` reports all four selected checks, including the `Later` suffix from the [consumer profile](example/.clang-tidy). Look for `lint-good passed and lint-bad reported all four checks.` and exit status zero.
 
 ## Build with Bazel
 
 After [building the plugin](#build-and-run), check registration with `clang-tidy --load="$plugin" --config='{}' --checks='-*,aobus-*' --list-checks`.
 
-The plugin and tests are manual. `bazel build //...` skips them and does not need an LLVM SDK. The full `//test:check` suite combines `//test:fixtures` (the same cases as CTest), `//test:self-lint` (STRICT policy and independent source and header checks) and `//plugin:format_check`. None needs a CMake build.
+The plugin and tests are manual. `bazel build //...` skips them and does not need an LLVM SDK. Recursive builds and `bazel test //test:check` still load `//lint` and require a toolchain with [shared options support](doc/manual/integration.md#bazel-plugin). The full suite combines `//test:fixtures` (the same cases as CTest), `//test:self-lint` (`//lint` for independent source and header checks and `//test:lint-policy` for the license policy) and `//plugin:format_check`. None needs a CMake build.
 
 `bazel run //plugin:format` formats [src/](src/) and the C++ [examples](example/) with the [pinned toolchain](MODULE.bazel) style. It skips the intentionally nonconforming [fixtures](test/). Review the inserted control-flow braces, especially around macros.
 
@@ -94,7 +96,7 @@ cmake --build --preset check
 
 CMake `check` runs `self-lint` and CTest but no longer checks formatting. Replace the former CMake `format` target with `bazel run //plugin:format` and `format-check` with `bazel test //plugin:format_check`.
 
-`self-lint` applies STRICT to every `.cpp` and `.h` in `src/` as a separate main file. It requires every Aobus check and `readability-braces-around-statements` to be enabled. Warnings fail the run. The [driver](script/lint.py) removes CMake's forced precompiled headers from a temporary copy of the compilation database and uses each header's same-stem source command. Give new headers a matching `.cpp`. The [STRICT fixture](test/strict.cpp) exercises interactions between checks.
+CMake `self-lint` uses [.clang-tidy](.clang-tidy) to apply STRICT to every `.cpp` and `.h` in `src/` as a separate main file. It requires every Aobus check and `readability-braces-around-statements` to be enabled. Warnings fail the run. The [driver](script/lint.py) removes CMake's forced precompiled headers from a temporary copy of the compilation database and uses each header's same-stem source command. Give new headers a matching `.cpp`. The [STRICT fixture](test/strict.cpp) exercises interactions between checks.
 
 ```sh
 cmake --build --preset lint             # rebuild, then self-lint all files

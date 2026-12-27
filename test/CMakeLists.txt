@@ -109,10 +109,16 @@ add_test(NAME strict-policy
           "--warnings-as-errors=*" "${CMAKE_CURRENT_SOURCE_DIR}/strict.cpp" -- ${cxx23_flags})
 set_tests_properties(strict-policy PROPERTIES FAIL_REGULAR_EXPRESSION "-load request ignored")
 
-add_test(NAME strict-unused-return-value
-  COMMAND Python3::Interpreter "${runner}/verify.py" ${tidy} --strict
-          "${CMAKE_CURRENT_SOURCE_DIR}/strict/bugprone-unused-return-value.cpp" -std=c++23
-          ${CMAKE_CXX_IMPLICIT_INCLUDE_DIRECTORIES})
+function(add_strict_fixture name check)
+  add_test(NAME "strict-${name}"
+    COMMAND Python3::Interpreter "${runner}/verify.py" ${tidy} --strict
+            "--config-file=${PROJECT_SOURCE_DIR}/.clang-tidy"
+            "${CMAKE_CURRENT_SOURCE_DIR}/strict/${check}.cpp" -std=c++23
+            ${CMAKE_CXX_IMPLICIT_INCLUDE_DIRECTORIES})
+endfunction()
+
+add_strict_fixture(unused-return-value bugprone-unused-return-value)
+add_strict_fixture(identifier-naming readability-identifier-naming)
 
 add_test(NAME registry COMMAND Python3::Interpreter "${runner}/verify.py" ${tidy} --registry)
 add_test(NAME manual COMMAND Python3::Interpreter "${runner}/manual.py" ${tidy})

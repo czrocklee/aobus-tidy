@@ -1,0 +1,32 @@
+# Keep options out of //plugin so consumers with older toolchain pins can still load the plugin.
+load("@aobus_toolchain//rules/analysis:defs.bzl", "clang_tidy_test")
+load("//:options.bzl", "aobus_options")
+
+exports_files(
+    ["BUILD.bazel"],
+    visibility = ["//:__pkg__"],
+)
+
+aobus_options(
+    name = "options",
+    tags = ["manual"],
+    visibility = ["//:__pkg__"],
+)
+
+aobus_options(
+    name = "self_options",
+    check_options = {"aobus-license-header.RequiredLicense": "MIT"},
+    tags = ["manual"],
+    visibility = ["//test:__pkg__"],
+)
+
+clang_tidy_test(
+    name = "lint",
+    options = ":self_options",
+    plugin = "//:plugin",
+    profile = "strict",
+    sibling_headers = ["//:lint_headers"],
+    tags = ["manual"],
+    targets = ["//:plugin"],
+    visibility = ["//test:__pkg__"],
+)
