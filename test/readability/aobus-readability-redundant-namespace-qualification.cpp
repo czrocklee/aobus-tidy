@@ -27,6 +27,13 @@ namespace lib
   // warn: redundant namespace qualification 'lib::'
   lib::detail::Token partial;
   detail::Token required;
+
+  void withParameter(int detail)
+  {
+    // warn: redundant namespace qualification 'lib::'
+    lib::detail::Token value;
+    detail::Token shortened;
+  }
 } // namespace lib
 
 namespace lib::detail
