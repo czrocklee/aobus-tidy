@@ -47,3 +47,10 @@ SAMPLES = [] if package_name() else [
     plugin = "@aobus_tidy//:plugin",
     targets = [":" + sample],
 ) for sample in SAMPLES]
+
+_ = SAMPLES and clang_tidy(
+    name = "lint-options",
+    options = "@aobus_tidy//:options",
+    plugin = "@aobus_tidy//:plugin",
+    targets = [":good"],
+)

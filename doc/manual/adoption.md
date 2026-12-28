@@ -4,7 +4,7 @@ Start with a convention you already use. To try prefix detection in a C++20 code
 
 ## Choose one policy for each overlap
 
-Aobus cannot cancel another check's warning or fix. The repository's [STRICT configuration](../../.clang-tidy) makes the following trade-offs. They are not plugin defaults.
+Aobus cannot cancel another check's warning or fix. The table covers both the toolchain's strict defaults and the [shared Bazel options](../../options.bzl) that extend them. Loading the plugin alone does not select them.
 
 | Decision | What to review in an existing `.clang-tidy` |
 | --- | --- |
@@ -12,7 +12,7 @@ Aobus cannot cancel another check's warning or fix. The repository's [STRICT con
 | Erase-remove | `modernize-use-ranges` can drop a conversion imposed by explicit template arguments. The [Aobus erase check](checks/algorithm/aobus-modernize-use-erase-if.md) skips these. Disabling the broader upstream check also removes unrelated ranges suggestions. |
 | Empty lambda parameter lists | Choose either `readability-redundant-lambda-parameter-list` or [the Aobus rule](checks/modernize/aobus-modernize-lambda-params.md) to avoid duplicate messages. |
 | `[[nodiscard]]` and return syntax | `modernize-use-nodiscard` and `modernize-use-trailing-return-type` can ask for the opposite of [the Aobus style](style-guide.md). Decide which direction you want before enabling either pair. |
-| Fields | The [Aobus field policy](checks/naming/aobus-readability-identifier-naming-extensions.md) allows protected class fields. Both `misc-non-private-member-variables-in-classes` and its `cppcoreguidelines-` alias can reject them. STRICT disables both. It also excludes private and protected fields from `readability-identifier-naming` so that LLVM does not suggest `readCount` where Aobus requires `_readCount`. This leaves nonpublic union fields and macro-generated names unchecked by either spelling rule. |
+| Fields | The [Aobus field policy](checks/naming/aobus-readability-identifier-naming-extensions.md) allows protected class fields. Both `misc-non-private-member-variables-in-classes` and its `cppcoreguidelines-` alias can reject them. The toolchain disables the `misc-` check. The shared options disable its alias and exclude private and protected fields from `readability-identifier-naming` so that LLVM does not suggest `readCount` where Aobus requires `_readCount`. This leaves nonpublic union fields and macro-generated names unchecked by either spelling rule. |
 | Names | Keep the case and prefix settings of `readability-identifier-naming` compatible with your field policy. Exempt required names such as `await_ready` and `iter_move` from incompatible rules. |
 
 For instance, this standalone profile keeps one upstream family but removes its broad prefix and ranges suggestions before selecting narrower alternatives:

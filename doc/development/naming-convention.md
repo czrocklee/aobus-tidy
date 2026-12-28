@@ -5,7 +5,7 @@ These conventions apply to the plugin and its development tools. They adapt the 
 ## Names
 
 - Use lowercase **singular** names for feature directories: `check/`, `algorithm/`, `test/`, `doc/`. Separate words with hyphens, as in `forward-declaration/`.
-- Name C++ files after the type or operation they implement. A check uses `PascalCase` and ends in `Check`, as in `UseStartsWithCheck.h` and `UseStartsWithCheck.cpp`. Keep each plugin header beside its same-stem `.cpp`: [self-lint](../../plugin/BUILD.bazel) uses that source's compile command for the header.
+- Name C++ files after the type or operation they implement. A check uses `PascalCase` and ends in `Check`, as in `UseStartsWithCheck.h` and `UseStartsWithCheck.cpp`. Keep each plugin header beside its same-stem `.cpp`: [self-lint](../../lint/BUILD.bazel) uses that source's compile command for the header.
 - Choose a name that tells a caller what to expect. Prefer `IncludeGraph` or `LookupIndex` to `Common`, `Utils` or `Helpers`. Use a free function for a stateless operation rather than a class with only static methods.
 - Use `PascalCase` for types and scoped enumerators, `camelCase` for functions, parameters, locals and public struct fields, `_camelCase` for private class fields, and `kCamelCase` for `constexpr` variables and global, static or class constants. Preserve spellings required by Clang callbacks.
 - Use `snake_case` for Python modules and `kebab-case` for Markdown topic files and shell scripts.

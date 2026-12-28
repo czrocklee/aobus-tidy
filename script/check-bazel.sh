@@ -54,13 +54,19 @@ else
 fi
 
 build=(bazel --batch --output_base="$work/base" build "${flags[@]}")
-"${build[@]}" "${plain[@]}" //... \
-  @aobus_tidy//:module @aobus_tidy//:sources @aobus_tidy//:headers
+sdk_free=(@aobus_tidy//:module @aobus_tidy//:sources @aobus_tidy//:headers)
+checks=(//:lint-good)
+# Older pinned archives have the four-check example but no shared options.
+if (( ! $# )) || [[ -f $work/source/options.bzl ]]; then
+  sdk_free+=(@aobus_tidy//:options)
+  checks+=(//:lint-options)
+fi
+"${build[@]}" "${plain[@]}" //... "${sdk_free[@]}"
 if (( $# )); then
   # Recursive queries must not follow the standalone example's Bazel output links.
   (cd .. && bazel --batch --output_base="$work/root" query //... >/dev/null)
 fi
-"${build[@]}" //:lint-good
+"${build[@]}" "${checks[@]}"
 log=$work/bad.log
 if "${build[@]}" //:lint-bad >"$log" 2>&1; then
   echo 'Expected lint-bad to fail' >&2

@@ -10,7 +10,7 @@ On Linux x86-64, start `nix-shell --pure` in the source directory for the [pinne
 
 - Bazel 9.2.0 and Git. For the CMake alternative, use Ninja and CMake 3.30 or newer instead.
 - A C++26-capable `clang++` and a standard library with `std::ranges::contains`.
-- Matching LLVM and Clang development packages, clang-tidy headers and the clang-tidy executable. The Bazel [plugin rule](https://github.com/czrocklee/aobus-toolchain/blob/5dbe96f00950d3b13647a09e53a793cf86d5e000/rules/llvm/README.md#linux-and-macos-plugins) requires a release LLVM 23 SDK. Check that `llvm-config --cxxflags` explicitly reports both the exception setting (`-fexceptions` or `-fno-exceptions`) and the libstdc++ ABI (`-D_GLIBCXX_USE_CXX11_ABI=0` or `=1`). CMake accepts LLVM 23 or newer.
+- Matching LLVM and Clang development packages, clang-tidy headers and the clang-tidy executable. The Bazel [plugin rule](https://github.com/czrocklee/aobus-toolchain/blob/4a853c12cd3844f7f7e441f3fb78057635001512/rules/llvm/README.md#linux-and-macos-plugins) requires a release LLVM 23 SDK. Check that `llvm-config --cxxflags` explicitly reports both the exception setting (`-fexceptions` or `-fno-exceptions`) and the libstdc++ ABI (`-D_GLIBCXX_USE_CXX11_ABI=0` or `=1`). CMake accepts LLVM 23 or newer.
 - For tests, Python 3.9 or newer (standard library only) and C++23 standard library headers with `std::expected`. The Bazel formatting check also needs a matching clang-format.
 
 C++26 is a private build requirement of the plugin. **Keep the language mode of your own code.** For example, the lambda check below needs C++23, but the prefix check works with C++20.

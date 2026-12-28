@@ -27,9 +27,9 @@ When a check needs more inputs, move its single file to `test/<feature>/<check-n
 
 Default and custom inputs run in C++23 unless the test selects another mode. Keep mode overrides, extra runs and scenario labels in sync in both test definitions. Declare any auxiliary headers and data files in `_fixture` so they reach the Bazel sandbox. Reuse an input with `--silent` to test a lower standard or `--silent-without OptionName` to remove one override and require silence. The registry test compares the custom keys with the plugin's option inventory. Implement `storeOptions`: the runner applies the configuration returned by `--dump-config`. Choose examples that would fail if the override were ignored.
 
-If two checks disagree, add the spelling they should both accept to [test/strict.cpp](test/strict.cpp). The `strict-policy` test runs the repository's [full configuration](.clang-tidy) and fails on any warning. Keep the example that should warn in the individual check's fixture.
+If two checks disagree, add the spelling they should both accept to [test/strict.cpp](test/strict.cpp). The `strict-policy` test runs the same configuration as self-lint and fails on any warning. Keep the example that should warn in the individual check's fixture.
 
-For a warning that depends on STRICT's configuration of an upstream check, use `test/strict/<check-name>.cpp` and register it with `verify.py --strict` in both test definitions. The runner keeps the full policy but turns off warning promotion so it can match `// warn:` markers. See the [discarded lock cases](test/strict/bugprone-unused-return-value.cpp).
+For a warning that depends on STRICT's configuration of an upstream check, add `test/strict/<check-name>.cpp`. Register it in the `--strict` loop in [fixtures.bzl](test/fixtures.bzl) and with `add_strict_fixture` in [CMakeLists.txt](test/CMakeLists.txt). The runner keeps the full policy but turns off warning promotion so it can match `// warn:` markers. See the [discarded lock cases](test/strict/bugprone-unused-return-value.cpp).
 
 ### Document the check
 
@@ -61,7 +61,7 @@ bazel test //test:check
 
 Editors can no longer discover the project style automatically because the repository has no local `.clang-format`. Use the [Bazel formatting targets](plugin/BUILD.bazel) for the [pinned toolchain](MODULE.bazel) style with `InsertBraces` enabled.
 
-Use a CTest name after `//test:` for one case or the check name as a tag to include shared scenarios. The `dependent-code` test runs all checks over [templates that nothing instantiates](test/dependent/code.h) and fails if one of them crashes; add new kinds of expressions there. The [self-lint rule](plugin/BUILD.bazel) analyzes each header as a main file with its sibling’s compile flags and no precompiled header. Give each new header a matching `.cpp`. Do not bulk-format fixtures: line breaks, macro spelling and comments can be part of the input.
+Use a CTest name after `//test:` for one case or the check name as a tag to include shared scenarios. The `dependent-code` test runs all checks over [templates that nothing instantiates](test/dependent/code.h) and fails if one of them crashes; add new kinds of expressions there. The [self-lint rule](lint/BUILD.bazel) analyzes each header as a main file with its sibling’s compile flags and no precompiled header. Give each new header a matching `.cpp`. Do not bulk-format fixtures: line breaks, macro spelling and comments can be part of the input.
 
 After changing `use-ctad`, `local-initialization-style`, `braced-initialization` or `strict-forward-declaration`, also run the matching target of the [fuzzer](script/fuzz/fuzz.py): `ctad`, `local-style`, `braces` or `forward`. CI does not run it.
 
@@ -76,7 +76,7 @@ The fuzzer writes random programs, applies the advice they get and compiles them
 
 For changes to the SDK or consumer example, run the [Bazel and CMake checks](README.md#check-the-plugin-itself) against your working tree. The [Bazel consumer](example/MODULE.bazel) builds the plugin again in the execution configuration. When updating the toolchain, use the same tested `main` commit in both modules and the macOS CI checkout. Regenerate `MODULE.bazel.lock` with `bazel build --lockfile_mode=update //:plugin`.
 
-[STRICT self-lint](.clang-tidy) requires MIT license headers. Keep consumer settings in [example/.clang-tidy](example/.clang-tidy) and fixture options in `test/`.
+Bazel self-lint (`//lint`) and the STRICT fixtures use `//lint:self_options`, which adds an MIT license requirement to the [shared options](options.bzl). `//test:lint-policy` checks that only self-lint rejects the MIT-0 fixture. Standalone CMake uses [.clang-tidy](.clang-tidy) as a reference. Its regexes also accept macros such as `DEBUGCHOICE` and headers such as `errnoXh`; the toolchain matches `DEBUG_` and `errno.h` more narrowly. Test policy changes with both builds. Keep the four-check consumer policy in [example/.clang-tidy](example/.clang-tidy) and fixture options in `test/`.
 
 ## CI and compatibility
 

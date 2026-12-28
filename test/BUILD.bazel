@@ -24,7 +24,7 @@ test_suite(
     tags = ["manual"],
     tests = [
         ":lint-policy",
-        "//plugin:lint",
+        "//lint",
     ],
 )
 

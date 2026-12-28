@@ -18,7 +18,10 @@ filegroup(
 filegroup(
     name = "lint_headers",
     srcs = glob(["src/**/*.h"]),
-    visibility = ["//plugin:__pkg__"],
+    visibility = [
+        "//lint:__pkg__",
+        "//plugin:__pkg__",
+    ],
 )
 
 cc_library(
@@ -33,13 +36,13 @@ alias(
     tags = ["manual"],
 )
 
-exports_files(
-    [".clang-tidy"],
-    visibility = [
-        "//plugin:__pkg__",
-        "//test:__pkg__",
-    ],
+alias(
+    name = "options",
+    actual = "//lint:options",
+    tags = ["manual"],
 )
+
+exports_files(["options.bzl"])
 
 exports_files(
     [
@@ -67,11 +70,13 @@ filegroup(
         "MODULE.bazel",
         "MODULE.bazel.lock",
         "README.md",
+        "options.bzl",
         "shell.nix",
         ":lint_headers",
         ":module",
         ":sources",
         "//example:inputs",
+        "//lint:BUILD.bazel",
         "//plugin:BUILD.bazel",
         "//script/fuzz:inputs",
         "//test:inputs",

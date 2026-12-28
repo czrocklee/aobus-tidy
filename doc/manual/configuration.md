@@ -53,7 +53,7 @@ Here `net::Status out` and `net::Outcome<int> readOutcome` are accepted result n
 
 ## Check discarded locks at the call site
 
-You can mark a guard type you own `[[nodiscard]]`, but you cannot change the declaration of `std::unique_lock`. To catch a discarded lock without annotating each factory, the repository's [STRICT configuration](../../.clang-tidy) uses LLVM's `bugprone-unused-return-value`. Loading Aobus or enabling [the Aobus attribute check](checks/modernize/aobus-modernize-nodiscard-usage.md) alone does **not** enable this policy.
+You can mark a guard type you own `[[nodiscard]]`, but you cannot change the declaration of `std::unique_lock`. To catch a discarded lock without annotating each factory, the [shared Bazel options](../../options.bzl) use LLVM's `bugprone-unused-return-value`. Loading Aobus or enabling [the Aobus attribute check](checks/modernize/aobus-modernize-nodiscard-usage.md) alone does **not** enable this policy.
 
 ```cpp
 #include <mutex>
@@ -76,7 +76,7 @@ Keep the returned lock in scope for as long as you need the mutex. Writing `std:
 
 LLVM 23's `bugprone-unused-return-value` misses a discarded lock in an `if` init-statement. In `if (acquireLock(); isReady())`, the temporary releases the mutex **before** `isReady()` runs. Write `if (auto const lock = acquireLock(); isReady())` to hold the lock through the condition and the selected branch.
 
-To adopt just this part of STRICT, use the following standalone profile. `CheckedReturnTypes` **replaces** the list, so keep any patterns your project needs. The first five entries are the LLVM 23.1.3 defaults; the last matches four standard lock types. Check [the effective configuration](#inspect-the-effective-configuration) when upgrading LLVM.
+To check discarded return values on their own, use this standalone profile. `CheckedReturnTypes` **replaces** the list, so keep any patterns your project needs. The first five entries are the LLVM 23.1.3 defaults; the last matches four standard lock types. Check [the effective configuration](#inspect-the-effective-configuration) when upgrading LLVM.
 
 ```yaml
 Checks: '-*,bugprone-unused-return-value'

@@ -5,7 +5,7 @@ load("@aobus_toolchain//rules/analysis:fixtures.bzl", "clang_tidy_driver_test")
 _PLUGIN = "//:plugin"
 _VERIFY = "//:script/verify.py"
 _SCENARIO = "//:script/scenario.py"
-_CONFIG = "//:.clang-tidy"
+_CONFIG = "//lint:self_options"
 
 def _path(label):
     return "$(rootpath %s)" % label
@@ -122,8 +122,20 @@ def fixture_tests(name):
         ))
     cxx23 = ["--", "-xc++", "-std=c++23", "-ferror-limit=0", "$(CLANG_TIDY_SYSTEM_FLAGS)"]
     config = "--config-file=" + _path(_CONFIG)
-    strict = "strict/bugprone-unused-return-value.cpp"
-    _test("lint-policy", ["--lint-policy", config], [":inputs", _CONFIG])
+    for case, source in [
+        ("strict-unused-return-value", "strict/bugprone-unused-return-value.cpp"),
+        ("strict-identifier-naming", "strict/readability-identifier-naming.cpp"),
+    ]:
+        tests.append(_test(
+            case,
+            ["--strict", config, _path(source), "-std=c++23", "$(CLANG_TIDY_INCLUDES)"],
+            [source, _CONFIG],
+        ))
+    _test(
+        "lint-policy",
+        ["--lint-policy", "--config-file=" + _path("//:options"), config],
+        [":inputs", "//:options", _CONFIG],
+    )
     tests.extend([
         _test(
             "dependent-code",
@@ -134,11 +146,6 @@ def fixture_tests(name):
             "strict-policy",
             ["--strict-policy", config, "--warnings-as-errors=*", _path("strict.cpp")] + cxx23,
             ["strict.cpp", _CONFIG],
-        ),
-        _test(
-            "strict-unused-return-value",
-            ["--strict", _path(strict), "-std=c++23", "$(CLANG_TIDY_INCLUDES)"],
-            [strict, _CONFIG],
         ),
         _test("registry", ["--registry"], [":inputs"]),
         _test("manual", [], ["//:manual_inputs"], script = "//:script/manual.py"),
