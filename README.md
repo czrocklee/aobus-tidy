@@ -2,7 +2,7 @@
 
 Aobus is an opinionated modern C++ linter. It adds 37 diagnostic-only checks to clang-tidy, covering names, API design, initialization, algorithms, header dependencies and layout. Aobus never rewrites your code.
 
-[User manual](doc/manual/README.md) · [Check catalog](CHECKS.md) · [Option index](doc/manual/checks/README.md) · [CMake example](example/CMakeLists.txt) · [Contributing](CONTRIBUTING.md)
+[User manual](doc/manual/README.md) · [Check catalog](CHECKS.md) · [Option index](doc/manual/checks/README.md) · [CMake example](example/CMakeLists.txt) · [Bazel example](example/BUILD.bazel) · [Contributing](CONTRIBUTING.md)
 
 ## Three focused checks
 
@@ -20,19 +20,20 @@ Build from source against **the same LLVM/Clang SDK as the clang-tidy host**. Us
 
 | Platform | Status |
 | --- | --- |
-| Linux x86-64 | Tested with LLVM/Clang 23.1.3 and libstdc++. |
-| macOS arm64 | Experimental [CI job](https://github.com/czrocklee/aobus-tidy/actions/workflows/ci.yml). Requires a clang-tidy host that exports the plugin symbols. |
+| Linux x86-64 | Supported with LLVM/Clang 23.1.3 and libstdc++. |
+| macOS 15 Intel and ARM64 | Supported with the [native LLVM 23.1.7 SDK](doc/manual/getting-started.md#macos), libc++ and Xcode. Both architectures must pass [CI](https://github.com/czrocklee/aobus-tidy/actions/workflows/ci.yml) before release. |
 | Windows | The CMake module does not support Windows. A statically linked host would need a separate build and test path. |
 
 ## Build and run
 
-From the Aobus source directory, enter `nix-shell --pure` for the [pinned tools](shell.nix) or install the [build prerequisites](doc/manual/getting-started.md#choose-a-toolchain). Building the plugin requires C++26. You do not need to change your project’s C++ standard to lint it with Aobus.
+On macOS, follow the [native build instructions](doc/manual/getting-started.md#macos). On Linux, enter `nix-shell --pure` in the source directory for the [pinned tools](shell.nix) or install the [build prerequisites](doc/manual/getting-started.md#choose-a-toolchain). Building the plugin requires C++26. You do not need to change your project’s C++ standard to lint it with Aobus.
 
 ```sh
-cmake --preset dev
-cmake --build --preset dev
-ctest --preset dev
-plugin="$PWD/build/dev/libAobusTidy.so"
+# Linux x86-64
+export CC=clang
+bazel build //:plugin
+bazel test //test:check
+plugin="$PWD/bazel-bin/plugin/libAobusTidy.so"
 clang-tidy --load="$plugin" --config='{}' \
   --checks='-*,aobus-modernize-lambda-params' \
   test/modernize/aobus-modernize-lambda-params.cpp -- -std=c++23
@@ -60,30 +61,38 @@ Review [overlapping policies](doc/manual/adoption.md#choose-one-policy-for-each-
 
 ## Try a pinned source archive
 
-Use [FetchContent with URL_HASH](example/CMakeLists.txt) to build `AobusTidy` and run the explicit `lint-good` and `lint-bad` targets. For a downloaded archive, obtain the trusted SHA-256 independently and run:
+Download the source `.tar.gz` for a [GitHub release](https://github.com/czrocklee/aobus-tidy/releases) and obtain its trusted SHA-256 independently. From the source directory, replace `ARCHIVE` with the file path and `SHA256` with the digest:
 
 ```sh
-./example/smoke.sh /path/to/aobus-tidy.tar.gz "$TRUSTED_SHA256"
+./script/check-bazel.sh ARCHIVE SHA256  # Bazel
+./example/smoke.sh ARCHIVE SHA256       # CMake FetchContent
 ```
 
-The example builds the application in C++20. Ninja should report that `lint-bad` failed. The script succeeds only when `lint-good` passes and `lint-bad` reports all four selected checks, including the `Later` suffix from the [consumer profile](example/.clang-tidy). Look for `lint-good passed and lint-bad reported all four checks.` and exit status zero.
+The Bazel test needs an archive containing the [Bazel example](example/MODULE.bazel) and lockfile. On Linux it uses GCC for the SDK-free build and Clang for analysis. Both tests build C++20 samples. Expect `lint-bad` to fail: the script succeeds only when `lint-good` passes and `lint-bad` reports all four selected checks, including the `Later` suffix from the [consumer profile](example/.clang-tidy). Look for `lint-good passed and lint-bad reported all four checks.` and exit status zero.
 
-To reproduce native CI, run `nix-shell --pure --run './script/check-archive.sh'`. Without Nix, run `./script/check-archive.sh` with the development tools above, clang-format, Bash 4+, GNU tar, gzip, GNU coreutils and diffutils. It builds the extracted source, runs `check`, verifies that repacking produces identical bytes and runs the packaged consumer. `./script/package.sh` only creates `dist/aobus-tidy.tar.gz` and its `.sha256` file.
+## Build with Bazel
 
-## Embed the checks in a Bazel host
+After [building the plugin](#build-and-run), check registration with `clang-tidy --load="$plugin" --config='{}' --checks='-*,aobus-*' --list-checks`.
 
-The [Bazel package](BUILD.bazel) exposes source, header and registration targets for an existing host. Follow the [Bazel integration instructions](doc/manual/integration.md#bazel-host) to keep registration linked exactly once.
+The plugin and tests are manual. `bazel build //...` skips them and does not need an LLVM SDK. The full `//test:check` suite combines `//test:fixtures` (the same cases as CTest), `//test:self-lint` (STRICT policy and independent source and header checks) and `//plugin:format_check`. None needs a CMake build.
+
+`bazel run //plugin:format` formats [src/](src/) and the C++ [examples](example/) with the [pinned toolchain](MODULE.bazel) style. It skips the intentionally nonconforming [fixtures](test/). Review the inserted control-flow braces, especially around macros.
+
+Use [`@aobus_tidy//:plugin`](doc/manual/integration.md#bazel-plugin) for clang-tidy analysis, or [embed the sources](doc/manual/integration.md#bazel-host) in your own host. Do not register the checks twice.
 
 ## Check the plugin itself
 
-Use the standalone Ninja presets with `clang++` and a matching `clang-format`:
+Run `./script/check-bazel.sh` without arguments to build the plugin from the working tree, run the full `//test:check` suite and verify the C++20 example as a separate Bazel module.
+
+For the [standalone CMake build](CMakeLists.txt), use the Ninja presets with `clang++`, then test the C++20 consumer against the local checkout:
 
 ```sh
 cmake --preset dev
 cmake --build --preset check
+./example/smoke.sh
 ```
 
-`check` runs `format-check`, `self-lint` and CTest without rewriting sources. To apply the [Aobus style](.clang-format) and insert missing control-flow braces, run `cmake --build --preset format`. Both formatting targets cover [src/](src/) and the C++ [examples](example/), not the intentionally nonconforming [fixtures](test/). Review inserted braces before committing, especially around macros.
+CMake `check` runs `self-lint` and CTest but no longer checks formatting. Replace the former CMake `format` target with `bazel run //plugin:format` and `format-check` with `bazel test //plugin:format_check`.
 
 `self-lint` applies STRICT to every `.cpp` and `.h` in `src/` as a separate main file. It requires every Aobus check and `readability-braces-around-statements` to be enabled. Warnings fail the run. The [driver](script/lint.py) removes CMake's forced precompiled headers from a temporary copy of the compilation database and uses each header's same-stem source command. Give new headers a matching `.cpp`. The [STRICT fixture](test/strict.cpp) exercises interactions between checks.
 

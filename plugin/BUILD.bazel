@@ -1,0 +1,50 @@
+load("@aobus_toolchain//rules/analysis:defs.bzl", "clang_tidy_test")
+load("@aobus_toolchain//rules/format:defs.bzl", "format")
+load("@aobus_toolchain//rules/llvm:defs.bzl", "clang_tidy_plugin")
+
+exports_files(
+    ["BUILD.bazel"],
+    visibility = ["//:__pkg__"],
+)
+
+clang_tidy_plugin(
+    name = "AobusTidy",
+    srcs = [
+        "//:module",
+        "//:sources",
+    ],
+    visibility = ["//:__pkg__"],
+    deps = ["//:headers"],
+)
+
+clang_tidy_test(
+    name = "lint",
+    config = "//:.clang-tidy",
+    plugin = "//:plugin",
+    sibling_headers = ["//:lint_headers"],
+    tags = ["manual"],
+    targets = ["//:plugin"],
+    visibility = ["//test:__pkg__"],
+)
+
+genrule(
+    name = "format_style",
+    srcs = ["@aobus_toolchain//rules/format:.clang-format"],
+    outs = ["braces.yaml"],
+    cmd = "(cat $< && echo 'InsertBraces: true') > $@",
+    tags = ["manual"],
+)
+
+format(
+    name = "format",
+    srcs = [
+        "//:lint_headers",
+        "//:module",
+        "//:sources",
+        "//example:samples",
+    ],
+    clang_config = ":format_style",
+    formatters = ["clang-format"],
+    tags = ["manual"],
+    visibility = ["//test:__pkg__"],
+)

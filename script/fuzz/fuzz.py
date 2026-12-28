@@ -15,12 +15,12 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).absolute().parent))
 from ctad import CtadBatch
 from forward import ForwardBatch
 from harness import Batch, Finding, Result, Tools
 from initialization import BracesBatch, LocalStyleBatch
 
-ROOT = Path(__file__).resolve().parents[2]
 TARGETS: dict[str, type[Batch]] = {
     "ctad": CtadBatch,
     "local-style": LocalStyleBatch,
@@ -38,10 +38,10 @@ def show(title: str, findings: list[Finding], limit: int) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("tidy")
+    parser.add_argument("built_plugin")
     parser.add_argument("target", choices=TARGETS)
-    parser.add_argument(
-        "-p", type=Path, default=ROOT / "build/dev", help="CMake build directory"
-    )
+    parser.add_argument("includes", nargs="*")
     parser.add_argument("--plugin", help="another build of the plugin")
     parser.add_argument("--seed", type=int, help="repeat the run with this seed")
     parser.add_argument("--batches", type=int, default=40, help="files to generate")
@@ -55,21 +55,21 @@ def main() -> int:
     options = parser.parse_args()
     if options.j < 1 or options.batches < 1:
         parser.error("-j and --batches must be positive")
-    inventory = options.p / "lint-tools.txt"
-    if not inventory.is_file():
-        parser.error(f"not a standalone build with tests enabled: {options.p}")
-    tidy, plugin, *includes = inventory.read_text(encoding="utf-8").splitlines()
-    plugin = options.plugin or plugin
+    plugin = options.plugin or options.built_plugin
     if not Path(plugin).is_file():
         parser.error(f"build the plugin first: {plugin}")
-    compiler = Path(tidy).resolve().with_name("clang++")
+    compiler = Path(options.tidy).resolve().with_name("clang++")
     if not compiler.is_file():
         parser.error(f"clang++ must be next to clang-tidy: {compiler}")
-    tools = Tools(tidy, str(compiler), plugin, [path for path in includes if path])
+    tools = Tools(options.tidy, str(compiler), plugin, options.includes)
     # A fixed default would only repeat the programs of earlier runs.
     seed = random.randrange(1_000_000) if options.seed is None else options.seed
     print(f"{options.target}: seed {seed}, {options.batches} batches", flush=True)
-    workspace = Path(tempfile.mkdtemp(prefix="aobus-tidy-fuzz."))
+    # bazel run can also set test variables, but needs a normal temporary directory.
+    outputs = None
+    if not os.environ.get("BUILD_WORKSPACE_DIRECTORY"):
+        outputs = os.environ.get("TEST_UNDECLARED_OUTPUTS_DIR") or None
+    workspace = Path(tempfile.mkdtemp(prefix="aobus-tidy-fuzz.", dir=outputs))
 
     def run(index: int) -> Result:
         directory = workspace / str(index)

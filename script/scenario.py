@@ -33,6 +33,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
+# Bazel's isolated Python omits the script directory from the import path.
+sys.path.insert(0, str(Path(__file__).absolute().parent))
 from verify import WARNING, Marker, expected_warnings
 
 SETTINGS = {

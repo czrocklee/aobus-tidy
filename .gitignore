@@ -1,3 +1,6 @@
+/bazel-*
+/example/bazel-*
+/example/MODULE.bazel.lock
 /build/
 /dist/
 /CMakeUserPresets.json

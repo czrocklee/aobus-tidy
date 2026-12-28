@@ -7,13 +7,15 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-TEST = Path(__file__).resolve().parents[1] / "test"
+# Resolving this symlink would read the checkout instead of the test's runfiles.
+TEST = Path(__file__).absolute().parents[1] / "test"
 WARNING = re.compile(r"(.+):(\d+):(\d+): warning: (.*) \[([^]]+)\]")
 
 
-def run(*args: str) -> str:
+def run(*args: str, quiet: bool = True) -> str:
+    options = ["--use-color=false", "--quiet"] if quiet else []
     result = subprocess.run(
-        [tidy, f"--load={plugin}", "--use-color=false", "--quiet", *args],
+        [tidy, f"--load={plugin}", *options, *args],
         check=False,
         text=True,
         capture_output=True,
@@ -36,6 +38,21 @@ def check_inputs() -> list[Path]:
         for path in TEST.glob("*/aobus-*")
         if path.is_dir() or path.suffix in {".cpp", ".h"}
     )
+
+
+def verify_policy(command: list[str]) -> set[str]:
+    subprocess.run([*command, "--verify-config"], check=True)
+    enabled = subprocess.check_output([*command, "--list-checks"], text=True).split()
+    if "readability-braces-around-statements" not in enabled:
+        sys.exit("Self-lint must enforce readability-braces-around-statements")
+    checks = {name for name in enabled if name.startswith("aobus-")}
+    expected = {path.stem for path in check_inputs()}
+    if not checks or checks != expected:
+        sys.exit(f"Unexpected self-lint checks: {sorted(checks ^ expected)}")
+    config = subprocess.check_output([*command, "--dump-config"], text=True)
+    if not re.search(r"^WarningsAsErrors:\s+'\*'$", config, re.MULTILINE):
+        sys.exit("Self-lint must treat all warnings as errors")
+    return checks
 
 
 def read_options(source: Path) -> dict[str, str]:
@@ -150,6 +167,7 @@ def verify(
     omit: str = "",
     strict: bool = False,
 ) -> None:
+    source = source.absolute()
     if strict:
         check = source.stem
         config = (
@@ -207,6 +225,10 @@ if __name__ == "__main__":
     tidy, plugin, fixture, *flags = sys.argv[1:]
     if fixture == "--registry":
         verify_registry()
+    elif fixture == "--lint-policy":
+        verify_policy([tidy, f"--load={plugin}", *flags])
+    elif fixture == "--strict-policy":
+        run(*flags, quiet=False)
     elif fixture == "--dependent":
         output = run(*flags)
         advice = "replace this include with forward declaration: struct Complete;"

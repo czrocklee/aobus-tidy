@@ -3,13 +3,14 @@
 First separate the host, the policy and the input. From the Aobus source directory, use the clang-tidy executable selected in the [test configuration](getting-started.md#build-and-load):
 
 ```sh
-plugin="$PWD/build/dev/libAobusTidy.so"
 clang-tidy --version
-clang-tidy --load="$plugin" --config='{}' --checks='-*,aobus-*' --list-checks
+clang-tidy --load="${plugin:?Set plugin to the absolute .so or .dylib path}" \
+  --config='{}' --checks='-*,aobus-*' --list-checks
 ```
 
 ## The plugin will not load
 
+- **Bazel cannot find the SDK or rejects it.** Check `command -v clang clang-tidy llvm-config`, `clang-tidy --version` and `llvm-config --version`. Select a matching LLVM 23 release SDK. Check `CC` and `CLANG_INCLUDE_DIR` on [Linux](getting-started.md#linux) or pass the [macOS flags](getting-started.md#macos) from the native shell. Rebuild `//:plugin` before loading it directly.
 - **CMake cannot find LLVM or Clang, or reports a version mismatch.** Select `LLVM_DIR`, `Clang_DIR` and `AOBUS_TIDY_EXECUTABLE` from one SDK. Use a fresh build directory when switching compilers or SDKs. Check the paths CMake selected, not just the first executable on `PATH`.
 - **The host reports an undefined symbol, an ignored load request or a crash.** Verify the absolute file path, architecture, host SDK, C++ standard library and ABI settings. Rebuild the module after changing any of them. A matching `--version` string alone doesn't guarantee compatibility. On macOS the host must export the symbols needed by plugins. See [platform support](../../README.md#platforms).
 - **No check names start with `aobus-`.** Check the load error before editing `.clang-tidy`. With a [Bazel host](integration.md#bazel-host), verify that the registration unit was linked and retained. Do not register the same check names twice.

@@ -1517,8 +1517,9 @@ namespace clang::tidy::aobus
     // proof. Template parameter defaults and requires bodies can have semantic
     // namespace contexts, so nearest DeclContext alone is insufficient.
     // In Outer<T>::Inner, a value named Outer does hide the template.
+    auto const remainingType = firstRemaining.getAsTypeLoc();
     bool const hasSurvivingQualifier =
-      firstRemaining && firstRemaining.getAsTypeLoc().getAs<TemplateSpecializationTypeLoc>().isNull();
+      firstRemaining && (remainingType.isNull() || remainingType.getAs<TemplateSpecializationTypeLoc>().isNull());
     auto const name = firstDeclaration->getDeclName();
 
     if (sourceQuery.memberAccess() != nullptr &&

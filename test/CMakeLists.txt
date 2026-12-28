@@ -89,6 +89,9 @@ set_property(TEST aobus-readability-std-c-library-qualification/scenario APPEND 
              aobus-readability-redundant-namespace-qualification)
 add_test(NAME c-input COMMAND Python3::Interpreter "${runner}/scenario.py" ${tidy}
          "${CMAKE_CURRENT_SOURCE_DIR}/c-input.txt" ${CMAKE_CXX_IMPLICIT_INCLUDE_DIRECTORIES})
+set_property(TEST c-input PROPERTY LABELS
+             aobus-include-convention aobus-license-header
+             aobus-readability-control-block-spacing aobus-readability-pointer-naming-convention)
 
 set(cxx23_flags -xc++ -std=c++23 -ferror-limit=0)
 foreach(directory IN LISTS CMAKE_CXX_IMPLICIT_INCLUDE_DIRECTORIES)

@@ -15,8 +15,72 @@ filegroup(
     ),
 )
 
+filegroup(
+    name = "lint_headers",
+    srcs = glob(["src/**/*.h"]),
+    visibility = ["//plugin:__pkg__"],
+)
+
 cc_library(
     name = "headers",
-    hdrs = glob(["src/**/*.h"]),
+    hdrs = [":lint_headers"],
     strip_include_prefix = "src",
+)
+
+alias(
+    name = "plugin",
+    actual = "//plugin:AobusTidy",
+    tags = ["manual"],
+)
+
+exports_files(
+    [".clang-tidy"],
+    visibility = [
+        "//plugin:__pkg__",
+        "//test:__pkg__",
+    ],
+)
+
+exports_files(
+    [
+        "script/manual.py",
+        "script/scenario.py",
+        "script/verify.py",
+    ],
+    visibility = ["//test:__pkg__"],
+)
+
+filegroup(
+    name = "manual_inputs",
+    testonly = True,
+    srcs = [
+        ".bazelignore",
+        ".bazelrc",
+        ".bazelversion",
+        ".clang-tidy",
+        "BUILD.bazel",
+        "CHECKS.md",
+        "CMakeLists.txt",
+        "CMakePresets.json",
+        "CONTRIBUTING.md",
+        "LICENSE",
+        "MODULE.bazel",
+        "MODULE.bazel.lock",
+        "README.md",
+        "shell.nix",
+        ":lint_headers",
+        ":module",
+        ":sources",
+        "//example:inputs",
+        "//plugin:BUILD.bazel",
+        "//script/fuzz:inputs",
+        "//test:inputs",
+    ] + glob([
+        "cmake/*.cmake",
+        "doc/**/*.md",
+        "script/**/*.py",
+        "script/*.sh",
+    ]),
+    tags = ["manual"],
+    visibility = ["//test:__pkg__"],
 )

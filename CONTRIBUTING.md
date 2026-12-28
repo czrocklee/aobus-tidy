@@ -14,9 +14,9 @@ Start with `test/<feature>/<check-name>.cpp` or `.h`. Add a positive example and
 
 - Put `// warn: required message fragment` on the target line or immediately above it. Use one warning per line. Distinguish the intended advice from a wrong recommendation, such as `any_of` versus `none_of`. A final `$` matches the end of the message.
 - Use `// warn at token: fragment` to require the column of the first `token` on the target line.
-- The macOS job runs the same cases with libc++. Guard what only one standard library accepts, for example with `#ifndef _LIBCPP_VERSION`.
+- Both macOS architectures run the same cases with libc++. Guard what only one standard library accepts, for example with `#ifndef _LIBCPP_VERSION`.
 
-When a check needs more inputs, move its single file to `test/<feature>/<check-name>/default.cpp` or `default.h`. [CTest](test/CMakeLists.txt) discovers these sibling files:
+When a check needs more inputs, move its single file to `test/<feature>/<check-name>/default.cpp` or `default.h`. [CTest](test/CMakeLists.txt) and [Bazel](test/fixtures.bzl) discover these sibling files:
 
 | Input | Purpose |
 | --- | --- |
@@ -25,11 +25,11 @@ When a check needs more inputs, move its single file to `test/<feature>/<check-n
 | `cxxNN.cpp` | Run only in C++NN, for example `cxx03.cpp`. |
 | `scenario.txt` | Set up multiple files, compiler flags, a different target or an invalid configuration. The [scenario format](script/scenario.py) supports `header-extensions:` for the global extension list, `system-headers: true` to include system diagnostics, `env:` to set or unset a variable for one case and `@NUL@` in an option value. |
 
-Default and custom inputs run in C++23 unless [test/CMakeLists.txt](test/CMakeLists.txt) selects another mode. Reuse an input with `--silent` to test a lower standard or `--silent-without OptionName` to remove one override and require silence. The registry test compares the custom keys with the plugin's option inventory. Implement `storeOptions`: the runner applies the configuration returned by `--dump-config`. Choose examples that would fail if the override were ignored.
+Default and custom inputs run in C++23 unless the test selects another mode. Keep mode overrides, extra runs and scenario labels in sync in both test definitions. Declare any auxiliary headers and data files in `_fixture` so they reach the Bazel sandbox. Reuse an input with `--silent` to test a lower standard or `--silent-without OptionName` to remove one override and require silence. The registry test compares the custom keys with the plugin's option inventory. Implement `storeOptions`: the runner applies the configuration returned by `--dump-config`. Choose examples that would fail if the override were ignored.
 
 If two checks disagree, add the spelling they should both accept to [test/strict.cpp](test/strict.cpp). The `strict-policy` test runs the repository's [full configuration](.clang-tidy) and fails on any warning. Keep the example that should warn in the individual check's fixture.
 
-For a warning that depends on STRICT's configuration of an upstream check, use `test/strict/<check-name>.cpp` and register it with `verify.py --strict` in [test/CMakeLists.txt](test/CMakeLists.txt). The runner keeps the full policy but turns off warning promotion so it can match `// warn:` markers. See the [discarded lock cases](test/strict/bugprone-unused-return-value.cpp).
+For a warning that depends on STRICT's configuration of an upstream check, use `test/strict/<check-name>.cpp` and register it with `verify.py --strict` in both test definitions. The runner keeps the full policy but turns off warning promotion so it can match `// warn:` markers. See the [discarded lock cases](test/strict/bugprone-unused-return-value.cpp).
 
 ### Document the check
 
@@ -49,39 +49,45 @@ Keep checks diagnostic-only. A design concern need not have a drop-in fix. When 
 
 ## Verify a change
 
-Use the [build prerequisites](doc/manual/getting-started.md#choose-a-toolchain) or enter the pinned development environment with `nix-shell --pure`. Run these commands from the repository root:
+On Linux x86-64, enter `nix-shell --pure` at the repository root. On [macOS](doc/manual/getting-started.md#macos), run `source script/macos.sh` in Bash and add `"${macos_flags[@]}"` after `run` or `test`. Keep `--host_compilation_mode=fastbuild` in [the project configuration](.bazelrc). The fixtures and fuzzers load the execution-configured plugin, and optimization can hide crashes.
 
 ```sh
-cmake --preset dev
-cmake --build --preset format           # rewrites plugin and example C++ files
-cmake --build --preset dev
-ctest --preset dev -L '^aobus-modernize-use-starts-with$'
-ctest --preset dev -R '^(registry|manual)$'
-cmake --build --preset check
+bazel run //plugin:format               # rewrites plugin and example C++ files
+bazel test //test:aobus-modernize-use-starts-with/default-cxx20
+bazel test --test_tag_filters=aobus-modernize-use-starts-with //test:fixtures
+bazel test //test:registry //test:manual
+bazel test //test:check
 ```
 
-Replace the check name after `-L` to run every test for one check, including language modes and scenarios. Add `-N` to preview the selection. Rebuild before running CTest directly. The `dependent-code` test runs all checks over [templates that nothing instantiates](test/dependent/code.h) and fails if one of them crashes; add new kinds of expressions there. The [full check](README.md#check-the-plugin-itself) also lints each header as a main file without the SDK precompiled header. Do not bulk-format fixtures: line breaks, macro spelling and comments can be part of the input.
+Editors can no longer discover the project style automatically because the repository has no local `.clang-format`. Use the [Bazel formatting targets](plugin/BUILD.bazel) for the [pinned toolchain](MODULE.bazel) style with `InsertBraces` enabled.
+
+Use a CTest name after `//test:` for one case or the check name as a tag to include shared scenarios. The `dependent-code` test runs all checks over [templates that nothing instantiates](test/dependent/code.h) and fails if one of them crashes; add new kinds of expressions there. The [self-lint rule](plugin/BUILD.bazel) analyzes each header as a main file with its sibling’s compile flags and no precompiled header. Give each new header a matching `.cpp`. Do not bulk-format fixtures: line breaks, macro spelling and comments can be part of the input.
 
 After changing `use-ctad`, `local-initialization-style`, `braced-initialization` or `strict-forward-declaration`, also run the matching target of the [fuzzer](script/fuzz/fuzz.py): `ctad`, `local-style`, `braces` or `forward`. CI does not run it.
 
 ```sh
-python3 script/fuzz/fuzz.py ctad
+bazel run //script/fuzz:ctad
+bazel run //script/fuzz:ctad -- --seed 9187 --batches 3
 ```
 
-It writes random programs, applies the advice they get and compiles them again. For `ctad`, the variable must keep its type. For `local-style` and `braces`, the same constructor must be selected, temporaries must end at the same time, and no member may become unset. For `forward`, the header must still compile, and Clang must generate the same LLVM IR for each function and variable that both versions define, including those of a second header and functions that return the layout of the class. Each run prints a new seed; pass it with `--seed` to repeat the run. `--plugin` selects another build of the plugin, for example to confirm that the old one fails. Add wrong advice to the fixture before fixing it. No findings only means that the [generators](script/fuzz/) did not write a failing program, so extend them with the constructs that a change handles. `--unreported 5` prints programs that the advice would also fit.
+With `bazel run`, inspect failures in the directory printed by the fuzzer. With `bazel test`, the sandbox goes away; look in `bazel-testlogs/script/fuzz/<target>/test.outputs/` instead.
 
-For changes to the SDK, packaging or consumer example, run the [archive check](README.md#try-a-pinned-source-archive) from a clean checkout. Update the file list in `script/package.sh` when adding new kinds of inputs. The archive is built from the working tree, not from a Git revision.
+The fuzzer writes random programs, applies the advice they get and compiles them again. For `ctad`, the variable must keep its type. For `local-style` and `braces`, the same constructor must be selected, temporaries must end at the same time, and no member may become unset. For `forward`, the header must still compile, and Clang must generate the same LLVM IR for each function and variable that both versions define, including those of a second header and functions that return the layout of the class. Bazel supplies the same host, plugin and include paths as the fixtures. Each run prints its seed; pass it after `--` with `--seed` to repeat the run. Use `--plugin /absolute/path/to/library.so` to check a different build against that host. Add wrong advice to the fixture before fixing it. No findings only means that the [generators](script/fuzz/) did not write a failing program, so extend them with the constructs that a change handles. `--unreported 5` prints programs that the advice would also fit.
 
-The repository uses the Aobus [formatting rules](.clang-format) and [STRICT checks](.clang-tidy). Both formatting targets enable `InsertBraces` on top of the checked-in style. Self-lint requires MIT license headers. Keep consumer settings in [example/.clang-tidy](example/.clang-tidy) and fixture options in `test/`.
+For changes to the SDK or consumer example, run the [Bazel and CMake checks](README.md#check-the-plugin-itself) against your working tree. The [Bazel consumer](example/MODULE.bazel) builds the plugin again in the execution configuration. When updating the toolchain, use the same tested `main` commit in both modules and the macOS CI checkout. Regenerate `MODULE.bazel.lock` with `bazel build --lockfile_mode=update //:plugin`.
+
+[STRICT self-lint](.clang-tidy) requires MIT license headers. Keep consumer settings in [example/.clang-tidy](example/.clang-tidy) and fixture options in `test/`.
 
 ## CI and compatibility
 
-[GitHub Actions](https://github.com/czrocklee/aobus-tidy/actions/workflows/ci.yml) checks pull requests, pushes to `main` and manual runs. Linux also checks Python, shell, workflow and Bazel files. Both native jobs test the extracted source and the C++20 consumer. A failure on one platform does not cancel the other. The Linux job saves the source archive and checksum for inspection, not a plugin binary or a release.
+[GitHub Actions](https://github.com/czrocklee/aobus-tidy/actions/workflows/ci.yml) checks pull requests, pushes to `main` and manual runs. Linux x86-64, macOS Intel and macOS ARM64 run `./script/check-bazel.sh` for the full Bazel suite and standalone example. Both macOS jobs use native LLVM 23.1.7 and Xcode for Bazel. Linux and macOS ARM64 also run `cmake --preset dev && cmake --build --preset check` and `./example/smoke.sh` with Nix LLVM 23.1.3.
+
+Only Linux creates a temporary archive with `git archive HEAD`. CI tests both [archive consumers](README.md#try-a-pinned-source-archive) and uses `http_archive` to build the three source targets with `rules_cc` as the only dependency. Linux also compares the CTest and Bazel fixture lists and checks Python, shell, workflow and Bazel files.
 
 When updating [the Nix pin](shell.nix), change the revision and its unpacked SHA-256 together. Verify the selected compiler, headers, formatter and clang-tidy host come from the intended toolchain. Include the results for each platform actually tested in the pull request. Call out any changes to check names, options, defaults, language requirements or diagnostic behavior.
 
 ## Publish a release
 
-1. Choose the next [version](README.md#versioning-and-compatibility). Wait for both CI jobs to pass on the exact commit to release.
-2. Tag that commit as `vX.Y.Z` and push the tag. Download GitHub's source tarball for the tag and run the [consumer smoke test](README.md#try-a-pinned-source-archive) with its SHA-256. Do not reuse the CI checksum. GitHub packages the tagged source tree under `aobus-tidy-X.Y.Z/`, whereas CI runs [script/package.sh](script/package.sh) to package only the files it lists under `aobus-tidy/`.
+1. Choose the next [version](README.md#versioning-and-compatibility). Wait for all CI jobs to pass on the exact commit to release.
+2. Tag that commit as `vX.Y.Z` and push the tag. Download GitHub's source tarball for the tag and run both [consumer tests](README.md#try-a-pinned-source-archive) with its SHA-256.
 3. Publish a GitHub Release for that tag using GitHub's source archives. Note any new diagnostics, breaking changes and migration steps. Do not attach plugin binaries.
