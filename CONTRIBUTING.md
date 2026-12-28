@@ -14,7 +14,7 @@ Start with `test/<feature>/<check-name>.cpp` or `.h`. Add a positive example and
 
 - Put `// warn: required message fragment` on the target line or immediately above it. Use one warning per line. Distinguish the intended advice from a wrong recommendation, such as `any_of` versus `none_of`. A final `$` matches the end of the message.
 - Use `// warn at token: fragment` to require the column of the first `token` on the target line.
-- The macOS job runs the same cases with libc++. Guard what only one standard library accepts, for example with `#ifndef _LIBCPP_VERSION`.
+- Both macOS architectures run the same cases with libc++. Guard what only one standard library accepts, for example with `#ifndef _LIBCPP_VERSION`.
 
 When a check needs more inputs, move its single file to `test/<feature>/<check-name>/default.cpp` or `default.h`. [CTest](test/CMakeLists.txt) and [Bazel](test/fixtures.bzl) discover these sibling files:
 
@@ -74,18 +74,20 @@ With `bazel run`, inspect failures in the directory printed by the fuzzer. With 
 
 The fuzzer writes random programs, applies the advice they get and compiles them again. For `ctad`, the variable must keep its type. For `local-style` and `braces`, the same constructor must be selected, temporaries must end at the same time, and no member may become unset. For `forward`, the header must still compile, and Clang must generate the same LLVM IR for each function and variable that both versions define, including those of a second header and functions that return the layout of the class. Bazel supplies the same host, plugin and include paths as the fixtures. Each run prints its seed; pass it after `--` with `--seed` to repeat the run. Use `--plugin /absolute/path/to/library.so` to check a different build against that host. Add wrong advice to the fixture before fixing it. No findings only means that the [generators](script/fuzz/) did not write a failing program, so extend them with the constructs that a change handles. `--unreported 5` prints programs that the advice would also fit.
 
-For changes to the SDK or consumer example, run the [Bazel and CMake checks](README.md#check-the-plugin-itself) against your working tree. The [Bazel consumer](example/MODULE.bazel) builds the plugin again in the execution configuration. When updating the toolchain, use the same tested `main` commit in both modules. Regenerate `MODULE.bazel.lock` with `bazel build --lockfile_mode=update //:plugin`.
+For changes to the SDK or consumer example, run the [Bazel and CMake checks](README.md#check-the-plugin-itself) against your working tree. The [Bazel consumer](example/MODULE.bazel) builds the plugin again in the execution configuration. When updating the toolchain, use the same tested `main` commit in both modules and the macOS CI checkout. Regenerate `MODULE.bazel.lock` with `bazel build --lockfile_mode=update //:plugin`.
 
 [STRICT self-lint](.clang-tidy) requires MIT license headers. Keep consumer settings in [example/.clang-tidy](example/.clang-tidy) and fixture options in `test/`.
 
 ## CI and compatibility
 
-[GitHub Actions](https://github.com/czrocklee/aobus-tidy/actions/workflows/ci.yml) checks pull requests, pushes to `main` and manual runs. Linux and macOS ARM64 run `cmake --preset dev && cmake --build --preset check` and `./example/smoke.sh` with Nix LLVM 23.1.3. Linux also checks Python, shell, workflow and Bazel files.
+[GitHub Actions](https://github.com/czrocklee/aobus-tidy/actions/workflows/ci.yml) checks pull requests, pushes to `main` and manual runs. Linux x86-64, macOS Intel and macOS ARM64 run `./script/check-bazel.sh` for the full Bazel suite and standalone example. Both macOS jobs use native LLVM 23.1.7 and Xcode for Bazel. Linux and macOS ARM64 also run `cmake --preset dev && cmake --build --preset check` and `./example/smoke.sh` with Nix LLVM 23.1.3.
+
+Only Linux creates a temporary archive with `git archive HEAD`. CI tests both [archive consumers](README.md#try-a-pinned-source-archive) and uses `http_archive` to build the three source targets with `rules_cc` as the only dependency. Linux also compares the CTest and Bazel fixture lists and checks Python, shell, workflow and Bazel files.
 
 When updating [the Nix pin](shell.nix), change the revision and its unpacked SHA-256 together. Verify the selected compiler, headers, formatter and clang-tidy host come from the intended toolchain. Include the results for each platform actually tested in the pull request. Call out any changes to check names, options, defaults, language requirements or diagnostic behavior.
 
 ## Publish a release
 
-1. Choose the next [version](README.md#versioning-and-compatibility). Wait for both CI jobs to pass on the exact commit to release.
+1. Choose the next [version](README.md#versioning-and-compatibility). Wait for all CI jobs to pass on the exact commit to release.
 2. Tag that commit as `vX.Y.Z` and push the tag. Download GitHub's source tarball for the tag and run both [consumer tests](README.md#try-a-pinned-source-archive) with its SHA-256.
 3. Publish a GitHub Release for that tag using GitHub's source archives. Note any new diagnostics, breaking changes and migration steps. Do not attach plugin binaries.

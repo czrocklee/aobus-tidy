@@ -20,8 +20,8 @@ Build from source against **the same LLVM/Clang SDK as the clang-tidy host**. Us
 
 | Platform | Status |
 | --- | --- |
-| Linux x86-64 | Tested with LLVM/Clang 23.1.3 and libstdc++. |
-| macOS arm64 | Experimental [CI job](https://github.com/czrocklee/aobus-tidy/actions/workflows/ci.yml). Requires a clang-tidy host that exports the plugin symbols. |
+| Linux x86-64 | Supported with LLVM/Clang 23.1.3 and libstdc++. |
+| macOS 15 Intel and ARM64 | Supported with the [native LLVM 23.1.7 SDK](doc/manual/getting-started.md#macos), libc++ and Xcode. Both architectures must pass [CI](https://github.com/czrocklee/aobus-tidy/actions/workflows/ci.yml) before release. |
 | Windows | The CMake module does not support Windows. A statically linked host would need a separate build and test path. |
 
 ## Build and run
