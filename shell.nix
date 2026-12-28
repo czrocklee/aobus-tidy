@@ -19,12 +19,19 @@ pkgs.mkShell {
     pkgs.python3
   ] ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
     pkgs.actionlint
+    pkgs.bazel_9
     pkgs.buildifier
+    pkgs.cacert
+    pkgs.git
     pkgs.mypy
     pkgs.ruff
     pkgs.shellcheck
   ];
 
+  shellHook = ''
+    export CC=clang CXX=clang++
+  '';
   LLVM_DIR = "${llvm.llvm.dev}/lib/cmake/llvm";
   Clang_DIR = "${llvm.clang-unwrapped.dev}/lib/cmake/clang";
+  CLANG_INCLUDE_DIR = "${llvm.clang-unwrapped.dev}/include";
 }

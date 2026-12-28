@@ -1,0 +1,49 @@
+load("@aobus_toolchain//rules/analysis:defs.bzl", "clang_tidy")
+load("@aobus_toolchain//rules/cxx:defs.bzl", "cxx_mode")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
+filegroup(
+    name = "samples",
+    srcs = [
+        "bad.cpp",
+        "good.cpp",
+    ],
+    visibility = ["//plugin:__pkg__"],
+)
+
+filegroup(
+    name = "inputs",
+    testonly = True,
+    srcs = [
+        ".clang-tidy",
+        "BUILD.bazel",
+        "CMakeLists.txt",
+        "MODULE.bazel",
+    ] + glob([
+        "*.cpp",
+        "*.sh",
+    ]),
+    tags = ["manual"],
+    visibility = ["//:__pkg__"],
+)
+
+# Only the standalone consumer can exercise the external dependency.
+SAMPLES = [] if package_name() else [
+    "good",
+    "bad",
+]
+
+[cxx_mode(
+    cc_library,
+    name = sample,
+    srcs = [sample + ".cpp"],
+    local_defines = ["CONSUMER_FLAG=1"],
+    standard = 20,
+) for sample in SAMPLES]
+
+[clang_tidy(
+    name = "lint-" + sample,
+    config = ".clang-tidy",
+    plugin = "@aobus_tidy//:plugin",
+    targets = [":" + sample],
+) for sample in SAMPLES]

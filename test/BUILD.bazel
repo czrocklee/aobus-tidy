@@ -1,0 +1,39 @@
+load(":fixtures.bzl", "fixture_tests")
+
+filegroup(
+    name = "inputs",
+    testonly = True,
+    srcs = [
+        "BUILD.bazel",
+        "fixtures.bzl",
+    ] + glob([
+        "**/*.cpp",
+        "**/*.h",
+        "**/*.inc",
+        "**/*.json",
+        "**/*.txt",
+    ]),
+    tags = ["manual"],
+    visibility = ["//:__pkg__"],
+)
+
+fixture_tests(name = "fixtures")
+
+test_suite(
+    name = "self-lint",
+    tags = ["manual"],
+    tests = [
+        ":lint-policy",
+        "//plugin:lint",
+    ],
+)
+
+test_suite(
+    name = "check",
+    tags = ["manual"],
+    tests = [
+        ":fixtures",
+        ":self-lint",
+        "//plugin:format_check",
+    ],
+)

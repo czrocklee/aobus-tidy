@@ -1,3 +1,10 @@
+Checks: >-
+  -*,
+  aobus-implicit-bool-conversion-in-init,
+  aobus-modernize-use-starts-with,
+  aobus-modernize-use-ranges-any-of,
+  aobus-readability-async-function-naming
+WarningsAsErrors: 'aobus-*'
 CheckOptions:
   aobus-readability-async-function-naming.TaskTypes: 'net::Job'
   aobus-readability-async-function-naming.Suffix: Later

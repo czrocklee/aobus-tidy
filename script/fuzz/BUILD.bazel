@@ -1,0 +1,29 @@
+load("@aobus_toolchain//rules/analysis:fixtures.bzl", "clang_tidy_driver_test")
+
+filegroup(
+    name = "inputs",
+    srcs = ["BUILD.bazel"] + glob(["*.py"]),
+    tags = ["manual"],
+    visibility = ["//:__pkg__"],
+)
+
+[clang_tidy_driver_test(
+    name = target,
+    size = "large",
+    args = [
+        target,
+        "$(CLANG_TIDY_INCLUDES)",
+    ],
+    data = [":inputs"],
+    plugin = "//:plugin",
+    script = "fuzz.py",
+    tags = [
+        "external",
+        "manual",
+    ],
+) for target in [
+    "braces",
+    "ctad",
+    "forward",
+    "local-style",
+]]

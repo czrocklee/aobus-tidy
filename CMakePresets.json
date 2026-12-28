@@ -14,7 +14,6 @@
   ],
   "buildPresets": [
     { "name": "dev", "configurePreset": "dev", "jobs": 4 },
-    { "name": "format", "inherits": "dev", "targets": ["format"] },
     { "name": "lint", "inherits": "dev", "targets": ["self-lint"] },
     { "name": "check", "inherits": "dev", "targets": ["check"] }
   ],

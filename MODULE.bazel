@@ -1,0 +1,14 @@
+module(name = "aobus_tidy")
+
+bazel_dep(name = "aobus_toolchain")
+bazel_dep(name = "rules_cc", version = "0.2.27")
+
+git_override(
+    module_name = "aobus_toolchain",
+    commit = "5dbe96f00950d3b13647a09e53a793cf86d5e000",
+    remote = "https://github.com/czrocklee/aobus-toolchain.git",
+)
+
+llvm_sdk = use_repo_rule("@aobus_toolchain//rules/llvm:repositories.bzl", "llvm_sdk")
+
+llvm_sdk(name = "local_llvm_sdk")

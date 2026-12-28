@@ -47,16 +47,13 @@ jobs:
             mypy --strict script/*.py script/fuzz/*.py
           '
 
-      - name: Check source archive, plugin and C++20 consumer
-        run: nix-shell --pure --run 'clang++ --version && clang-tidy --version && ./script/check-archive.sh'
-
-      - name: Save tested source archive and checksum
-        if: runner.os == 'Linux'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: aobus-tidy-source
-          path: |
-            dist/aobus-tidy.tar.gz
-            dist/aobus-tidy.tar.gz.sha256
-          if-no-files-found: error
-          retention-days: 14
+      - name: Check the CMake plugin, fixtures, self-lint and C++20 consumer
+        run: |
+          nix-shell --pure --run bash <<'SH'
+          set -euo pipefail
+          clang++ --version
+          clang-tidy --version
+          cmake --preset dev
+          cmake --build --preset check
+          ./example/smoke.sh
+          SH

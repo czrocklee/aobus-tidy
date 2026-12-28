@@ -1,0 +1,11 @@
+common --lockfile_mode=error
+common --repo_env=PATH
+common --repo_env=GIT_SSL_CAINFO
+# Exercise the plugin without optimization in fixtures, self-lint and fuzzing too.
+build --host_compilation_mode=fastbuild
+build --repo_env=CC
+build --repo_env=CLANG_INCLUDE_DIR
+build --action_env=PATH
+test --test_env=PATH
+test --test_env=SDKROOT
+test --test_output=errors
