@@ -66,10 +66,17 @@ namespace clang::tidy::aobus
     // NOLINTNEXTLINE(misc-include-cleaner) -- ASTMatchers.h declares its own matchers this way.
     ast_matchers::internal::VariadicDynCastAllOfMatcher<Stmt, CXXParenListInitExpr> const kCxxParenListInitExpr;
 
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4100)
+#endif
     AST_MATCHER(QualType, isPrimitiveValue)
     {
       return isPrimitiveType(Node);
     }
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 
     bool isStandardString(CXXRecordDecl const* record)
     {

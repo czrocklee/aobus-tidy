@@ -40,4 +40,4 @@ The check recognizes discarded results, including explicit casts to `void` and s
 
 This check has no options.
 
-[Check index](../../../../CHECKS.md) · [Test fixture](../../../../test/algorithm/aobus-modernize-use-erase-if.cpp)
+[Check index](../../../../CHECKS.md) · [Test fixtures](../../../../test/algorithm/aobus-modernize-use-erase-if/)

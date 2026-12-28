@@ -1,6 +1,6 @@
 # Getting started
 
-Build the plugin once for the clang-tidy executable that will load it. Then test the installation on a file with a known diagnostic before trying your own project.
+Build the plugin for the clang-tidy executable that will load it, or build the [Windows host](#windows-x64) with the checks linked in. Then test the installation on a file with a known diagnostic before trying your own project.
 
 ## Choose a toolchain
 
@@ -10,7 +10,7 @@ On Linux x86-64, start `nix-shell --pure` in the source directory for the [pinne
 
 - Bazel 9.2.0 and Git. For the CMake alternative, use Ninja and CMake 3.30 or newer instead.
 - A C++26-capable `clang++` and a standard library with `std::ranges::contains`.
-- Matching LLVM and Clang development packages, clang-tidy headers and the clang-tidy executable. The Bazel [plugin rule](https://github.com/czrocklee/aobus-toolchain/blob/4a853c12cd3844f7f7e441f3fb78057635001512/rules/llvm/README.md#linux-and-macos-plugins) requires a release LLVM 23 SDK. Check that `llvm-config --cxxflags` explicitly reports both the exception setting (`-fexceptions` or `-fno-exceptions`) and the libstdc++ ABI (`-D_GLIBCXX_USE_CXX11_ABI=0` or `=1`). CMake accepts LLVM 23 or newer.
+- Matching LLVM and Clang development packages, clang-tidy headers and the clang-tidy executable. The Bazel [plugin rule](https://github.com/czrocklee/aobus-toolchain/blob/2bd8cda3589971f3a6cfbd00854f2c5408bcd064/rules/llvm/README.md#linux-and-macos-plugins) requires a release LLVM 23 SDK. Check that `llvm-config --cxxflags` explicitly reports both the exception setting (`-fexceptions` or `-fno-exceptions`) and the libstdc++ ABI (`-D_GLIBCXX_USE_CXX11_ABI=0` or `=1`). CMake accepts LLVM 23 or newer.
 - For tests, Python 3.9 or newer (standard library only) and C++23 standard library headers with `std::expected`. The Bazel formatting check also needs a matching clang-format.
 
 C++26 is a private build requirement of the plugin. **Keep the language mode of your own code.** For example, the lambda check below needs C++23, but the prefix check works with C++20.
@@ -54,9 +54,36 @@ Keep the SDK directory for as long as you use the plugin. Pass the [macOS flags]
 
 To include the standalone Bazel example in the [full check](../../README.md#check-the-plugin-itself), run `./script/check-bazel.sh` in the same Bash shell.
 
+### Windows x64
+
+The official Windows `clang-tidy.exe` does not export the symbols needed by a plugin. Build `//:host` with MSVC x64, the C++ desktop workload and ATL (CI uses Visual Studio 2026). Install Git for Windows, Python 3.9 or newer and CMake. CMake builds the static compression libraries, not Aobus.
+
+In PowerShell, set `$toolchain` to an [aobus-toolchain](https://github.com/czrocklee/aobus-toolchain) checkout at the commit pinned in [MODULE.bazel](../../MODULE.bazel). From the aobus-tidy root, install Bazel, the official LLVM 23.1.3 SDK, zlib and zstd in an empty directory once:
+
+```powershell
+$native = 'C:\tools\aobus'
+python "$toolchain\script\native-tools.py" windows-x86_64 $native
+```
+
+For each new shell, set `$native` to that absolute directory. Keep the SDK for Clang's builtin headers:
+
+```powershell
+$env:WINDOWS_LLVM_SDK = "$native\llvm"
+$env:LLVM_COMPRESSION_LIBS = "$native\compression"
+& "$native\bazel.exe" build --repo_env=WINDOWS_LLVM_SDK --repo_env=LLVM_COMPRESSION_LIBS //:host //:options
+$tidy = (Resolve-Path '.\bazel-bin\plugin\aobus-tidy.exe').Path
+$options = (Resolve-Path '.\bazel-bin\lint\options.json').Path
+& $tidy '--config={}' '--checks=-*,aobus-*' --list-checks
+& $tidy '--config={}' '--checks=-*,aobus-modernize-lambda-params' test/modernize/aobus-modernize-lambda-params.cpp -- -std=c++23 "-resource-dir=$native\llvm\lib\clang\23"
+```
+
+Expect the [lambda warnings](#reproduce-one-warning). In other examples, replace `clang-tidy --load=...` with the executable alone. To select the shared policy, use `"--config-file=$options"` instead of `--config` and `--checks`. The absolute `$tidy` and `$options` paths remain usable after changing directories.
+
+For the full [Windows check](../../script/windows.py), run `python -B script/windows.py C:\tools\aobus` in PowerShell with permission to create symbolic links (Developer Mode or an elevated shell). It builds the host in a separate C++20 consumer, runs the fixtures and checks each source and header. The Unix `//test:check` suite is not the Windows entry point.
+
 ### CMake
 
-For the standalone CMake alternative, use these commands instead:
+For the standalone Linux and macOS CMake alternative, use these commands instead:
 
 ```sh
 cmake --preset dev

@@ -37,6 +37,12 @@ alias(
 )
 
 alias(
+    name = "host",
+    actual = "//plugin:aobus-tidy",
+    tags = ["manual"],
+)
+
+alias(
     name = "options",
     actual = "//lint:options",
     tags = ["manual"],

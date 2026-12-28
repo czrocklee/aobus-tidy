@@ -97,7 +97,7 @@ namespace clang::tidy::aobus
                                                    (address != nullptr && address->getOpcode() == UO_AddrOf);
                             return argument->isTypeDependent() &&
                                    (!isPointer || index >= function.getNumParams() ||
-                                    !function.getParamDecl(index)->getType()->isVoidPointerType());
+                                    !function.parameters()[index]->getType()->isVoidPointerType());
                           });
     }
   } // namespace

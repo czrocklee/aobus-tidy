@@ -20,6 +20,7 @@ if (( $# )); then
 fi
 
 cd "$(dirname "$0")/.."
+diagnostics=$PWD/example/check-diagnostics.sh
 plain=(--repo_env="CLANG_INCLUDE_DIR=$work/missing")
 flags=()
 if [[ $OSTYPE == darwin* ]]; then
@@ -38,6 +39,7 @@ if (( $# )); then
   cd example
 else
   bazel build "${flags[@]}" "${plain[@]}" //... //:module //:sources //:headers
+  bazel query --repo_env=CLANG_INCLUDE_DIR 'deps(//...)' >/dev/null
   bazel test "${flags[@]}" --nobuild_tests_only //:plugin //test:check
   plugin=$PWD/bazel-bin/plugin/libAobusTidy.so
   if [[ $OSTYPE == darwin* ]]; then
@@ -48,7 +50,7 @@ else
 
   # Keep the consumer's lockfile and Bazel outputs out of the checkout.
   mkdir "$work/example"
-  cp .bazelrc .bazelversion MODULE.bazel.lock example/{BUILD.bazel,MODULE.bazel,.clang-tidy,*.cpp,check-diagnostics.sh} "$work/example/"
+  cp .bazelrc .bazelversion MODULE.bazel.lock example/{BUILD.bazel,MODULE.bazel,.clang-tidy,*.cpp} "$work/example/"
   flags+=(--override_module="aobus_tidy=$PWD")
   cd "$work/example"
 fi
@@ -77,4 +79,4 @@ if ! grep -Fq 'clang-tidy bad.cpp failed: (Exit 1)' "$log"; then
   echo 'Expected the clang-tidy action to exit with status 1' >&2
   exit 1
 fi
-./check-diagnostics.sh "$log"
+"$diagnostics" "$log"

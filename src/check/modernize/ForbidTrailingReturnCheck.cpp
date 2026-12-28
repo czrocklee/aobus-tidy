@@ -19,7 +19,7 @@
 #include <clang/Basic/SourceLocation.h>
 #include <llvm/ADT/STLExtras.h>
 
-using namespace clang::ast_matchers;
+using clang::ast_matchers::MatchFinder;
 
 namespace clang::tidy::aobus
 {
@@ -126,6 +126,7 @@ namespace clang::tidy::aobus
 
   void ForbidTrailingReturnCheck::registerMatchers(MatchFinder* finder)
   {
+    using namespace clang::ast_matchers;
     finder->addMatcher(
       functionDecl(hasTrailingReturn(), unless(isImplicit()), unless(isInstantiated())).bind("func"), this);
   }

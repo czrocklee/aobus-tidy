@@ -461,11 +461,18 @@ namespace clang::tidy::aobus
       return !optToken || optToken->getLocation() != name || (optEnd && optEnd->is(tok::comma));
     }
 
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4100)
+#endif
     AST_MATCHER(VarDecl, spellsTemplateArguments)
     {
       auto const* typeInfo = Node.getTypeSourceInfo();
       return typeInfo != nullptr && !getExplicitTemplateTypeLoc(typeInfo->getTypeLoc()).isNull();
     }
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
   } // namespace
 
   UseCtadCheck::UseCtadCheck(StringRef name, ClangTidyContext* context)

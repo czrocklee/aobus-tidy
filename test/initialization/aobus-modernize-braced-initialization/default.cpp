@@ -969,7 +969,7 @@ void deduction(double const* number)
 // In a template, Clang does not analyze T(x) yet if the value of x depends on a parameter.
 struct Handle
 {
-  explicit Handle(unsigned long size);
+  explicit Handle(std::size_t size);
   explicit Handle(char const* text, void const* owner);
 };
 struct Taking
@@ -991,7 +991,7 @@ template <class T> struct ValueOnly
   // warn: use brace initialization 'Handle{...}'
   Handle size() const { return Handle(sizeof(T)); }
   // warn: use brace initialization 'Handle{...}'
-  Handle widened() const { return Handle(unsigned{sizeof(T) % 8}); }
+  Handle widened() const { return Handle(std::uint32_t{sizeof(T) % 8}); }
   // The size might not fit.
   Shrinking shrinking() const { return Shrinking(sizeof(T)); }
 };

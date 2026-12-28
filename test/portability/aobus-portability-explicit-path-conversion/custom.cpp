@@ -98,14 +98,20 @@ void nativeText(std::filesystem::path const& file, std::string const& text)
   (void)File{file.native()};
   (void)File{file.c_str()};
   (void)File{file.native().c_str()};
-  (void)File{std::string_view{file.native()}};
-  (void)File{std::string{file.native()}};
+  (void)File{std::basic_string_view<File::value_type>{file.native()}};
+  (void)File{File::string_type{file.native()}};
   (void)File{file.native().begin(), file.native().end()};
-  (void)File{std::string{file}};
+  (void)File{File::string_type{file}};
   // warn: construction from narrow text has an ambient encoding; use decode_filename()
   (void)File{text.c_str()};
-  // warn: construction from narrow text has an ambient encoding; use decode_filename()
-  (void)File{file.native() + text};
+  // warn at File: construction from narrow text has an ambient encoding; use decode_filename()
+  (void)File{
+#ifdef _WIN32
+    text + text
+#else
+    file.native() + text
+#endif
+  };
 }
 
 #ifndef _LIBCPP_VERSION // Not implemented there.
@@ -219,11 +225,11 @@ template <class T> void fixedInTemplate(T value, std::string const& text, std::f
   // warn: narrow string conversion
   auto name = input.string();
 }
-void instantiatePaths(std::filesystem::path const& input)
+void instantiatePaths(std::filesystem::path const& input, char const* suffix)
 {
   toText<char>(input);
   toText<wchar_t>(input);
-  toPath(std::string{"a"} + input.c_str());
+  toPath(std::string{"a"} + suffix);
   toPath(std::u8string{});
   convertToPath(std::string(1, 'a'));
   fixedInTemplate(1, "a", input);

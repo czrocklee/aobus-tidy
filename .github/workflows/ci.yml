@@ -52,6 +52,7 @@ jobs:
             actionlint .github/workflows/*.yml
             shellcheck script/*.sh example/*.sh
             buildifier -mode=check -lint=warn -r .
+            bazel mod graph >/dev/null
             ruff format --check --target-version py39 script
             ruff check --target-version py39 script
             mypy --strict script/*.py script/fuzz/*.py
@@ -84,7 +85,7 @@ jobs:
           fi
           SH
 
-      - name: Compare the CTest and Bazel fixture lists
+      - name: Compare the CTest, Bazel and standalone fixture lists
         if: matrix.build == 'Bazel'
         run: |
           nix-shell --pure --run '
@@ -92,9 +93,13 @@ jobs:
             cmake --preset dev
             ctest --preset dev --show-only=json-v1 > build/ctest.json
             bazel query "tests(//test:fixtures)" | LC_ALL=C sort > build/bazel.tests
+            bazel build //test:standalone
           '
           jq -r '.tests[].name | "//test:" + .' build/ctest.json | LC_ALL=C sort > build/ctest.tests
           diff -u build/ctest.tests build/bazel.tests
+          echo '//test:lint-policy' | LC_ALL=C sort build/bazel.tests - > build/expected.tests
+          jq -r 'keys[] | "//test:" + .' bazel-bin/test/standalone.json > build/standalone.tests
+          diff -u build/expected.tests build/standalone.tests
 
       - name: Check the Bazel plugin, fixtures, formatting, self-lint and C++20 consumer
         if: matrix.build == 'Bazel'
@@ -128,7 +133,7 @@ jobs:
             @aobus_tidy//:module @aobus_tidy//:sources @aobus_tidy//:headers
           SH
 
-  bazel-macos:
+  bazel-native:
     name: ${{ matrix.target }} / Bazel
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
@@ -140,6 +145,8 @@ jobs:
             runner: macos-15-intel
           - target: macos-arm64
             runner: macos-15
+          - target: windows-x86_64
+            runner: windows-2025-vs2026
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -147,19 +154,25 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: czrocklee/aobus-toolchain
-          ref: 4a853c12cd3844f7f7e441f3fb78057635001512
+          ref: 2bd8cda3589971f3a6cfbd00854f2c5408bcd064
           path: build/toolchain
           persist-credentials: false
           sparse-checkout: script
-      - name: Verify the native host and install pinned Bazel and LLVM
+      - name: Verify toolchain pins
+        shell: bash
         run: |
           commit=$(git -C build/toolchain rev-parse HEAD)
           for module in MODULE.bazel example/MODULE.bazel; do
             grep -Fq "commit = \"$commit\"" "$module"
           done
-          cmp .bazelversion build/toolchain/.bazelversion
-          python3 build/toolchain/script/native-tools.py ${{ matrix.target }} "$RUNNER_TEMP/native"
+          git -C build/toolchain show HEAD:.bazelversion | cmp .bazelversion -
+      - name: Verify the native host and install pinned Bazel and LLVM
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} build/toolchain/script/native-tools.py ${{ matrix.target }} "${{ runner.temp }}/native"
+      - name: Check the static host, fixtures, self-lint and standalone C++20 consumer
+        if: runner.os == 'Windows'
+        run: python -B script/windows.py "${{ runner.temp }}/native"
       - name: Check the plugin, full Bazel suite and standalone C++20 consumer
+        if: runner.os == 'macOS'
         run: |
           export PATH="$RUNNER_TEMP/native/llvm/bin:$RUNNER_TEMP/native:/usr/bin:/bin:/usr/sbin:/sbin"
           export CLANG_INCLUDE_DIR="$RUNNER_TEMP/native/llvm/include"

@@ -32,7 +32,7 @@
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/ADT/StringExtras.h>
 
-using namespace clang::ast_matchers;
+using clang::ast_matchers::MatchFinder;
 
 namespace clang::tidy::aobus
 {
@@ -352,6 +352,8 @@ namespace clang::tidy::aobus
 
   void ExplicitPathConversionCheck::registerMatchers(MatchFinder* finder)
   {
+    using namespace clang::ast_matchers;
+
     auto const path = cxxRecordDecl(hasName("::std::filesystem::path"));
     // A template that depends on the text type serves other types too. What does not depend on it is also in the
     // template itself.

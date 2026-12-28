@@ -24,7 +24,7 @@
 
 #include <string>
 
-using namespace clang::ast_matchers;
+using clang::ast_matchers::MatchFinder;
 
 namespace clang::tidy::aobus
 {
@@ -69,6 +69,7 @@ namespace clang::tidy::aobus
 
   void NodiscardUsageCheck::registerMatchers(MatchFinder* finder)
   {
+    using namespace clang::ast_matchers;
     auto const annotated = mapAnyOf(functionDecl, cxxRecordDecl).with(hasAttr(attr::WarnUnusedResult));
     finder->addMatcher(traverse(TK_IgnoreUnlessSpelledInSource, annotated.bind("decl")), this);
 

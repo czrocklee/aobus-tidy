@@ -27,12 +27,19 @@ namespace clang::tidy::aobus
 {
   namespace
   {
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4100)
+#endif
     AST_MATCHER(LambdaExpr, hasEmptyParameterList)
     {
       auto const* call = Node.getCallOperator();
       return Node.hasExplicitParameters() && call->getNumParams() == 0 && !call->isVariadic() &&
              !call->getTrailingRequiresClause();
     }
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 
     // Behind (), an attribute applies to the function type. Without (), it applies to the call operator.
     // Clang can ignore the first form, so only the tokens show it. A macro can expand to an attribute.

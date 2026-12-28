@@ -3,6 +3,7 @@
 #include "../c-api.h"
 
 #include <cstdio>
+#include <type_traits>
 
 #define SEND send_message
 
@@ -87,7 +88,8 @@ namespace imported
 long choose_size(char const*, unsigned long = 0);
 namespace imported
 {
-  static_assert(sizeof(choose_size("a")) == sizeof(int) && sizeof(::choose_size("a")) == sizeof(long));
+  static_assert(std::is_same_v<decltype(choose_size("a")), int>);
+  static_assert(std::is_same_v<decltype(::choose_size("a")), long>);
   int choose(int value)
   {
     // warn: external C library function 'choose_size' must use global qualification '::choose_size'

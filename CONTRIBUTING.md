@@ -14,7 +14,7 @@ Start with `test/<feature>/<check-name>.cpp` or `.h`. Add a positive example and
 
 - Put `// warn: required message fragment` on the target line or immediately above it. Use one warning per line. Distinguish the intended advice from a wrong recommendation, such as `any_of` versus `none_of`. A final `$` matches the end of the message.
 - Use `// warn at token: fragment` to require the column of the first `token` on the target line.
-- Both macOS architectures run the same cases with libc++. Guard what only one standard library accepts, for example with `#ifndef _LIBCPP_VERSION`.
+- Both macOS architectures use libc++; Windows uses the MSVC standard library. Guard expressions that only one library accepts. The runner reads warning markers even in inactive preprocessor branches.
 
 When a check needs more inputs, move its single file to `test/<feature>/<check-name>/default.cpp` or `default.h`. [CTest](test/CMakeLists.txt) and [Bazel](test/fixtures.bzl) discover these sibling files:
 
@@ -49,7 +49,7 @@ Keep checks diagnostic-only. A design concern need not have a drop-in fix. When 
 
 ## Verify a change
 
-On Linux x86-64, enter `nix-shell --pure` at the repository root. On [macOS](doc/manual/getting-started.md#macos), run `source script/macos.sh` in Bash and add `"${macos_flags[@]}"` after `run` or `test`. Keep `--host_compilation_mode=fastbuild` in [the project configuration](.bazelrc). The fixtures and fuzzers load the execution-configured plugin, and optimization can hide crashes.
+On Windows x64, run the [static host checks](doc/manual/getting-started.md#windows-x64). On Linux x86-64, enter `nix-shell --pure` at the repository root. On [macOS](doc/manual/getting-started.md#macos), run `source script/macos.sh` in Bash and add `"${macos_flags[@]}"` after `run` or `test`. Keep `--host_compilation_mode=fastbuild` in [the project configuration](.bazelrc). The fixtures and fuzzers load the execution-configured plugin, and optimization can hide crashes.
 
 ```sh
 bazel run //plugin:format               # rewrites plugin and example C++ files
@@ -74,7 +74,7 @@ With `bazel run`, inspect failures in the directory printed by the fuzzer. With 
 
 The fuzzer writes random programs, applies the advice they get and compiles them again. For `ctad`, the variable must keep its type. For `local-style` and `braces`, the same constructor must be selected, temporaries must end at the same time, and no member may become unset. For `forward`, the header must still compile, and Clang must generate the same LLVM IR for each function and variable that both versions define, including those of a second header and functions that return the layout of the class. Bazel supplies the same host, plugin and include paths as the fixtures. Each run prints its seed; pass it after `--` with `--seed` to repeat the run. Use `--plugin /absolute/path/to/library.so` to check a different build against that host. Add wrong advice to the fixture before fixing it. No findings only means that the [generators](script/fuzz/) did not write a failing program, so extend them with the constructs that a change handles. `--unreported 5` prints programs that the advice would also fit.
 
-For changes to the SDK or consumer example, run the [Bazel and CMake checks](README.md#check-the-plugin-itself) against your working tree. The [Bazel consumer](example/MODULE.bazel) builds the plugin again in the execution configuration. When updating the toolchain, use the same tested `main` commit in both modules and the macOS CI checkout. Regenerate `MODULE.bazel.lock` with `bazel build --lockfile_mode=update //:plugin`.
+For changes to the SDK or consumer example, run the [Bazel and CMake checks](README.md#check-the-plugin-itself) against your working tree. The [Bazel consumer](example/MODULE.bazel) builds the plugin again in the execution configuration. When updating the toolchain, use the same tested `main` commit in both modules and the native CI checkout. Run `bazel mod graph --lockfile_mode=update` to refresh `MODULE.bazel.lock`, including extensions the native binary does not use.
 
 Bazel self-lint (`//lint`) and the STRICT fixtures use `//lint:self_options`, which adds an MIT license requirement to the [shared options](options.bzl). `//test:lint-policy` checks that only self-lint rejects the MIT-0 fixture. Standalone CMake uses [.clang-tidy](.clang-tidy) as a reference. Its regexes also accept macros such as `DEBUGCHOICE` and headers such as `errnoXh`; the toolchain matches `DEBUG_` and `errno.h` more narrowly. Test policy changes with both builds. Keep the four-check consumer policy in [example/.clang-tidy](example/.clang-tidy) and fixture options in `test/`.
 
@@ -82,7 +82,9 @@ Bazel self-lint (`//lint`) and the STRICT fixtures use `//lint:self_options`, wh
 
 [GitHub Actions](https://github.com/czrocklee/aobus-tidy/actions/workflows/ci.yml) checks pull requests, pushes to `main` and manual runs. Linux x86-64, macOS Intel and macOS ARM64 run `./script/check-bazel.sh` for the full Bazel suite and standalone example. Both macOS jobs use native LLVM 23.1.7 and Xcode for Bazel. Linux and macOS ARM64 also run `cmake --preset dev && cmake --build --preset check` and `./example/smoke.sh` with Nix LLVM 23.1.3.
 
-Only Linux creates a temporary archive with `git archive HEAD`. CI tests both [archive consumers](README.md#try-a-pinned-source-archive) and uses `http_archive` to build the three source targets with `rules_cc` as the only dependency. Linux also compares the CTest and Bazel fixture lists and checks Python, shell, workflow and Bazel files.
+Windows x64 uses [the static host driver](script/windows.py) with MSVC and LLVM 23.1.3. `//test:standalone` exports the same driver arguments as `//test:fixtures` and `//test:lint-policy` for execution outside Unix runfiles. In scenarios, prefix individual lines with `windows: ` or `posix: ` only when the filesystem requires different inputs or expectations. Keep each case active on both platforms.
+
+Only Linux creates a temporary archive with `git archive HEAD`. CI tests both [archive consumers](README.md#try-a-pinned-source-archive) and uses `http_archive` to build the three source targets with `rules_cc` as the only dependency. Linux also compares the CTest, Bazel and standalone fixture lists and checks Python, shell, workflow and Bazel files.
 
 When updating [the Nix pin](shell.nix), change the revision and its unpacked SHA-256 together. Verify the selected compiler, headers, formatter and clang-tidy host come from the intended toolchain. Include the results for each platform actually tested in the pull request. Call out any changes to check names, options, defaults, language requirements or diagnostic behavior.
 

@@ -37,10 +37,7 @@ namespace clang::tidy::aobus
   {
     std::string pathKey(llvm::StringRef name)
     {
-      auto path = PathBuffer{name};
-#ifdef _WIN32
-      std::ranges::replace(path, '\\', '/');
-#endif
+      auto path = PathBuffer{llvm::sys::path::convert_to_slash(name)};
       std::ignore = llvm::sys::path::remove_dots(path, true, llvm::sys::path::Style::posix);
 #ifdef _WIN32
       return path.str().lower();
@@ -98,8 +95,9 @@ namespace clang::tidy::aobus
                                                llvm::StringRef key,
                                                llvm::json::Value const& value)
     {
-      if (key.empty() || llvm::StringRef{source}.contains('\0') || llvm::sys::path::has_root_path(key) || key == ".." ||
-          key.starts_with("../"))
+      // Folding '..' can erase a drive prefix (C:/../a.h) or expose one (dir/../C:/a.h).
+      if (key.empty() || llvm::StringRef{source}.contains('\0') || llvm::sys::path::has_root_path(source) ||
+          llvm::sys::path::has_root_path(key) || key == ".." || key.starts_with("../"))
       {
         return invalid("path '{0}' is not relative to a root", source);
       }

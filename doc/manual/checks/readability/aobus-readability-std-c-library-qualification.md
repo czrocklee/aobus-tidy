@@ -36,6 +36,8 @@ The check uses [Clang's C and C++ library indexes with a few exceptions](../../.
 - `aligned_alloc` and `timespec_get` need C++17.
 - `c8rtomb` and `mbrtoc8` need C++20.
 
+MSVC's `<cstdlib>` and `<cuchar>` do not provide `std::aligned_alloc`, `std::c8rtomb` or `std::mbrtoc8`. On MSVC targets, the check recommends these names only when it can verify that the qualified call selects the same function.
+
 The [global C API check](aobus-readability-c-api-global-qualification.md) never requests `::` for a recognized name, even when the language mode or `CheckedFunctions` excludes it here.
 
 ## When the check stays silent

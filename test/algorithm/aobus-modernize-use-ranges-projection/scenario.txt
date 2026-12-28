@@ -1,0 +1,51 @@
+# SPDX-License-Identifier: MIT
+
+=== global_pack_can_shift_an_aligned_base
+flags: --target=i686-unknown-linux-gnu -fpack-struct=1
+--- main.cpp
+namespace std::ranges {
+struct AnyOf {
+  template<class R, class P> bool operator()(R&, P) const { return true; }
+};
+inline constexpr AnyOf any_of{};
+}
+
+struct Prefix { char lead; };
+#pragma pack(push, 8)
+struct Base { char tag; int value; };
+struct Explicit : Prefix, Base {};
+#pragma pack(pop)
+struct alignas(int) Shifted : Prefix, Base {};
+
+void check(Shifted (&rows)[2], Explicit (&aligned)[2]) {
+  (void)std::ranges::any_of(rows, [](Shifted const& row) { return row.value; });
+  // warn: use a member pointer as the predicate
+  (void)std::ranges::any_of(rows, [](Shifted const& row) { return row.tag; });
+  // warn: use a member pointer as the predicate
+  (void)std::ranges::any_of(aligned, [](Explicit const& row) { return row.value; });
+}
+
+=== microsoft_pack_above_pointer_width_leaves_global_pack_in_effect
+flags: --target=i686-pc-windows-msvc -fpack-struct=2
+--- main.cpp
+namespace std::ranges {
+struct AnyOf {
+  template<class R, class P> bool operator()(R&, P) const { return true; }
+};
+inline constexpr AnyOf any_of{};
+}
+
+struct Prefix { char lead; };
+#pragma pack(push, 4)
+struct Base { int value; };
+struct Explicit : Prefix, Base {};
+#pragma pack(pop)
+#pragma pack(push, 8)
+struct alignas(int) Shifted : Prefix, Base {};
+#pragma pack(pop)
+
+void check(Shifted (&rows)[2], Explicit (&aligned)[2]) {
+  (void)std::ranges::any_of(rows, [](Shifted const& row) { return row.value; });
+  // warn: use a member pointer as the predicate
+  (void)std::ranges::any_of(aligned, [](Explicit const& row) { return row.value; });
+}

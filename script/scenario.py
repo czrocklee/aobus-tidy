@@ -12,10 +12,14 @@ level and a fragment of its text. Only an `error: ` makes clang-tidy fail. The
 markers apply in either case. `unterminated:` names a file without a final newline,
 and `newline: cr` ends the lines of every file as in classic Mac OS. `first:` expects
 a message at the first line of the main file, which a marker would change. `@DIR@`
-stands for the directory of the case in flags, options, files and environment values.
+stands for the directory of the case in flags, options, files, environment values
+and `invalid:` messages.
+Prefix individual lines with `windows: ` or `posix: ` when the filesystem interprets
+paths differently. `@DRIVE@` in an environment value is the temporary drive, e.g. C:.
 `env: NAME=value` sets a variable for clang-tidy; `env: NAME` unsets it.
 `header-extensions:` sets clang-tidy's global HeaderFileExtensions with a JSON array.
 `system-headers: true` passes `--system-headers` to the host.
+`vfsoverlay:` names a case file to pass to clang-tidy as a virtual filesystem.
 `@NUL@` in an option value becomes a NUL character after `@DIR@` substitution.
 `checks:` overrides the check named by the parent directory and is required in
 c-input.txt. The markers then see each message with its check name, as in
@@ -35,7 +39,7 @@ from pathlib import Path
 
 # Bazel's isolated Python omits the script directory from the import path.
 sys.path.insert(0, str(Path(__file__).absolute().parent))
-from verify import WARNING, Marker, expected_warnings
+from verify import WARNING, Marker, config_json, expected_warnings, host_command
 
 SETTINGS = {
     "flags",
@@ -52,6 +56,7 @@ SETTINGS = {
     "checks",
     "header-extensions",
     "system-headers",
+    "vfsoverlay",
     "first",
 }
 
@@ -74,7 +79,12 @@ def parse(source: Path) -> list[Case]:
         if line.startswith("=== "):
             cases.append(Case(line[4:].strip(), number))
             current = None
-        elif line.startswith("--- ") and cases:
+            continue
+        if cases and line.startswith(("windows: ", "posix: ")):
+            platform, _, line = line.partition(": ")
+            if (platform == "windows") != (os.name == "nt"):
+                continue
+        if line.startswith("--- ") and cases:
             current = cases[-1].files.setdefault(line[4:].strip(), [])
         elif current is not None:
             current.append(line)
@@ -102,9 +112,14 @@ def write(case: Case, root: Path) -> Path:
         # Path.write_text() can keep the line endings only since Python 3.10.
         path.write_bytes(text.replace("@DIR@", root.as_posix()).encode("utf-8"))
     for link in case.settings.get("link", []):
-        name, _, target = link.partition(" -> ")
-        (root / name).parent.mkdir(parents=True, exist_ok=True)
-        (root / name).symlink_to(target)
+        name, _, value = link.partition(" -> ")
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # Windows preserves '/' in relative symlink targets, breaking traversal.
+        target = Path(value)
+        path.symlink_to(target, target_is_directory=(path.parent / target).is_dir())
+        if not path.exists():
+            sys.exit(f"{case.name}: broken link: {path} -> {target}")
     main = case.get("main", "main.h" if "main.h" in case.files else "main.cpp")
     return root / main
 
@@ -115,10 +130,11 @@ def tidy_run(
     settings: dict[str, object] = {"Checks": checks, "CheckOptions": options}
     if "header-extensions" in case.settings:
         settings["HeaderFileExtensions"] = json.loads(case.get("header-extensions"))
-    config = json.dumps(settings)
-    command = [
-        tidy,
-        f"--load={plugin}",
+    config = config_json(settings)
+    command = host.copy()
+    if overlay := case.get("vfsoverlay"):
+        command.append(f"--vfsoverlay={root / overlay}")
+    command += [
         "--use-color=false",
         "--quiet",
         f"--config={config}",
@@ -138,11 +154,18 @@ def tidy_run(
     for entry in case.settings.get("env", []):
         name, separator, value = entry.partition("=")
         if separator:
-            env[name] = value.replace("@DIR@", root.as_posix())
+            env[name] = value.replace("@DIR@", root.as_posix()).replace(
+                "@DRIVE@", root.drive
+            )
         else:
             env.pop(name, None)
     result = subprocess.run(
-        command, check=False, text=True, capture_output=True, timeout=120, env=env
+        command,
+        check=False,
+        encoding="utf-8",
+        capture_output=True,
+        timeout=120,
+        env=env,
     )
     return result.returncode, result.stdout + result.stderr
 
@@ -171,7 +194,7 @@ def check(case: Case) -> list[str]:
         code, output = tidy_run(case, root, main, f"-*,{checks or alias}", options)
         lines = output.splitlines()
         problems = []
-        if invalid := case.get("invalid"):
+        if invalid := case.get("invalid").replace("@DIR@", root.as_posix()):
             found = [line for line in lines if "[clang-tidy-config]" in line]
             lines = [line for line in lines if line not in found]
             level, _, text = invalid.partition(": ")
@@ -273,6 +296,7 @@ def check_forward(case: Case, root: Path, main: Path) -> list[str]:
 
 
 tidy, plugin, cases_file, *includes = sys.argv[1:]
+host = host_command(tidy, plugin)
 alias = Path(cases_file).parent.name
 all_cases = parse(Path(cases_file))
 with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 1)) as pool:

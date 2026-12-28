@@ -3,6 +3,7 @@
 // option: RaiiSuffixes=Lease;Permit
 // option: AllowedNodiscardTypes=pool::Status;::pool::Reply
 
+#include <array>
 #include <memory>
 #include <queue>
 #include <ranges>
@@ -259,7 +260,9 @@ struct EmptyArrayLease
   EmptyArrayLease(EmptyArrayLease const&) = delete;
   std::tuple<int, std::array<std::unique_ptr<int>, 0>> empty;
 };
+#ifndef _MSVC_STL_VERSION
 static_assert(std::is_trivially_destructible_v<EmptyArrayLease>);
+#endif
 template <class T> struct EmptyArraysLease
 {
   EmptyArraysLease(EmptyArraysLease const&) = delete;

@@ -37,11 +37,18 @@ namespace clang::tidy::aobus
 {
   namespace
   {
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4100)
+#endif
     // NOLINTNEXTLINE(readability-identifier-naming) -- AST_MATCHER_P uses one name for a parameter and a private field.
     AST_MATCHER_P(QualType, isManagedType, ArrayRef<StringRef>, names)
     {
       return !function_naming::matchedTypeName(Node.getNonReferenceType(), names).empty();
     }
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 
     // Returns the type that a standard factory creates, although its declared result depends on the arguments.
     ClassTemplateDecl const* createdPointer(FunctionDecl const& function)

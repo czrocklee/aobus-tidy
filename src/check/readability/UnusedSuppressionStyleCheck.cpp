@@ -22,12 +22,16 @@
 #include <clang/Basic/LLVM.h>
 #include <clang/Basic/SourceLocation.h>
 
-using namespace clang::ast_matchers;
+using clang::ast_matchers::MatchFinder;
 
 namespace clang::tidy::aobus
 {
   namespace
   {
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4100)
+#endif
     AST_MATCHER(Stmt, isStatementParent)
     {
       return isa<IfStmt,
@@ -40,6 +44,9 @@ namespace clang::tidy::aobus
                  LabelStmt,
                  AttributedStmt>(Node);
     }
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 
     bool isMarkedUnused(ValueDecl const& decl)
     {
@@ -90,6 +97,7 @@ namespace clang::tidy::aobus
 
   void UnusedSuppressionStyleCheck::registerMatchers(MatchFinder* finder)
   {
+    using namespace clang::ast_matchers;
     auto const voidCast =
       mapAnyOf(cStyleCastExpr, cxxStaticCastExpr, cxxFunctionalCastExpr).with(hasType(voidType())).bind("cast");
     // Match the reference directly so that std::ignore = read(value) remains valid.

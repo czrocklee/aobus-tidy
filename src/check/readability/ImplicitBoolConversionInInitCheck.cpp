@@ -29,7 +29,7 @@
 
 #include <array>
 
-using namespace clang::ast_matchers;
+using clang::ast_matchers::MatchFinder;
 
 namespace clang::tidy::aobus
 {
@@ -117,6 +117,7 @@ namespace clang::tidy::aobus
 
   void ImplicitBoolConversionInInitCheck::registerMatchers(MatchFinder* finder)
   {
+    using namespace clang::ast_matchers;
     auto const declaration = declStmt(hasSingleDecl(varDecl(unless(decompositionDecl())).bind("initVar")));
     auto const reference = declRefExpr(to(varDecl(equalsBoundNode("initVar")))).bind("bareVar");
     finder->addMatcher(

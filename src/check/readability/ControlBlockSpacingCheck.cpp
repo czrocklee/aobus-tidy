@@ -137,10 +137,17 @@ namespace clang::tidy::aobus
       }
     }
 
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4100)
+#endif
     AST_MATCHER(Stmt, isControlStatement)
     {
       return !controlName(Node).empty();
     }
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 
     bool isControlParent(DynTypedNode const& parent)
     {

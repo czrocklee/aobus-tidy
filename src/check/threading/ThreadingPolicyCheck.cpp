@@ -17,6 +17,7 @@
 #include <clang-tidy/ClangTidyOptions.h>
 #include <clang-tidy/utils/OptionsUtils.h>
 #include <clang/AST/ASTContext.h>
+#include <clang/AST/ASTTypeTraits.h>
 #include <clang/AST/Decl.h>
 #include <clang/AST/DeclBase.h>
 #include <clang/AST/DeclCXX.h>
@@ -38,6 +39,7 @@
 #include <clang/Basic/SourceLocation.h>
 #include <clang/Basic/SourceManager.h>
 #include <llvm/ADT/ArrayRef.h>
+#include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/EquivalenceClasses.h>
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/STLFunctionalExtras.h>
@@ -49,7 +51,7 @@
 #include <cstddef>
 #include <optional>
 
-using namespace clang::ast_matchers;
+using clang::ast_matchers::MatchFinder;
 
 namespace clang::tidy::aobus
 {
@@ -116,10 +118,18 @@ namespace clang::tidy::aobus
       return ThreadFinder{context}.isRelated(type);
     }
 
+#ifdef _MSC_VER
+// AST_MATCHER supplies a Builder parameter even when the matcher binds no nodes.
+#pragma warning(push)
+#pragma warning(disable : 4100)
+#endif
     AST_MATCHER(ValueDecl, isThreadOwner)
     {
       return !Node.getType().isNull() && containsThread(Node.getType(), Finder->getASTContext());
     }
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 
     QualType stopTokenType(ASTContext const& context)
     {
@@ -164,25 +174,18 @@ namespace clang::tidy::aobus
       return llvm::map_to_vector<4>(types, [&](QualType type) { return decayedType(type, context); });
     }
 
-    // The types that a thread stores for the arguments.
-    SmallVector<QualType, 4> decayedTypes(ArrayRef<Expr const*> arguments, ASTContext const& context)
+    bool isDependentFunctionAddress(Expr const* expression)
     {
-      return llvm::map_to_vector<4>(arguments,
-                                    [&](Expr const* argument)
-                                    {
-                                      // Only a function that is not overloaded has an address without a target type. No
-                                      // other argument fits it.
-                                      if (auto const* address = dyn_cast<UnaryOperator>(argument->IgnoreParens());
-                                          address != nullptr && address->getOpcode() == UO_AddrOf &&
-                                          isa<DependentScopeDeclRefExpr>(address->getSubExpr()->IgnoreParens()))
-                                      {
-                                        return QualType{context.VoidPtrTy};
-                                      }
+      if (auto const* address = dyn_cast<UnaryOperator>(expression); address != nullptr)
+      {
+        return address->getOpcode() == UO_AddrOf &&
+               isa<DependentScopeDeclRefExpr>(address->getSubExpr()->IgnoreParens());
+      }
 
-                                      // In a template, a list of arguments has no type.
-                                      return argument->getType().isNull() ? QualType{context.DependentTy}
-                                                                          : decayedType(argument->getType(), context);
-                                    });
+      // Even a binary operator& in scope can make Clang represent &T::run as a call.
+      auto const* call = dyn_cast<CXXOperatorCallExpr>(expression);
+      return call != nullptr && call->getOperator() == OO_Amp && call->getNumArgs() == 1 &&
+             isa<DependentScopeDeclRefExpr>(call->getArg(0)->IgnoreParens());
     }
 
     // Whether the function can also be called with a stop_token in front of its arguments.
@@ -227,7 +230,7 @@ namespace clang::tidy::aobus
 
       if (record == nullptr)
       {
-        // A pointer refers to a single function, which cannot take another argument.
+        // Only a variadic function pointer can accept an extra argument.
         auto const* function =
           callable->isPointerType() ? callable->getPointeeType()->getAs<FunctionProtoType>() : nullptr;
         return function != nullptr
@@ -288,8 +291,8 @@ namespace clang::tidy::aobus
     class ExchangeVisitor final : public RecursiveASTVisitor<ExchangeVisitor>
     {
     public:
-      explicit ExchangeVisitor(ASTContext const& context)
-        : _context{context}
+      ExchangeVisitor(ASTContext const& context, llvm::DenseMap<SourceLocation, bool> const& fixedAddresses)
+        : _context{context}, _fixedAddresses{fixedAddresses}
       {
       }
 
@@ -370,7 +373,7 @@ namespace clang::tidy::aobus
         auto const* object = objectOfCall(*call);
 
         if (object != nullptr && containsThreadArgument(object->getType(), _context) &&
-            canAnyTakeStopToken(decayedTypes(arguments, _context), _context))
+            canAnyTakeStopToken(argumentTypes(arguments), _context))
         {
           fix(object);
         }
@@ -586,6 +589,25 @@ namespace clang::tidy::aobus
         llvm::for_each(values, [this](Expr const* value) { fix(value); });
       }
 
+      // The types that a thread stores for the arguments.
+      SmallVector<QualType, 4> argumentTypes(ArrayRef<Expr const*> arguments) const
+      {
+        auto const storedType = [this](Expr const* argument)
+        {
+          // A fixed-arity function cannot take another argument. Its type still matters as a callback argument.
+          if (auto const* written = argument->IgnoreParens();
+              isDependentFunctionAddress(written) && _fixedAddresses.lookup(written->getExprLoc()))
+          {
+            return QualType{_context.getPointerType(_context.DependentTy)};
+          }
+
+          // In a template, a list of arguments has no type.
+          auto const type = argument->getType();
+          return type.isNull() ? QualType{_context.DependentTy} : decayedType(type, _context);
+        };
+        return llvm::map_to_vector<4>(arguments, storedType);
+      }
+
       // Whether the value has a thread that can pass a stop_token. Only the type of the object, if it is known, tells
       // what a list of arguments in a template creates.
       bool isThreadWithStopToken(Expr const& value, QualType type = {}) const
@@ -611,7 +633,7 @@ namespace clang::tidy::aobus
           arguments = parens->exprs();
         }
 
-        auto const types = decayedTypes(arguments, _context);
+        auto const types = argumentTypes(arguments);
 
         // Only the first argument of std::thread is the callable.
         if (auto const* record = type.isNull() ? nullptr : type->getAsCXXRecordDecl();
@@ -704,6 +726,7 @@ namespace clang::tidy::aobus
       }
 
       ASTContext const& _context;
+      llvm::DenseMap<SourceLocation, bool> const& _fixedAddresses;
       llvm::EquivalenceClasses<VarDecl const*> _connections;
     };
 
@@ -822,11 +845,23 @@ namespace clang::tidy::aobus
 
   void ThreadingPolicyCheck::registerMatchers(MatchFinder* finder)
   {
+    using namespace clang::ast_matchers;
+
     if (getLangOpts().CPlusPlus20 && std::ranges::contains(_rules, "Jthread"))
     {
       auto const isInMain = hasAncestor(functionDecl(isDefinition(), isMain()));
       finder->addMatcher(varDecl(isThreadOwner(), unless(isInMain)).bind("threadDecl"), this);
       finder->addMatcher(fieldDecl(isThreadOwner(), unless(isInMain)).bind("threadDecl"), this);
+
+      // Only an instantiation can show what &T::run denotes, including a hidden friend operator&.
+      auto const builtin =
+        unaryOperator(hasOperatorName("&"), unless(isTypeDependent()), unless(isExpansionInSystemHeader()));
+      auto const overloaded = cxxOperatorCallExpr(hasOverloadedOperatorName("&"),
+                                                  argumentCountIs(1),
+                                                  callee(functionDecl()),
+                                                  unless(isExpansionInSystemHeader()));
+      finder->addMatcher(traverse(TK_AsIs, builtin.bind("address")), this);
+      finder->addMatcher(traverse(TK_AsIs, overloaded.bind("address")), this);
     }
 
     if (isScopedLockEnabled())
@@ -873,6 +908,25 @@ namespace clang::tidy::aobus
       return decl != nullptr && isUserFileLocation(decl->getLocation(), *result.SourceManager) &&
              (parameter == nullptr || !isInFunctionType(*parameter)) && !isInstantiatedDeclaration(*decl);
     };
+
+    if (auto const* address = result.Nodes.getNodeAs<Expr>("address"); address != nullptr)
+    {
+      auto const* builtin = dyn_cast<UnaryOperator>(address);
+      auto const* function =
+        builtin != nullptr ? builtin->getSubExpr()->getType()->getAs<FunctionProtoType>() : nullptr;
+
+      // Require at least one resolved address. A single contrary instantiation vetoes the suggestion.
+      if (function != nullptr && !function->isVariadic())
+      {
+        _fixedAddresses.try_emplace(address->getExprLoc(), true);
+      }
+      else
+      {
+        _fixedAddresses[address->getExprLoc()] = false;
+      }
+
+      return;
+    }
 
     if (auto const* threadDecl = result.Nodes.getNodeAs<DeclaratorDecl>("threadDecl"); inSource(threadDecl))
     {
@@ -923,7 +977,7 @@ namespace clang::tidy::aobus
         if (!optExchanges || function != current)
         {
           current = function;
-          optExchanges.emplace(function->getASTContext());
+          optExchanges.emplace(function->getASTContext(), _fixedAddresses);
           // RecursiveASTVisitor takes mutable nodes; this visitor only inspects them.
           // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
           optExchanges->TraverseDecl(const_cast<FunctionDecl*>(function));
@@ -942,5 +996,6 @@ namespace clang::tidy::aobus
     }
 
     _threads.clear();
+    _fixedAddresses.clear();
   }
 } // namespace clang::tidy::aobus

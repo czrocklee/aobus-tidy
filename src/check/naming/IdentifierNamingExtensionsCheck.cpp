@@ -65,6 +65,10 @@ namespace clang::tidy::aobus
                : "class data member '%0' should be _camelCase after the underscore";
     }
 
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4100)
+#endif
     AST_MATCHER(CXXRecordDecl, hasFieldViolation)
     {
       auto const& sm = Finder->getASTContext().getSourceManager();
@@ -73,6 +77,9 @@ namespace clang::tidy::aobus
                           [&](FieldDecl const* field)
                           { return !fieldDiagnostic(*field, Node.isStruct(), sm).empty(); });
     }
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
   } // namespace
 
   void IdentifierNamingExtensionsCheck::registerMatchers(MatchFinder* finder)

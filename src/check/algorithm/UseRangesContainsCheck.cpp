@@ -22,12 +22,14 @@
 
 #include <vector>
 
-using namespace clang::ast_matchers;
+using clang::ast_matchers::BoundNodes;
+using clang::ast_matchers::MatchFinder;
 
 namespace clang::tidy::aobus
 {
   void UseRangesContainsCheck::registerMatchers(MatchFinder* finder)
   {
+    using namespace clang::ast_matchers;
     // The range overload takes (range, value, projection); the iterator overload has four parameters.
     auto const rangeCall = allOf(hasOverloadedOperatorName("()"), callee(cxxMethodDecl(parameterCountIs(3))));
     auto const find = cxxOperatorCallExpr(rangeCall,

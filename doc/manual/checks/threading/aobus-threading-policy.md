@@ -61,11 +61,12 @@ Memory-mapped I/O can require volatile accesses. Follow the device specification
 
 ## When the check stays silent
 
-All three rules skip macro-generated declarations and declarations in system headers. They do not infer violations solely from template instantiations.
+All three rules skip macro-generated declarations and declarations in system headers. They report on the original declarations, not on each template instantiation.
 
 - **Jthread** skips a local or parameter whose type an interface fixes. Examples include receiving an existing thread through a function pointer or `std::function`, passing or returning it, or exchanging ownership with a fixed object through a move, `swap` or an address. The check follows elements, iterators and pointers and recognizes explicit `std::get<std::thread>`. Fields and globals can still receive design warnings even if changing them requires changing other code.
 - If `pool[0]` calls a user-defined `operator[]` returning `std::thread&`, `worker.swap(pool[0])` cannot use a `std::jthread` while that interface stays the same. The check does not assume that a user-defined operator would change with its caller. A local `std::vector<std::thread>` and a worker that swaps with one of its elements, on the other hand, can change together.
 - For a local thread the check skips a callable that can accept the extra token or for which it cannot decide. It consults `std::is_invocable` when possible and inspects parameters in templates. An ordinary `std::bind` result ignores unused extra arguments, so it can still trigger a warning; custom placeholders or nested bind expressions can change that decision.
+- For a callable such as `&T::run`, the check requires at least one resolved instantiation in this translation unit. It skips the suggestion if any of them uses an overloaded `&` or a variadic function. Check instantiations in other translation units before changing a template.
 - **ScopedLock** requires a local `unique_lock` constructed directly from one mutex and never referenced afterward. Even a possible mention in skipped preprocessor code can prevent a warning.
 - **Volatile** exempts `std::atomic`, `std::atomic_flag`, `std::atomic_ref` and `sig_atomic_t` (for signal handlers), including aliases and arrays of those types. It skips unnamed bit-fields.
 
