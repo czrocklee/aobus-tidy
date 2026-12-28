@@ -50,11 +50,14 @@ int value;
 === expand_decoded_source_root_once
 # JSON decoding introduces the first dollar; the quote and reference in the value are data.
 env: AOBUS_DIR=@DIR@
-env: _tree2=tree "${AOBUS_DIR}"
+posix: env: _tree2=tree "${AOBUS_DIR}"
+windows: env: _tree2=tree [${AOBUS_DIR}]
 option: SourceRoots=["\u0024{AOBUS_DIR}/${_tree2}"]
 option: ExcludedPathPattern=^skip/
-main: tree "${AOBUS_DIR}"/skip/main.cpp
---- tree "${AOBUS_DIR}"/skip/main.cpp
+posix: main: tree "${AOBUS_DIR}"/skip/main.cpp
+windows: main: tree [${AOBUS_DIR}]/skip/main.cpp
+posix: --- tree "${AOBUS_DIR}"/skip/main.cpp
+windows: --- tree [${AOBUS_DIR}]/skip/main.cpp
 #include <filesystem>
 std::filesystem::path make(char const* text) { return std::filesystem::path{text}; }
 
@@ -100,7 +103,7 @@ invalid: warning: invalid environment variable reference
 int value;
 
 === source_root_behind_a_link
-# link/.. is vendor, not app, because link leaves the directory.
+# Win32 folds link/.. before following the link. POSIX follows the link first.
 option: SourceRoots=["@DIR@/app"]
 option: ExcludedPathPattern=.*
 link: app/link -> ../vendor/dir
@@ -114,13 +117,16 @@ inline void outside(char const* text) { (void)std::filesystem::path{text}; }
 inline void inside(char const* text) { (void)std::filesystem::path{text}; }
 --- app/sub/keep.h
 struct Other { };
+--- app/outside.h
+inline void local(char const* text) { (void)std::filesystem::path{text}; }
 --- app/main.cpp
 #include <filesystem>
 #include "link/../outside.h"
+windows: #include "../vendor/outside.h"
 #include "sub/../inside.h"
 
 === parent_of_a_link_in_a_source_root
-# The link leaves app, so its parent is vendor, not app.
+# The parent is vendor on POSIX, but app on Windows.
 env: AOBUS_LINK=@DIR@/app/link
 option: SourceRoots=["${AOBUS_LINK}/.."]
 option: ExcludedPathPattern=.*
@@ -128,9 +134,10 @@ link: app/link -> ../vendor/dir
 --- vendor/dir/keep.h
 struct Keep { };
 --- vendor/inside.h
+windows: // warn: construction from narrow text
 inline void inside(char const* text) { (void)std::filesystem::path{text}; }
 --- app/outside.h
-// warn: construction from narrow text
+posix: // warn: construction from narrow text
 inline void outside(char const* text) { (void)std::filesystem::path{text}; }
 --- main.cpp
 #include <filesystem>
@@ -156,28 +163,33 @@ option: SourceRoots=["${AOBUS_TREE}"]
 option: ExcludedPathPattern=.*
 --- raw\dir/inside.h
 inline void inside(char const* text) { (void)std::filesystem::path{text}; }
---- raw/dir/outside.h
+posix: --- raw/dir/outside.h
+windows: --- raw/dir2/outside.h
 // warn: construction from narrow text
 inline void outside(char const* text) { (void)std::filesystem::path{text}; }
 --- main.cpp
 #include <filesystem>
-#include "raw\dir/inside.h"
-#include "raw/dir/outside.h"
+posix: #include "raw\dir/inside.h"
+posix: #include "raw/dir/outside.h"
+windows: #include "raw/dir/inside.h"
+windows: #include "raw/dir2/outside.h"
 
 === backslash_in_a_file_name
 flags: -Wno-invalid-filename
 option: SourceRoots=["@DIR@"]
 option: ExcludedPathPattern=^skip/
 main: main.cpp
---- skip\x.h
+posix: --- skip\x.h
+windows: --- keep\x.h
 // warn: construction from narrow text has an ambient encoding; make the source encoding explicit
 inline void similar(char const* text) { (void)std::filesystem::path{text}; }
 --- skip/x.h
 inline void skipped(char const* text) { (void)std::filesystem::path{text}; }
 --- main.cpp
 #include <filesystem>
+windows: #include "keep\x.h"
 #include "skip\x.h"
-#include "skip/x.h"
+posix: #include "skip/x.h"
 
 === source_root_is_a_link
 # The compiler sees the directory itself.
@@ -195,22 +207,27 @@ option: SourceRoots=["@DIR@/app"]
 option: ExcludedPathPattern=excluded/.*
 link: link -> app
 main: link/included/main.cpp
+--- app/excluded/header.h
+inline void excluded(char const* text) { (void)std::filesystem::path{text}; }
 --- app/included/main.cpp
 #include <filesystem>
+#include "../excluded/header.h"
 // warn at std::filesystem::path{: construction from narrow text
 std::filesystem::path make(char const* text) { return std::filesystem::path{text}; }
 
-=== posix_root_only_slashes
-env: AOBUS_ROOT=/
+=== root_only_slashes
+env: AOBUS_ROOT=@DRIVE@/
 option: SourceRoots=["${AOBUS_ROOT}/"]
 option: ExcludedPathPattern=.*
 --- main.cpp
 #include <filesystem>
 std::filesystem::path make(char const* text) { return std::filesystem::path{text}; }
 
-=== posix_root_with_two_slashes
-option: SourceRoots=["/@DIR@/App"]
-option: ExcludedPathPattern=Excluded/.*
+=== root_with_two_slashes
+posix: option: SourceRoots=["/@DIR@/App"]
+posix: option: ExcludedPathPattern=Excluded/.*
+windows: option: SourceRoots=["@DIR@//app"]
+windows: option: ExcludedPathPattern=excluded/.*
 main: App/Excluded/main.cpp
 --- App/Excluded/main.cpp
 #include <filesystem>

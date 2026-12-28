@@ -48,6 +48,15 @@ bool hasNonzero(Range const& values)
 }
 template bool hasNonzero(Values const&);
 
+// A container can inherit end() from its implementation base.
+struct Inherited : CustomRange {};
+bool searchInherited(Inherited const& values, Inherited const& other)
+{
+  (void)(std::ranges::find_if(values, nonzero) != other.end());
+  // warn: use std::ranges::any_of instead of std::ranges::find_if != end()
+  return std::ranges::find_if(values, nonzero) != values.end();
+}
+
 struct Truncated : CustomRange
 {
   constexpr auto end() const { return data + 1; }
@@ -171,6 +180,25 @@ void iterators(std::list<int>& list, std::map<int, int>& map, Values& v, std::li
 }
 
 constexpr auto isTwo = [](int value) { return value == 2; };
+static_assert(!(std::ranges::find_if(items, isTwo, &Element::value) != items->end()));
+static_assert(std::ranges::any_of(items, isTwo, &Element::value));
+static_assert(!(std::ranges::find_if(bounded, isTwo) != bounded.end()));
+static_assert(std::ranges::any_of(bounded, isTwo));
+static_assert(!(std::ranges::find_if(sliced, isTwo) != sliced.end()));
+static_assert(std::ranges::any_of(sliced, isTwo));
+
+constexpr auto isThree = [](int value) { return value == 3; };
+static_assert(converting.end() != std::ranges::find_if(converting, isThree));
+static_assert(wrapping.end() != std::ranges::find_if(wrapping, isThree));
+static_assert(direct.end() != std::ranges::find_if(direct, isThree));
+static_assert(indirect.end() != std::ranges::find_if(indirect, isThree));
+static_assert(!std::ranges::any_of(converting, isThree));
+static_assert(!std::ranges::any_of(wrapping, isThree));
+static_assert(!std::ranges::any_of(direct, isThree));
+static_assert(!std::ranges::any_of(indirect, isThree));
+// warn: use std::ranges::any_of instead of std::ranges::find_if != end()
+static_assert(std::ranges::find_if(plain, isTwo) != plain.end());
+
 static_assert(std::sentinel_for<Limit, int const*>);
 static_assert((std::ranges::find_if(limited, isTwo) != limited.end()).result);
 static_assert(&(std::ranges::find_if(limited, isTwo) == limited.end()) == &Limit::answers[0]);

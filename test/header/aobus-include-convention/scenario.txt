@@ -45,7 +45,11 @@ inline int which() { return 1; }
 # The lookup succeeds, but the first '>' would end the header name.
 option: ProjectIncludePrefixes=net/
 flags: -I@DIR@/include
---- include/net/a>b.h
+windows: vfsoverlay: overlay.json
+windows: --- overlay.json
+windows: {"version": 0, "use-external-names": false, "roots": [{"type": "file", "name": "@DIR@/include/net/a>b.h", "external-contents": "@DIR@/include/net/a.h"}]}
+windows: --- include/net/a.h
+posix: --- include/net/a>b.h
 struct A { };
 --- include/net/b.h
 struct B { };
@@ -210,7 +214,7 @@ int before;
 #include "x.h"
 
 === linked_directory
-# proj/link/.. is vendor, not proj, because link leaves the directory.
+# Win32 folds link/.. before following the link. POSIX follows the link first.
 option: SpellingMap=@DIR@/map.json
 link: proj/link -> ../vendor/dir
 flags: -I@DIR@
@@ -223,6 +227,7 @@ struct X { int vendor; };
 --- vendor/dir/keep.h
 struct Keep { };
 --- main.cpp
+windows: // warn: use the declared include path 'api/x.h'
 #include "proj/link/../x.h"
 
 === linked_checkout
@@ -254,7 +259,7 @@ struct X { };
 option: SpellingMap=@DIR@/map.json
 flags: -I@DIR@
 --- map.json
-{"roots": [".", "C:/work"], "paths": {"proj/x.h": "api/x.h"}}
+{"roots": [".", "C:/work", "/work"], "paths": {"proj/x.h": "api/x.h"}}
 --- proj/x.h
 struct X { };
 --- main.cpp
@@ -284,6 +289,16 @@ struct X { };
 --- main.cpp
 // warn: use the declared include path 'api/x.h' instead of 'proj/x.h'
 #include "proj/x.h"
+
+=== non_bmp_map_filename
+option: SpellingMap=@DIR@/map-🪐.json
+--- map-🪐.json
+{"roots": ["."], "paths": {"x.h": "api/x.h"}}
+--- x.h
+struct X { };
+--- main.cpp
+// warn: use the declared include path 'api/x.h' instead of 'x.h'
+#include "x.h"
 
 === unset_map_variable
 env: AOBUS_MAP
@@ -324,7 +339,8 @@ int value;
 
 === missing_map
 option: SpellingMap=@DIR@/missing.json
-invalid: error: missing.json': No such file
+posix: invalid: error: cannot load include spelling map '@DIR@/missing.json': No such file
+windows: invalid: error: cannot load include spelling map '@DIR@/missing.json':
 --- main.cpp
 int value = 1;
 
@@ -360,6 +376,39 @@ invalid: error: map.json': path '../a.h' is not relative to a root
 --- main.cpp
 int value = 1;
 
+=== drive_before_parent_directory
+# On POSIX the backslashes are part of a name distinct from a.h.
+option: SpellingMap=@DIR@/map.json
+windows: invalid: error: map.json': path 'C:\..\a.h' is not relative to a root
+--- map.json
+{"roots": ["."], "paths": {"C:\\..\\a.h": "api/b.h", "a.h": "api/a.h"}}
+--- a.h
+struct A { };
+--- main.cpp
+posix: // warn: use the declared include path 'api/a.h' instead of 'a.h'
+#include "a.h"
+
+=== drive_after_parent_directory
+option: SpellingMap=@DIR@/map.json
+windows: invalid: error: map.json': path 'dir/../C:/a.h' is not relative to a root
+--- map.json
+{"roots": ["."], "paths": {"dir/../C:/a.h": "api/b.h", "a.h": "api/a.h"}}
+--- a.h
+struct A { };
+--- main.cpp
+posix: // warn: use the declared include path 'api/a.h' instead of 'a.h'
+#include "a.h"
+
+=== literal_tilde_in_key
+option: SpellingMap=@DIR@/map.json
+--- map.json
+{"roots": ["."], "paths": {"~/a.h": "api/a.h"}}
+--- ~/a.h
+struct A { };
+--- main.cpp
+// warn: use the declared include path 'api/a.h' instead of '~/a.h'
+#include "~/a.h"
+
 === delimited_spelling
 # The advice would read #include <<api/a.h>>.
 option: SpellingMap=@DIR@/map.json
@@ -386,9 +435,9 @@ invalid: error: map.json': path './a.h' has several spellings
 int value = 1;
 
 === import_directive
-flags: -fms-extensions -Wno-import-preprocessor-directive-pedantic
+# Test Clang's header import, not Microsoft's type-library import.
 option: ProjectIncludePrefixes=net/
-flags: -I@DIR@
+flags: -fno-ms-extensions -I@DIR@
 --- net/a.h
 #pragma once
 --- main.cpp
@@ -447,7 +496,7 @@ struct X { };
 #include "alias/x.h"
 
 === root_behind_a_link
-# link/.. is vendor, so the map does not cover this directory.
+# link/.. points to vendor on POSIX and the main directory on Windows.
 option: SpellingMap=@DIR@/map.json
 link: link -> vendor/dir
 flags: -I@DIR@ -I@DIR@/vendor
@@ -460,14 +509,17 @@ struct Y { };
 --- vendor/dir/keep.h
 struct Keep { };
 --- main.cpp
+windows: // warn: use the declared include path 'api/x.h' instead of 'x.h'
 #include "x.h"
-// warn: use the declared include path 'api/y.h' instead of 'y.h'
+posix: // warn: use the declared include path 'api/y.h' instead of 'y.h'
 #include "y.h"
 
 === map_behind_a_link
 option: SpellingMap=@DIR@/link/../map.json
 link: link -> vendor/dir
 flags: -I@DIR@
+--- map.json
+{"roots": ["."], "paths": {"x.h": "api/local.h"}}
 --- vendor/map.json
 {"roots": ["."], "paths": {"x.h": "api/x.h"}}
 --- vendor/x.h
@@ -477,8 +529,9 @@ struct Keep { };
 --- x.h
 struct Y { };
 --- main.cpp
+windows: // warn: use the declared include path 'api/local.h' instead of 'x.h'
 #include "x.h"
-// warn: use the declared include path 'api/x.h' instead of 'vendor/x.h'
+posix: // warn: use the declared include path 'api/x.h' instead of 'vendor/x.h'
 #include "vendor/x.h"
 
 === relative_root_behind_a_link

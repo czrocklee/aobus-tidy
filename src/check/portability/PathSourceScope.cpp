@@ -223,6 +223,9 @@ namespace clang::tidy::aobus
     // The root or the file can be behind a link.
     if (location.path.empty() && optFile && !files.getVirtualFileSystem().getRealPath(filename, real))
     {
+#ifdef _WIN32
+      std::ranges::replace(real, '\\', '/');
+#endif
       location = relativeLocation(real, &Root::realPath);
     }
 

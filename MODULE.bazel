@@ -1,14 +1,19 @@
 module(name = "aobus_tidy")
 
 bazel_dep(name = "aobus_toolchain")
+bazel_dep(name = "platforms", version = "1.0.0")
 bazel_dep(name = "rules_cc", version = "0.2.27")
 
 git_override(
     module_name = "aobus_toolchain",
-    commit = "4a853c12cd3844f7f7e441f3fb78057635001512",
+    commit = "4103288815458c730a384fd68fb8fe35841a663d",
     remote = "https://github.com/czrocklee/aobus-toolchain.git",
 )
 
 llvm_sdk = use_repo_rule("@aobus_toolchain//rules/llvm:repositories.bzl", "llvm_sdk")
 
 llvm_sdk(name = "local_llvm_sdk")
+
+windows_llvm_sdk = use_repo_rule("@aobus_toolchain//rules/llvm:repositories.bzl", "windows_llvm_sdk")
+
+windows_llvm_sdk(name = "windows_llvm_sdk")

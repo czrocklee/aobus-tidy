@@ -6,21 +6,54 @@ _PLUGIN = "//:plugin"
 _VERIFY = "//:script/verify.py"
 _SCENARIO = "//:script/scenario.py"
 _CONFIG = "//lint:self_options"
+_INCLUDES = "$(CLANG_TIDY_INCLUDES)"
+_SYSTEM_FLAGS = "$(CLANG_TIDY_SYSTEM_FLAGS)"
 
-def _path(label):
-    return "$(rootpath %s)" % label
+def _path(label, prefix = ""):
+    return struct(label = label, prefix = prefix)
 
-def _test(name, args, data, script = _VERIFY, checks = []):
+def _test(name, args, data = [], script = _VERIFY, checks = []):
+    # Unix tests run in runfiles; the Windows host runs from the checkout.
+    runfiles = []
+    checkout = ["$(execpath %s)" % script]
+    inputs = []
+    for arg in args:
+        if type(arg) == "string":
+            runfiles.append(arg)
+            if arg not in [_INCLUDES, _SYSTEM_FLAGS]:
+                checkout.append(arg)
+        else:
+            inputs.append(arg.label)
+            runfiles.append(arg.prefix + "$(rootpath %s)" % arg.label)
+            checkout.append(arg.prefix + "$(execpath %s)" % arg.label)
+
     clang_tidy_driver_test(
         name = name,
         script = script,
         plugin = _PLUGIN,
-        args = args,
-        data = data,
+        args = runfiles,
+        data = inputs + data,
         tags = ["manual"] + checks,
         timeout = "long" if name == "aobus-strict-forward-declaration/scenario" else None,
     )
-    return ":" + name
+    return struct(name = name, args = checkout, data = [script] + inputs)
+
+def _standalone_impl(ctx):
+    output = ctx.actions.declare_file(ctx.label.name + ".json")
+    commands = {
+        name: [ctx.expand_location(arg, targets = ctx.attr.data) for arg in args]
+        for name, args in ctx.attr.commands.items()
+    }
+    ctx.actions.write(output, json.encode_indent(commands))
+    return [DefaultInfo(files = depset([output] + [f for f in ctx.files.data if not f.is_source]))]
+
+_standalone = rule(
+    implementation = _standalone_impl,
+    attrs = {
+        "commands": attr.string_list_dict(),
+        "data": attr.label_list(allow_files = True),
+    },
+)
 
 _CXX20 = [
     "aobus-modernize-use-erase-if",
@@ -45,8 +78,8 @@ def _fixture(source, standard = None, flags = []):
     name = "%s/%s-cxx%s" % (check, variant, standard)
     if flags:
         name += "-silent" if flags == ["--silent"] else "-without-" + flags[1]
-    args = flags + [_path(source), "-std=c++" + standard, "$(CLANG_TIDY_INCLUDES)"]
-    data = [source]
+    args = flags + [_path(source), "-std=c++" + standard, _INCLUDES]
+    data = []
     if check in ["aobus-readability-control-block-spacing", "aobus-readability-header-function-definition"]:
         data.append("input/block.h")
     if check == "aobus-include-convention":
@@ -86,7 +119,7 @@ def fixture_tests(name):
         tests.append(_fixture(source, standard))
     for source, standard in [
         ("readability/aobus-readability-use-if-init-statement/default.cpp", "14"),
-        ("algorithm/aobus-modernize-use-erase-if.cpp", "17"),
+        ("algorithm/aobus-modernize-use-erase-if/default.cpp", "17"),
         ("algorithm/aobus-modernize-use-ranges-min-max.cpp", "17"),
         ("algorithm/aobus-modernize-use-starts-with.cpp", "17"),
         ("initialization/aobus-modernize-use-std-to-array.cpp", "17"),
@@ -115,39 +148,45 @@ def fixture_tests(name):
             checks.append("aobus-readability-redundant-namespace-qualification")
         tests.append(_test(
             check + "/scenario" if check else "c-input",
-            [_path(source), "$(CLANG_TIDY_INCLUDES)"],
-            [source, _VERIFY],
+            [_path(source), _INCLUDES],
+            [_VERIFY],
             script = _SCENARIO,
             checks = checks,
         ))
-    cxx23 = ["--", "-xc++", "-std=c++23", "-ferror-limit=0", "$(CLANG_TIDY_SYSTEM_FLAGS)"]
-    config = "--config-file=" + _path(_CONFIG)
+    cxx23 = ["--", "-xc++", "-std=c++23", "-ferror-limit=0", _SYSTEM_FLAGS]
+    config = _path(_CONFIG, "--config-file=")
     for case, source in [
         ("strict-unused-return-value", "strict/bugprone-unused-return-value.cpp"),
         ("strict-identifier-naming", "strict/readability-identifier-naming.cpp"),
     ]:
         tests.append(_test(
             case,
-            ["--strict", config, _path(source), "-std=c++23", "$(CLANG_TIDY_INCLUDES)"],
-            [source, _CONFIG],
+            ["--strict", config, _path(source), "-std=c++23", _INCLUDES],
         ))
-    _test(
+    policy = _test(
         "lint-policy",
-        ["--lint-policy", "--config-file=" + _path("//:options"), config],
-        [":inputs", "//:options", _CONFIG],
+        ["--lint-policy", _path("//:options", "--config-file="), config],
+        [":inputs"],
     )
     tests.extend([
         _test(
             "dependent-code",
             ["--dependent", "--config={}", "--checks=-*,aobus-*", "--header-filter=.*", _path("dependent/code.h")] + cxx23,
-            ["dependent/code.h", "dependent/complete.h"],
+            ["dependent/complete.h"],
         ),
         _test(
             "strict-policy",
             ["--strict-policy", config, "--warnings-as-errors=*", _path("strict.cpp")] + cxx23,
-            ["strict.cpp", _CONFIG],
         ),
         _test("registry", ["--registry"], [":inputs"]),
         _test("manual", [], ["//:manual_inputs"], script = "//:script/manual.py"),
     ])
-    native.test_suite(name = name, tests = tests, tags = ["manual"])
+    native.test_suite(name = name, tests = [":" + test.name for test in tests], tags = ["manual"])
+    standalone = tests + [policy]
+    _standalone(
+        name = "standalone",
+        testonly = True,
+        commands = {test.name: test.args for test in standalone},
+        data = depset([label for test in standalone for label in test.data]).to_list(),
+        tags = ["manual"],
+    )

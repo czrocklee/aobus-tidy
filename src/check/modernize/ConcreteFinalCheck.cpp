@@ -29,7 +29,7 @@
 
 #include <algorithm>
 
-using namespace clang::ast_matchers;
+using clang::ast_matchers::MatchFinder;
 
 namespace clang::tidy::aobus
 {
@@ -94,6 +94,7 @@ namespace clang::tidy::aobus
 
   void ConcreteFinalCheck::registerMatchers(MatchFinder* finder)
   {
+    using namespace clang::ast_matchers;
     // NOLINTNEXTLINE(misc-include-cleaner) -- ASTMatchers.h declares its own matchers this way.
     static ast_matchers::internal::VariadicDynCastAllOfMatcher<Stmt, TypeTraitExpr> const kTypeTraitExpr;
     // NOLINTNEXTLINE(misc-include-cleaner) -- ASTMatchers.h declares its own matchers this way.

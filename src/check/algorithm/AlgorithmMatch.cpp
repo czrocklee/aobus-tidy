@@ -52,15 +52,16 @@ namespace clang::tidy::aobus::algorithm
 
   namespace
   {
-    // Preserve derived-to-base casts: explicitly selecting a base can change
-    // which subobject or end() implementation we are looking at.
-    Expr const* objectPath(Expr const& expression)
+    // Only an unqualified call to an inherited end() can ignore the conversion to its declaring base.
+    Expr const* objectPath(Expr const& expression, bool inheritedEnd = false)
     {
       auto const* node = expression.IgnoreParens();
 
       while (auto const* cast = dyn_cast<ImplicitCastExpr>(node))
       {
-        if (cast->getCastKind() != CK_NoOp && cast->getCastKind() != CK_LValueToRValue)
+        if (auto const kind = cast->getCastKind();
+            kind != CK_NoOp && kind != CK_LValueToRValue &&
+            (!inheritedEnd || (kind != CK_DerivedToBase && kind != CK_UncheckedDerivedToBase)))
         {
           break;
         }
@@ -230,16 +231,27 @@ namespace clang::tidy::aobus::algorithm
   bool isEndOfSearchRange(ast_matchers::BoundNodes const& nodes, ASTContext const& context)
   {
     auto const* range = nodes.getNodeAs<Expr>("range");
+    auto const* end = nodes.getNodeAs<CallExpr>("end");
+    auto const* endRange = nodes.getNodeAs<Expr>("endRange");
 
-    if (!isStableRange(*range, nodes.getNodeAs<Expr>("endRange")))
+    if (auto const* member = dyn_cast<MemberExpr>(end->getCallee()->IgnoreParens());
+        member != nullptr && !member->hasQualifier())
+    {
+      endRange = objectPath(*endRange, true);
+    }
+
+    if (!isStableRange(*range, endRange))
     {
       return false;
     }
 
     auto const* record = range->getType()->getAsCXXRecordDecl();
+    bool const standard = record == nullptr || record->isInStdNamespace();
+    bool const usesCend = standard && accessedRange(*end, "cend", "cend") != nullptr;
+    bool const contains = nodes.getNodeAs<CallExpr>("find") != nullptr;
 
-    // Even cend() is the same position in a range of the standard library.
-    return record == nullptr || record->isInStdNamespace() ||
-           compareWithRangeEnd(*nodes.getNodeAs<CallExpr>("end"), *range, context) == Equivalence::Same;
+    // A standard container's cend() names the same position, but can select a different comparison.
+    return hasStableSearchComparison(*findComparison(nodes), *end, usesCend, contains) &&
+           (standard || compareWithRangeEnd(*end, *range, context) == Equivalence::Same);
   }
 } // namespace clang::tidy::aobus::algorithm

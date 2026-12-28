@@ -1,6 +1,6 @@
 # Run Aobus in your project
 
-Use the clang-tidy executable and absolute `plugin` path from [Getting started](getting-started.md#build-and-load). The code being checked needs its own compiler flags. Building Aobus does not tell clang-tidy where your project keeps its headers.
+On Windows x64, use the [static host](#windows-host) without `--load`. On Linux and macOS, use the clang-tidy executable and absolute `plugin` path from [Getting started](getting-started.md#build-and-load). The code being checked needs its own compiler flags. Building Aobus does not tell clang-tidy where your project keeps its headers.
 
 ## Command line
 
@@ -45,7 +45,7 @@ HeaderFileExtensions: ['', h, hh, hpp, hxx, ipp]
 
 For an existing build, a separate lint target can use the command above. To build Aobus as a dependency, use the [complete C++20 example](../../example/CMakeLists.txt). It pins a source archive with `FetchContent` and `URL_HASH`. The consumer needs a C++26-capable compiler and matching SDK for the plugin, but not Python, clang-format, Bazel or a separate Aobus checkout.
 
-From the **Aobus source directory**, run `./example/smoke.sh` to test the local checkout. To try the targets individually with a GitHub source archive, supply its trusted SHA-256 independently of the download:
+From the **Aobus source directory**, run `./example/smoke.sh` to test the local checkout. The script uses Python 3.9 or newer to check the diagnostics. To try the targets individually with a GitHub source archive, supply its trusted SHA-256 independently of the download:
 
 ```sh
 cmake -S example -B build/consumer -G Ninja -DCMAKE_CXX_COMPILER=clang++ \
@@ -112,6 +112,16 @@ To add just one Aobus check to the LLVM defaults, omit `options` and use `extra_
 The pinned rule neither forwards `PROJECT_ROOT` (even with `--action_env=PROJECT_ROOT`) nor declares the JSON file named by `SpellingMap` as an input. If your policy needs either, [run clang-tidy directly](#command-line) with the [required paths](configuration.md#share-paths-across-checkouts).
 
 The plugin, `:options` and lint targets are manual. Ordinary builds of `:module`, `:sources`, `:headers` and `:options` need no LLVM SDK. `bazel fetch --configure` and queries that follow the plugin's dependencies can still require the SDK.
+
+## Windows host
+
+Use the same two module pins as in the [Bazel example](../../example/MODULE.bazel). You can omit `local_llvm_sdk` for a Windows-only consumer. The `aobus_tidy` dependency declares `windows_llvm_sdk` itself. With the [PowerShell environment](getting-started.md#windows-x64) set up, run:
+
+```powershell
+& "$native\bazel.exe" build --show_result=2 --repo_env=WINDOWS_LLVM_SDK --repo_env=LLVM_COMPRESSION_LIBS --linkopt=/STACK:10000000 '@aobus_tidy//:host' '@aobus_tidy//:options'
+```
+
+Use the reported `aobus-tidy.exe` as your clang-tidy executable. Pass `--config-file=PATH` with the generated `options.json` or your own policy. For compile commands that lack Clang's builtin header path, add `"--extra-arg=-resource-dir=$native\llvm\lib\clang\23"`. The Unix Bazel analysis rules do not replay MSVC commands. The [Windows consumer test](../../script/windows.py) invokes the host directly with C++20 flags, checks a clean input and requires all four expected errors from `bad.cpp` with the example policy.
 
 ## Bazel host
 

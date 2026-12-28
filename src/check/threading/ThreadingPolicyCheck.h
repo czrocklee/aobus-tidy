@@ -13,6 +13,8 @@
 #include <clang/ASTMatchers/ASTMatchFinder.h>
 #include <clang/Basic/LLVM.h>
 #include <clang/Basic/LangOptions.h>
+#include <clang/Basic/SourceLocation.h>
+#include <llvm/ADT/DenseMap.h>
 
 #include <optional>
 #include <vector>
@@ -47,5 +49,6 @@ namespace clang::tidy::aobus
     std::vector<StringRef> const _ignoredVolatileRecords;
     ConditionalCode _conditionalCode;
     std::vector<DeclaratorDecl const*> _threads;
+    llvm::DenseMap<SourceLocation, bool> _fixedAddresses;
   };
 } // namespace clang::tidy::aobus

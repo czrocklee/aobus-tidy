@@ -20,7 +20,7 @@
 
 #include <algorithm>
 
-using namespace clang::ast_matchers;
+using clang::ast_matchers::MatchFinder;
 
 namespace clang::tidy::aobus
 {
@@ -86,6 +86,8 @@ namespace clang::tidy::aobus
 
   void ResultNamingConventionCheck::registerMatchers(MatchFinder* finder)
   {
+    using namespace clang::ast_matchers;
+
     if (_resultTypes.empty() || _shortName.empty() || _suffix.empty())
     {
       return;

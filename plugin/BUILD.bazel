@@ -1,17 +1,18 @@
 load("@aobus_toolchain//rules/format:defs.bzl", "format")
-load("@aobus_toolchain//rules/llvm:defs.bzl", "clang_tidy_plugin")
+load(":binaries.bzl", "tidy_binaries")
 
 exports_files(
     ["BUILD.bazel"],
     visibility = ["//:__pkg__"],
 )
 
-clang_tidy_plugin(
-    name = "AobusTidy",
+tidy_binaries(
     srcs = [
         "//:module",
         "//:sources",
     ],
+    host = "aobus-tidy",
+    plugin = "AobusTidy",
     visibility = ["//:__pkg__"],
     deps = ["//:headers"],
 )

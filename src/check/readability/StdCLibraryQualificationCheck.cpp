@@ -11,6 +11,7 @@
 #include <clang-tidy/ClangTidyDiagnosticConsumer.h>
 #include <clang-tidy/ClangTidyOptions.h>
 #include <clang-tidy/utils/OptionsUtils.h>
+#include <clang/AST/ASTContext.h>
 #include <clang/AST/ASTTypeTraits.h>
 #include <clang/AST/Decl.h>
 #include <clang/AST/Expr.h>
@@ -19,6 +20,8 @@
 #include <clang/ASTMatchers/ASTMatchers.h>
 #include <clang/Basic/Diagnostic.h>
 #include <clang/Basic/LLVM.h>
+#include <clang/Basic/TargetInfo.h>
+#include <llvm/TargetParser/Triple.h>
 
 #include <algorithm>
 
@@ -74,13 +77,20 @@ namespace clang::tidy::aobus
   {
     for (auto const& candidate : _candidates)
     {
-      auto const comparison = compareWithStdCall(*candidate.call, candidate.function->getASTContext());
+      auto const& context = candidate.function->getASTContext();
+      auto const name = candidate.function->getName();
+      auto const comparison = compareWithStdCall(*candidate.call, context);
 
-      if (comparison == Equivalence::Same || (comparison == Equivalence::Unknown && !canStdOverloadDiffer(candidate)))
+      // MSVC's <cstdlib> does not provide std::aligned_alloc.
+      bool const requiresProof =
+        name == "aligned_alloc" && context.getTargetInfo().getTriple().isWindowsMSVCEnvironment();
+
+      if (comparison == Equivalence::Same ||
+          (comparison == Equivalence::Unknown && !requiresProof && !canStdOverloadDiffer(candidate)))
       {
         diag(candidate.qualifier ? candidate.qualifier.getBeginLoc() : candidate.nameLocation,
              "C standard library function '%0' should use 'std::%0' via <c...> header")
-          << candidate.function->getName();
+          << name;
       }
     }
 

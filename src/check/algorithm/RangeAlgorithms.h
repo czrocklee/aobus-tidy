@@ -30,6 +30,10 @@ namespace clang::tidy::aobus
     Ordering,  ///< A comparison and a pointer to a member, as in sort(range, std::ranges::less{}, &T::member).
   };
 
+  /// Whether the search comparison still works with the algorithm's named iterator and sentinel. For contains,
+  /// also check the final comparison of the returned iterator with the sentinel.
+  bool hasStableSearchComparison(Expr const& comparison, CallExpr const& end, bool usesCend, bool contains);
+
   /// Whether `end`, a call such as `range.end()` or `std::end(range)`, calls the same function as the algorithms of
   /// std::ranges do to find the end of the range. The caller makes sure that both use the same object.
   Equivalence compareWithRangeEnd(CallExpr const& end, Expr const& range, ASTContext const& context);

@@ -31,6 +31,7 @@
 #include <llvm/ADT/ArrayRef.h>
 #include <llvm/ADT/STLExtras.h>
 
+#include <cstdint>
 #include <optional>
 
 namespace clang::tidy::aobus
@@ -52,23 +53,15 @@ namespace clang::tidy::aobus
       return record != nullptr ? query.valueOf(sema.Context.getCanonicalTagType(record)) : nullptr;
     }
 
-    bool isLibraryOperator(ExprResult operation, CXXRecordDecl const& iterator)
+    CXXOperatorCallExpr const* operatorCall(Expr const& expression)
     {
-      if (!operation.isUsable())
-      {
-        return false;
-      }
+      auto const* rewritten = dyn_cast<CXXRewrittenBinaryOperator>(&expression);
+      auto const* inner = rewritten != nullptr ? rewritten->getDecomposedForm().InnerBinOp : &expression;
+      return dyn_cast<CXXOperatorCallExpr>(inner);
+    }
 
-      Expr const* expr = operation.get();
-
-      if (auto const* rewritten = dyn_cast<CXXRewrittenBinaryOperator>(expr); rewritten != nullptr)
-      {
-        expr = rewritten->getDecomposedForm().InnerBinOp;
-      }
-
-      auto const* call = dyn_cast<CXXOperatorCallExpr>(expr);
-      auto const* callee = call != nullptr ? call->getDirectCallee() : nullptr;
-
+    bool isLibraryFunction(FunctionDecl const* callee, CXXRecordDecl const& iterator)
+    {
       if (callee == nullptr || !iterator.getASTContext().getSourceManager().isInSystemHeader(callee->getLocation()))
       {
         return false;
@@ -78,6 +71,94 @@ namespace clang::tidy::aobus
       auto const* space = iterator.getDeclContext()->getEnclosingNamespaceContext();
       return isFromStd(*callee) || callee->getDeclContext()->getEnclosingNamespaceContext()->Equals(space);
     }
+
+    bool isLibraryOperator(ExprResult operation, CXXRecordDecl const& iterator)
+    {
+      auto const* call = operation.isUsable() ? operatorCall(*operation.get()) : nullptr;
+      return call != nullptr && isLibraryFunction(call->getDirectCallee(), iterator);
+    }
+
+    // IgnoreImplicit leaves the calls that implement conversion operators and converting constructors.
+    FunctionDecl const* implicitConversion(Expr const& argument)
+    {
+      auto const* value = argument.IgnoreImplicit();
+
+      while (auto const* init = dyn_cast<CXXConstructExpr>(value))
+      {
+        auto const* ctor = init->getConstructor();
+
+        if (!ctor->isCopyOrMoveConstructor() || !ctor->isTrivial())
+        {
+          return ctor;
+        }
+
+        // A by-value parameter can copy the reference returned by a conversion operator.
+        value = init->getArg(0)->IgnoreImplicit();
+      }
+
+      auto const* call = dyn_cast<CXXMemberCallExpr>(value);
+      return call != nullptr ? dyn_cast_or_null<CXXConversionDecl>(call->getMethodDecl()) : nullptr;
+    }
+
+    bool isSameComparison(CXXOperatorCallExpr const* first, CXXOperatorCallExpr const* second)
+    {
+      if (first == nullptr || second == nullptr || first->isReversed() != second->isReversed() ||
+          !declaresSameEntity(first->getDirectCallee(), second->getDirectCallee()))
+      {
+        return false;
+      }
+
+      for (std::uint32_t i = 0; i < 2; ++i)
+      {
+        auto const* before = implicitConversion(*first->getArg(i));
+        auto const* after = implicitConversion(*second->getArg(i));
+
+        if (before == nullptr && after == nullptr)
+        {
+          continue;
+        }
+
+        // A list iterator can convert to const_iterator. A library wrapper alone is not enough:
+        // optional<T> can forward a temporary sentinel to a different constructor of T.
+        auto const* ctor = dyn_cast_or_null<CXXConstructorDecl>(before);
+
+        if (ctor == nullptr || !declaresSameEntity(ctor, after) ||
+            !ctor->getASTContext().getSourceManager().isInSystemHeader(ctor->getLocation()) ||
+            !isLibraryFunction(first->getDirectCallee(), *ctor->getParent()))
+        {
+          return false;
+        }
+      }
+
+      return true;
+    }
+
+    struct IteratorComparisons final
+    {
+      Sema& sema;
+      SemaQuery const& query;
+      SourceLocation location;
+
+      CXXOperatorCallExpr const* resolve(BinaryOperatorKind op, QualType left, QualType right) const
+      {
+        auto const result = sema.BuildBinOp(nullptr, location, op, query.valueOf(left), query.valueOf(right));
+        return result.isUsable() && !query.hasFailed() ? operatorCall(*result.get()) : nullptr;
+      }
+
+      // contains compares the returned iterator with a named sentinel (libstdc++) or ranges::end(r) (libc++).
+      bool isStableForContains(CXXOperatorCallExpr const* named, QualType iterator, QualType sentinel) const
+      {
+        // Returning a proxy as bool can call a different conversion than testing it in the search loop.
+        if (named == nullptr || !named->isPRValue() || !named->getType()->isBooleanType())
+        {
+          return false;
+        }
+
+        auto const last = sema.Context.getLValueReferenceType(sentinel);
+        return isSameComparison(named, resolve(BO_NE, iterator, last)) &&
+               isSameComparison(named, resolve(BO_NE, iterator, sentinel));
+      }
+    };
 
     // A custom allocator can distinguish copying a scalar from moving it via its construct overloads.
     bool isScalarInserter(QualType type, SemaQuery const& query)
@@ -185,6 +266,85 @@ namespace clang::tidy::aobus
     }
   } // namespace
 
+  bool hasStableSearchComparison(Expr const& comparison, CallExpr const& end, bool usesCend, bool contains)
+  {
+    // A built-in comparison can still invoke a sentinel's conversion to a pointer.
+    if (auto const* binary = dyn_cast<BinaryOperator>(&comparison); binary != nullptr)
+    {
+      return binary->getLHS()->IgnoreUnlessSpelledInSource()->getType()->isPointerType() &&
+             binary->getRHS()->IgnoreUnlessSpelledInSource()->getType()->isPointerType();
+    }
+
+    // ranges::end returns a value. Copying a polymorphic sentinel through a base reference can slice it.
+    if (auto const* record = end.getType()->getAsCXXRecordDecl();
+        end.isGLValue() && record != nullptr && (!record->hasDefinition() || record->isPolymorphic()))
+    {
+      return false;
+    }
+
+    auto const* call = operatorCall(comparison);
+    auto const* callee = call != nullptr ? call->getDirectCallee() : nullptr;
+
+    if (callee == nullptr || comparison.isTypeDependent())
+    {
+      return false;
+    }
+
+    auto const& context = callee->getASTContext();
+    auto* sema = semaFor(context);
+
+    if (sema == nullptr)
+    {
+      return false;
+    }
+
+    auto const* rewritten = dyn_cast<CXXRewrittenBinaryOperator>(&comparison);
+    auto const opcode =
+      rewritten != nullptr ? rewritten->getOpcode() : BinaryOperator::getOverloadedOpcode(call->getOperator());
+    auto const* left = (rewritten != nullptr ? rewritten->getLHS() : call->getArg(0))->IgnoreUnlessSpelledInSource();
+    auto const* right = (rewritten != nullptr ? rewritten->getRHS() : call->getArg(1))->IgnoreUnlessSpelledInSource();
+    auto const lhs = left->getType().getUnqualifiedType();
+    auto const rhs = right->getType().getUnqualifiedType();
+    auto const query = SemaQuery{*sema, DynTypedNode::create(comparison)};
+    auto const comparisons = IteratorComparisons{.sema = *sema, .query = query, .location = comparison.getExprLoc()};
+    auto const* named =
+      comparisons.resolve(opcode, context.getLValueReferenceType(lhs), context.getLValueReferenceType(rhs));
+
+    if (!isSameComparison(call, named))
+    {
+      return false;
+    }
+
+    auto const iterator = left == &end ? rhs : lhs;
+    auto sentinel = left == &end ? lhs : rhs;
+
+    // On a standard container cend() can select a user-defined mixed comparison via ADL.
+    // The algorithms use end(), whose type matches the iterator on these containers.
+    if (usesCend && !ASTContext::hasSameType(iterator, sentinel))
+    {
+      if (auto const* record = iterator->getAsCXXRecordDecl(); record == nullptr || !isLibraryFunction(callee, *record))
+      {
+        return false;
+      }
+
+      sentinel = iterator;
+    }
+
+    if (!contains)
+    {
+      return true;
+    }
+
+    // Even for end() == find(...), contains compares find(...) != last.
+    if (opcode != BO_NE || !ASTContext::hasSameType(lhs, iterator) || !ASTContext::hasSameType(rhs, sentinel))
+    {
+      named =
+        comparisons.resolve(BO_NE, context.getLValueReferenceType(iterator), context.getLValueReferenceType(sentinel));
+    }
+
+    return comparisons.isStableForContains(named, iterator, sentinel);
+  }
+
   Equivalence compareWithRangeEnd(CallExpr const& end, Expr const& range, ASTContext const& context)
   {
     auto* sema = semaFor(context);
@@ -273,14 +433,19 @@ namespace clang::tidy::aobus
     }
 
     // Algorithms dereference a named iterator. Its result need not be the container's value_type.
-    auto* iterator = query.valueOf(context.getLValueReferenceType(type));
+    auto const reference = context.getLValueReferenceType(type);
+    auto* iterator = query.valueOf(reference);
     auto const read = sema->BuildUnaryOp(nullptr, location, UO_Deref, iterator);
 
     // In the supported standard containers, begin and end have the same iterator type.
+    auto const comparisons = IteratorComparisons{.sema = *sema, .query = query, .location = location};
+    auto const* named = comparisons.resolve(BO_NE, reference, reference);
+
     if (!isLibraryOperator(read, *iteratorClass) ||
         !isLibraryOperator(sema->BuildUnaryOp(nullptr, location, UO_PreInc, iterator), *iteratorClass) ||
-        !isLibraryOperator(sema->BuildBinOp(nullptr, location, BO_NE, iterator, iterator), *iteratorClass) ||
-        !isLibraryOperator(sema->BuildBinOp(nullptr, location, BO_EQ, iterator, iterator), *iteratorClass))
+        !isLibraryOperator(sema->BuildBinOp(nullptr, location, BO_EQ, iterator, iterator), *iteratorClass) ||
+        named == nullptr || !isLibraryFunction(named->getDirectCallee(), *iteratorClass) ||
+        !comparisons.isStableForContains(named, type, type))
     {
       return {};
     }

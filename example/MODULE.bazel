@@ -11,7 +11,7 @@ local_path_override(
 
 git_override(
     module_name = "aobus_toolchain",
-    commit = "4a853c12cd3844f7f7e441f3fb78057635001512",
+    commit = "4103288815458c730a384fd68fb8fe35841a663d",
     remote = "https://github.com/czrocklee/aobus-toolchain.git",
 )
 

@@ -13,6 +13,7 @@
 #include <stop_token>
 #include <thread>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -636,9 +637,126 @@ void inTemplate(Callable callable, void (*function)(Callable), Arguments... argu
   std::thread capture([callable] { callable(); });
   // warn: prefer std::jthread over std::thread for 'parameter'
   std::thread parameter([](Callable value) { value(); }, callable);
-  // warn: prefer std::jthread over std::thread for 'method'
+  // Without an instantiation, run could be a static variadic function.
   std::thread method(&Callable::run, &callable);
 }
+
+namespace flags
+{
+  enum class Bits {};
+  Bits operator&(Bits, Bits);
+  template<class T> void withBinaryOperator(T& object)
+  {
+    // warn: prefer std::jthread over std::thread for 'method'
+    std::thread method(&T::run, &object);
+    std::thread unknown(&object);
+  }
+  struct Callable
+  {
+    void run();
+    void operator()();
+    Callable operator&();
+  };
+  template void withBinaryOperator(Callable&);
+
+  // As an argument, not the callable, the pointer can select the stop_token overload.
+  using Callback = void (*)();
+  struct Invoke
+  {
+    void operator()(Callback) const;
+    void operator()(std::stop_token, Callback) const;
+  };
+  struct Actions { static void run(); };
+  static_assert(std::is_invocable_v<Invoke, std::stop_token, decltype(&Actions::run)>);
+  template<class T> void passAddress()
+  {
+    std::thread argument(Invoke{}, &T::run);
+    std::vector<std::thread> stored;
+    stored.emplace_back(Invoke{}, &T::run);
+    // warn: prefer std::jthread over std::thread for 'direct'
+    std::thread direct(&T::run);
+  }
+  template void passAddress<Actions>();
+
+  // A jthread supplies the token and shifts the original argument into the ellipsis.
+  struct TokenArgument { operator std::stop_token() const; };
+  struct Variadic
+  {
+    static void run(std::stop_token, ...);
+    static constexpr auto& alias = run;
+  };
+  static_assert(std::is_invocable_v<decltype(&Variadic::run), std::stop_token, TokenArgument>);
+  // The definition is instantiated in another translation unit.
+  template<class T> requires std::is_invocable_v<decltype(&T::run), std::stop_token, TokenArgument>
+  void external(TokenArgument arg)
+  {
+    std::thread worker(&T::run, arg);
+  }
+  extern template void external<Variadic>(TokenArgument);
+
+  struct Fixed
+  {
+    static void run(TokenArgument);
+    static constexpr auto& alias = run;
+  };
+  template<class T> void passToken(TokenArgument arg)
+  {
+    std::thread variadic(&T::run, arg);
+    std::thread reference(&T::alias, arg);
+  }
+  template void passToken<Variadic>(TokenArgument);
+  template void passToken<Fixed>(TokenArgument);
+
+  // A member or hidden friend operator& only becomes visible at instantiation.
+  struct TaskAddress
+  {
+    Overloaded operator&() const;
+  };
+  struct Job
+  {
+    void operator()(void*) const;
+    void operator()(std::stop_token, void*) const;
+  };
+  struct RunAddress
+  {
+    friend Job operator&(RunAddress const&);
+  };
+  struct Worker
+  {
+    void run();
+    void work();
+    static TaskAddress task;
+  };
+  struct Special : Worker
+  {
+    static RunAddress run;
+  };
+  template<class T> void launch(T& object)
+  {
+    std::thread member(&T::task);
+    std::thread mixed(&T::run, &object);
+    // warn: prefer std::jthread over std::thread for 'ordinary'
+    std::thread ordinary(&T::work, &object);
+  }
+  template void launch(Worker&);
+  template void launch(Special&);
+
+  // A visible unary overload could return a callable that accepts the token.
+  Overloaded operator&(Bits);
+  template<class T> void withUnaryOperator()
+  {
+    std::thread task(&T::bits);
+  }
+} // namespace flags
+
+// With no operator& in scope the template contains a built-in address expression.
+template<class T> void runMember(T& object)
+{
+  // warn: prefer std::jthread over std::thread for 'method'
+  std::thread method(&T::run, &object);
+}
+template void runMember(flags::Worker&);
+
 struct WithObject
 {
   void operator()(this WithObject, int);

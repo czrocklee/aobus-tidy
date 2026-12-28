@@ -6,8 +6,12 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
+
+sys.path.insert(0, str(Path(__file__).absolute().parent))
+from verify import host_command
 
 ROOT = Path(__file__).absolute().parents[1]
 CHECKS = ROOT / "doc/manual/checks"
@@ -15,12 +19,12 @@ CHECKS = ROOT / "doc/manual/checks"
 
 def run(*args: str) -> str:
     result = subprocess.run(
-        [tidy, f"--load={plugin}", "--quiet", *args],
+        [*host, "--quiet", *args],
         cwd=ROOT,
         env={**os.environ, "PROJECT_ROOT": str(ROOT)},
         check=False,
         capture_output=True,
-        text=True,
+        encoding="utf-8",
         timeout=120,
     )
     if result.returncode or "-load request ignored" in result.stderr:
@@ -93,7 +97,7 @@ def check_links(path: Path, text: str) -> None:
                 sys.exit(f"{path}: missing heading for {link}")
 
 
-def verify() -> None:
+def verify(empty_input: Path) -> None:
     config = '--config={Checks: "-*,aobus-*"}'
     registered = aliases(config)
     options = dump_options(config)
@@ -106,7 +110,7 @@ def verify() -> None:
         )
     check_option_index(options)
     for page in pages:
-        if f"[`{page.stem}`]({page.relative_to(ROOT)})" not in catalog:
+        if f"[`{page.stem}`]({page.relative_to(ROOT).as_posix()})" not in catalog:
             sys.exit(f"{index}: missing link to {page}")
 
     examples = 0
@@ -140,7 +144,7 @@ def verify() -> None:
             run(
                 arg,
                 "--warnings-as-errors=clang-tidy-config",
-                os.devnull,
+                str(empty_input),
                 "--",
                 "-xc++",
                 "-std=c++23",
@@ -152,5 +156,8 @@ def verify() -> None:
 
 
 if __name__ == "__main__":
-    tidy, plugin = sys.argv[1:]
-    verify()
+    host = host_command(*sys.argv[1:])
+    with tempfile.TemporaryDirectory() as directory:
+        empty = Path(directory) / "empty.cpp"
+        empty.touch()
+        verify(empty)

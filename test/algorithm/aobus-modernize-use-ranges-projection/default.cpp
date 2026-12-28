@@ -192,8 +192,17 @@ struct Frame
   int size;
 };
 #pragma pack(pop)
+#pragma pack(push, 8)
+struct Header
+{
+  typedef int UnalignedInt [[gnu::aligned(1)]];
+  char tag;
+  UnalignedInt offset;
+  int size;
+};
+#pragma pack(pop)
 
-void packed(Packet (&packets)[2], Mixed (&mixed)[2], Frame (&frames)[2])
+void packed(Packet (&packets)[2], Mixed (&mixed)[2], Frame (&frames)[2], Header (&headers)[2])
 {
   (void)std::ranges::any_of(packets, [](Packet const& packet) { return packet.size; });
   (void)std::ranges::any_of(mixed, [](Mixed const& item) { return item.size; });
@@ -201,6 +210,41 @@ void packed(Packet (&packets)[2], Mixed (&mixed)[2], Frame (&frames)[2])
   std::ranges::sort(frames, [](Frame const& a, Frame const& b) { return a.size < b.size; });
   // warn: use a member pointer as the predicate instead of a lambda
   (void)std::ranges::any_of(mixed, [](Mixed const& item) { return item.count; });
+  (void)std::ranges::any_of(headers, [](Header const& header) { return header.offset; });
+  // warn: use a member pointer as the predicate instead of a lambda
+  (void)std::ranges::any_of(headers, [](Header const& header) { return header.size; });
+}
+
+#pragma pack(push, 1)
+// Packing this unrelated base alone does not affect Natural::size.
+struct Prefix
+{
+  char lead;
+};
+struct Compact : Header
+{
+  char tail;
+};
+// Aligning the whole object does not realign the Header base after Prefix.
+struct alignas(int) Shifted
+  : Prefix
+  , Header
+{};
+#pragma pack(pop)
+struct Layered : Shifted
+{};
+struct Natural
+  : Prefix
+  , Header
+{};
+
+void packedBases(Compact (&compact)[2], Shifted (&shifted)[2], Layered (&layered)[2], Natural (&natural)[2])
+{
+  (void)std::ranges::any_of(compact, [](Compact const& row) { return row.size; });
+  (void)std::ranges::any_of(shifted, [](Shifted const& row) { return row.size; });
+  (void)std::ranges::any_of(layered, [](Layered const& row) { return row.size; });
+  // warn: use a member pointer as the predicate instead of a lambda
+  (void)std::ranges::any_of(natural, [](Natural const& row) { return row.size; });
 }
 
 #if __cplusplus >= 202302L

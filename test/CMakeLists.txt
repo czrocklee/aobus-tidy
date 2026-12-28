@@ -64,7 +64,7 @@ endforeach()
 # Reuse the regular input when its triggering code also compiles in another mode.
 add_fixture(readability/aobus-readability-use-if-init-statement/default.cpp 14 --silent)
 add_fixture(readability/aobus-readability-use-if-init-statement/default.cpp 17)
-add_fixture(algorithm/aobus-modernize-use-erase-if.cpp 17 --silent)
+add_fixture(algorithm/aobus-modernize-use-erase-if/default.cpp 17 --silent)
 add_fixture(algorithm/aobus-modernize-use-ranges-min-max.cpp 17 --silent)
 add_fixture(algorithm/aobus-modernize-use-ranges-projection/default.cpp 23)
 add_fixture(algorithm/aobus-modernize-use-starts-with.cpp 17 --silent)

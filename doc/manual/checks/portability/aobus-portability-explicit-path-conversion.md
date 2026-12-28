@@ -43,7 +43,9 @@ The paths here identify **source files containing conversions**, not the runtime
 2. `ExcludedPathPattern` exempts matching root-relative paths, with `/` separators and no leading slash. Use `^` to match from the start. Windows-style roots match case-insensitively and pass lowercase paths to the regular expressions. An empty exclusion, no usable roots or a file outside every root grants **no exemption**.
 3. `IncludedPathPattern` restores checking for matching exclusions. An empty value restores none. By itself it does not restrict checking to matching files.
 
-The longest matching root wins. If the path as written matches no root, the check also tries resolved paths through symbolic links. In a root such as `/work/link/..`, `..` refers to the parent of the link's target, which need not be `/work`.
+The longest matching root wins. If the path as written matches no root, the check also tries resolved paths through symbolic links.
+
+On POSIX, `/work/link/..` follows the link first, so `..` names the parent of the link's target, which need not be `/work`. On Windows, Win32 normalizes `C:/work/link/..` to `C:/work` before following the link.
 
 Malformed JSON, a non-array value, invalid entries or invalid regular expressions produce configuration diagnostics. Valid roots in a mixed array still apply. An empty string is not valid JSON; use `'[]'` to clear the roots.
 

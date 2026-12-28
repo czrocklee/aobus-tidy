@@ -25,6 +25,9 @@
 #include <llvm/Support/Path.h>
 #include <llvm/Support/VirtualFileSystem.h>
 
+#ifdef _WIN32
+#include <algorithm>
+#endif
 #include <cctype>
 #include <optional>
 #include <string>
@@ -39,6 +42,7 @@ namespace clang::tidy::aobus
     {
       auto path = PathBuffer{name};
 #ifdef _WIN32
+      // make_preferred also expands a leading '~', which is literal in map keys.
       std::ranges::replace(path, '\\', '/');
 #endif
       std::ignore = llvm::sys::path::remove_dots(path, true, llvm::sys::path::Style::posix);
@@ -98,8 +102,9 @@ namespace clang::tidy::aobus
                                                llvm::StringRef key,
                                                llvm::json::Value const& value)
     {
-      if (key.empty() || llvm::StringRef{source}.contains('\0') || llvm::sys::path::has_root_path(key) || key == ".." ||
-          key.starts_with("../"))
+      // Folding '..' can erase a drive prefix (C:/../a.h) or expose one (dir/../C:/a.h).
+      if (key.empty() || llvm::StringRef{source}.contains('\0') || llvm::sys::path::has_root_path(source) ||
+          llvm::sys::path::has_root_path(key) || key == ".." || key.starts_with("../"))
       {
         return invalid("path '{0}' is not relative to a root", source);
       }
