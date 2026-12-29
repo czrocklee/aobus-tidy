@@ -1,3 +1,19 @@
+diff --git a/rules/llvm/README.md b/rules/llvm/README.md
+index 93f8548c2cfc0de2d9d35d58c97e2090e3ee95a7..c6d051b2c202813b0d125bb16020f564415cdb6e 100644
+--- a/rules/llvm/README.md
++++ b/rules/llvm/README.md
+@@ -132 +132 @@ C:\tools\native\bazel.exe build --repo_env=WINDOWS_LLVM_SDK --repo_env=LLVM_COMP
+-`WINDOWS_LLVM_SDK` must contain `bin/llvm-config.exe`, `include/` and `lib/`. `LLVM_COMPRESSION_LIBS` must contain `zlib.lib` and `zstd.lib`. The rule patches private copies of Clang's `Diagnostic.h` and `Module.h` for MSVC compatibility. In LLVM's `ADT/bit.h` it suppresses C4702 only for `countr_zero_constexpr`. The installed SDK and the checker's warning settings are unchanged.
++`WINDOWS_LLVM_SDK` must contain `bin/llvm-config.exe`, `include/` and `lib/`. `LLVM_COMPRESSION_LIBS` must contain `zlib.lib` and `zstd.lib`. The rule patches private copies of Clang's `Diagnostic.h`, `Module.h` and `RecursiveASTVisitor.h` for MSVC compatibility. In LLVM's `ADT/bit.h` it suppresses C4702 only for `countr_zero_constexpr`. The installed SDK and the checker's warning settings are unchanged.
+@@ -136 +136 @@ The host uses `/external:W0` and marks the LLVM SDK, built-in directories under
+-Host compilation disables `compiler_param_file` so MSVC receives paths containing spaces intact. Keep the include list short enough to fit on the Windows command line. Linking and application builds still use the toolchain defaults.
++Host compilation disables `compiler_param_file` so MSVC receives paths containing spaces intact. Keep the include list short enough to fit on the Windows command line. Linking and application builds still use the toolchain defaults for response files. Only the host reserves 10,000,000 bytes of stack by default (`/STACK:10000000`).
+diff --git a/rules/llvm/defs.bzl b/rules/llvm/defs.bzl
+index 2ede8bef5756a18fbc553a8234658e84d9ef5435..13a4d273d1bb2f1afda5b4c415c006ab9055ad00 100644
+--- a/rules/llvm/defs.bzl
++++ b/rules/llvm/defs.bzl
+@@ -92,0 +93 @@ def clang_tidy_host(name, srcs, deps = None, visibility = None):
++        linkopts = ["/STACK:10000000"],
 diff --git a/rules/llvm/windows.bzl b/rules/llvm/windows.bzl
 index 4e26677cbf26b348b8a876859f8543869d358968..0bb0447abeaeeffa2214663198939a69b4969d8c 100644
 --- a/rules/llvm/windows.bzl
@@ -14,3 +30,33 @@ index 4e26677cbf26b348b8a876859f8543869d358968..0bb0447abeaeeffa2214663198939a69
 +    text = _repair(text, compare + "  return false;", compare + "  else\n    return false;")
 +    ctx.file("include/clang/AST/RecursiveASTVisitor.h", text, executable = False)
 +
+diff --git a/test/native.py b/test/native.py
+index 732a5b9c68807518e233ae48a649c78fc7daecb2..4054e41da7497e6d26ce04c960a15080e21a077b 100644
+--- a/test/native.py
++++ b/test/native.py
+@@ -280,0 +281,11 @@ def build_msvc(bazel, *args):
++def stack_reserve(tidy, executable):
++    headers = subprocess.check_output(
++        [tidy.with_name("llvm-readobj.exe"), "--file-headers", executable], text=True
++    )
++    for line in headers.splitlines():
++        key, _, value = line.partition(":")
++        if key.strip() == "SizeOfStackReserve":
++            return int(value, 0)
++    raise AssertionError(headers)
++
++
+@@ -289,0 +301 @@ def check_msvc(root, bazel):
++    # PostVisitStmt instantiates isSameMethod for every statement kind.
+@@ -293,0 +306 @@ def check_msvc(root, bazel):
++#include <clang/AST/RecursiveASTVisitor.h>
+@@ -298,0 +312,6 @@ def check_msvc(root, bazel):
++struct PostOrderVisitor : clang::RecursiveASTVisitor<PostOrderVisitor> {
++    bool shouldTraversePostOrder() const { return true; }
++};
++bool visit(clang::Stmt* statement) {
++    return PostOrderVisitor{}.TraverseStmt(statement);
++}
+@@ -531,0 +551,2 @@ def exercise(work, tidy, flags):
++        assert stack_reserve(tidy, checker[0]) == 10_000_000
++        assert stack_reserve(tidy, root / "bazel-bin/app.exe") != 10_000_000

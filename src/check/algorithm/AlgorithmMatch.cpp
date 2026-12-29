@@ -4,7 +4,6 @@
 #include "AlgorithmMatch.h"
 
 #include "RangeAlgorithms.h"
-#include "analysis/Equivalence.h"
 
 #include <clang/AST/ASTContext.h>
 #include <clang/AST/Decl.h>
@@ -52,8 +51,8 @@ namespace clang::tidy::aobus::algorithm
 
   namespace
   {
-    // Only an unqualified call to an inherited end() can ignore the conversion to its declaring base.
-    Expr const* objectPath(Expr const& expression, bool inheritedEnd = false)
+    // Only an unqualified member access can ignore the conversion to its declaring base.
+    Expr const* objectPath(Expr const& expression, bool unqualifiedMember = false)
     {
       auto const* node = expression.IgnoreParens();
 
@@ -61,7 +60,7 @@ namespace clang::tidy::aobus::algorithm
       {
         if (auto const kind = cast->getCastKind();
             kind != CK_NoOp && kind != CK_LValueToRValue &&
-            (!inheritedEnd || (kind != CK_DerivedToBase && kind != CK_UncheckedDerivedToBase)))
+            (!unqualifiedMember || (kind != CK_DerivedToBase && kind != CK_UncheckedDerivedToBase)))
         {
           break;
         }
@@ -101,9 +100,14 @@ namespace clang::tidy::aobus::algorithm
 
       if (auto const* member = dyn_cast<CXXMemberCallExpr>(call); member != nullptr)
       {
-        return member->getNumArgs() == 0
-                 ? RangeAccess{.range = member->getImplicitObjectArgument(), .accessor = member->getMethodDecl()}
-                 : RangeAccess{};
+        auto const* access = dyn_cast<MemberExpr>(member->getCallee()->IgnoreParens());
+
+        if (access == nullptr || member->getNumArgs() != 0)
+        {
+          return {};
+        }
+
+        return {.range = objectPath(*access->getBase(), !access->hasQualifier()), .accessor = member->getMethodDecl()};
       }
 
       if (auto const* object = dyn_cast<CXXOperatorCallExpr>(call); object != nullptr)
@@ -232,26 +236,14 @@ namespace clang::tidy::aobus::algorithm
   {
     auto const* range = nodes.getNodeAs<Expr>("range");
     auto const* end = nodes.getNodeAs<CallExpr>("end");
-    auto const* endRange = nodes.getNodeAs<Expr>("endRange");
 
-    if (auto const* member = dyn_cast<MemberExpr>(end->getCallee()->IgnoreParens());
-        member != nullptr && !member->hasQualifier())
-    {
-      endRange = objectPath(*endRange, true);
-    }
-
-    if (!isStableRange(*range, endRange))
+    if (auto const* object = endRange(*end); object == nullptr || !isStableRange(*range, object))
     {
       return false;
     }
 
-    auto const* record = range->getType()->getAsCXXRecordDecl();
-    bool const standard = record == nullptr || record->isInStdNamespace();
-    bool const usesCend = standard && accessedRange(*end, "cend", "cend") != nullptr;
+    auto const sentinel = searchEndType(*end, *range, context);
     bool const contains = nodes.getNodeAs<CallExpr>("find") != nullptr;
-
-    // A standard container's cend() names the same position, but can select a different comparison.
-    return hasStableSearchComparison(*findComparison(nodes), *end, usesCend, contains) &&
-           (standard || compareWithRangeEnd(*end, *range, context) == Equivalence::Same);
+    return !sentinel.isNull() && hasStableSearchComparison(*findComparison(nodes), *end, sentinel, contains);
   }
 } // namespace clang::tidy::aobus::algorithm

@@ -201,8 +201,9 @@ namespace tracked
 
   void fields(std::vector<Row>& rows, std::vector<Row> const& frozen, Row (&plain)[2])
   {
-    // Only the comparison with cend() uses the mixed iterator overload above.
+    // Explicit template arguments can select the same mixed comparison as cend().
     (void)(std::ranges::find(rows, 1, &Row::id) != rows.cend());
+    (void)(std::ranges::find(rows, 1, &Row::id) != std::end<std::vector<Row> const>(rows));
     (void)(std::ranges::count(rows, 1, &Row::id) > 0);
     (void)(std::ranges::count(frozen, 1, &Row::id) > 0);
     // warn: use std::ranges::contains; keep the projection
@@ -377,6 +378,8 @@ void arrays(Table const& table, int const (&row)[3], int (*grid)[3], std::list<i
 
   // warn: use std::ranges::contains instead of std::ranges::find != end
   (void)(std::ranges::find(list, 1) != list.cend());
+  // warn: use std::ranges::contains instead of std::ranges::find != end
+  (void)(std::ranges::find(list, 1) != std::end<std::list<int> const>(list));
   // warn: use std::ranges::contains instead of std::ranges::count > 0
   CHECK(std::ranges::count(v, 1) > 0);
   // warn: use !std::ranges::contains instead of std::ranges::find == end

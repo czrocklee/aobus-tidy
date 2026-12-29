@@ -118,10 +118,14 @@ The plugin, `:options` and lint targets are manual. Ordinary builds of `:module`
 Use the same two module pins as in the [Bazel example](../../example/MODULE.bazel). You can omit `local_llvm_sdk` for a Windows-only consumer. The `aobus_tidy` dependency declares `windows_llvm_sdk` itself. With the [PowerShell environment](getting-started.md#windows-x64) set up, run:
 
 ```powershell
-& "$native\bazel.exe" build --show_result=2 --repo_env=WINDOWS_LLVM_SDK --repo_env=LLVM_COMPRESSION_LIBS --linkopt=/STACK:10000000 '@aobus_tidy//:host' '@aobus_tidy//:options'
+& "$native\bazel.exe" build --show_result=2 --repo_env=WINDOWS_LLVM_SDK --repo_env=LLVM_COMPRESSION_LIBS '@aobus_tidy//:host' '@aobus_tidy//:options'
 ```
 
-Use the reported `aobus-tidy.exe` as your clang-tidy executable. Pass `--config-file=PATH` with the generated `options.json` or your own policy. For compile commands that lack Clang's builtin header path, add `"--extra-arg=-resource-dir=$native\llvm\lib\clang\23"`. The Unix Bazel analysis rules do not replay MSVC commands. The [Windows consumer test](../../script/windows.py) invokes the host directly with C++20 flags, checks a clean input and requires all four expected errors from `bad.cpp` with the example policy.
+Save the absolute paths to the reported `aobus-tidy.exe` and `options.json` in `$tidy` and `$options` before changing directories. Run `& $tidy` with `"--config-file=$options"` or your own policy. If the compile commands lack Clang's builtin header path, add `"--extra-arg=-resource-dir=$native\llvm\lib\clang\23"`.
+
+On MSVC targets in C++17 or earlier, Clang can skip the bodies of uninstantiated templates. To check them, pass `--extra-arg=-fno-delayed-template-parsing` to clang-tidy without changing the application build.
+
+The Unix Bazel analysis rules do not replay MSVC commands. The [Windows consumer test](../../script/windows.py) invokes the host directly with C++20 flags, checks a clean input and requires all four expected errors from `bad.cpp` with the example policy.
 
 ## Bazel host
 

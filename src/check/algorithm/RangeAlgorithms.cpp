@@ -5,7 +5,6 @@
 
 #include "analysis/ClassFinder.h"
 #include "analysis/Declarations.h"
-#include "analysis/Equivalence.h"
 #include "analysis/QualifiedNames.h"
 #include "analysis/SemaQuery.h"
 #include "analysis/ValueTypes.h"
@@ -268,7 +267,7 @@ namespace clang::tidy::aobus
     }
   } // namespace
 
-  bool hasStableSearchComparison(Expr const& comparison, CallExpr const& end, bool usesCend, bool contains)
+  bool hasStableSearchComparison(Expr const& comparison, CallExpr const& end, QualType sentinel, bool contains)
   {
     // A built-in comparison can still invoke a sentinel's conversion to a pointer.
     if (auto const* binary = dyn_cast<BinaryOperator>(&comparison); binary != nullptr)
@@ -318,18 +317,15 @@ namespace clang::tidy::aobus
     }
 
     auto const iterator = left == &end ? rhs : lhs;
-    auto sentinel = left == &end ? lhs : rhs;
 
-    // On a standard container cend() can select a user-defined mixed comparison via ADL.
-    // The algorithms use end(), whose type matches the iterator on these containers.
-    if (usesCend && !ASTContext::hasSameType(iterator, sentinel))
+    // Both cend() and std::end<const V>(v) can select a mixed comparison via ADL.
+    // A range with a distinct sentinel, however, can use that same sentinel in the algorithm.
+    if (!ASTContext::hasSameUnqualifiedType(end.getType(), sentinel))
     {
       if (auto const* record = iterator->getAsCXXRecordDecl(); record == nullptr || !isLibraryFunction(callee, *record))
       {
         return false;
       }
-
-      sentinel = iterator;
     }
 
     if (!contains)
@@ -347,13 +343,18 @@ namespace clang::tidy::aobus
     return comparisons.isStableForContains(named, iterator, sentinel);
   }
 
-  Equivalence compareWithRangeEnd(CallExpr const& end, Expr const& range, ASTContext const& context)
+  QualType searchEndType(CallExpr const& end, Expr const& range, ASTContext const& context)
   {
+    if (range.getType()->isArrayType())
+    {
+      return context.getArrayDecayedType(range.getType());
+    }
+
     auto* sema = semaFor(context);
 
     if (sema == nullptr || range.isTypeDependent())
     {
-      return Equivalence::Unknown;
+      return {};
     }
 
     auto query = SemaQuery{*sema, DynTypedNode::create(end)};
@@ -362,24 +363,31 @@ namespace clang::tidy::aobus
 
     if (accessor == nullptr || argument == nullptr)
     {
-      return Equivalence::Unknown;
+      return {};
     }
 
     auto const location = end.getExprLoc();
     auto const used = sema->BuildCallExpr(nullptr, accessor, location, argument, location);
-    auto const* usedEnd =
-      used.isUsable() ? resolveEnd(dyn_cast<CallExpr>(used.get()->IgnoreImplicit()), *sema) : nullptr;
-    auto const* writtenEnd = resolveEnd(&end, *sema);
 
-    if (usedEnd == nullptr || writtenEnd == nullptr || query.hasFailed())
+    if (!used.isUsable() || query.hasFailed())
     {
-      return Equivalence::Unknown;
+      return {};
     }
 
-    return declaresSameEntity(usedEnd->getDirectCallee(), writtenEnd->getDirectCallee()) &&
-               !isDispatchSuppressed(*writtenEnd)
-             ? Equivalence::Same
-             : Equivalence::Different;
+    // Standard containers guarantee the same position even for cend(). Custom ranges need proof.
+    if (auto const* record = range.getType()->getAsCXXRecordDecl(); record != nullptr && !record->isInStdNamespace())
+    {
+      auto const* usedEnd = resolveEnd(dyn_cast<CallExpr>(used.get()->IgnoreImplicit()), *sema);
+
+      if (auto const* writtenEnd = resolveEnd(&end, *sema);
+          usedEnd == nullptr || writtenEnd == nullptr || query.hasFailed() || isDispatchSuppressed(*writtenEnd) ||
+          !declaresSameEntity(usedEnd->getDirectCallee(), writtenEnd->getDirectCallee()))
+      {
+        return {};
+      }
+    }
+
+    return used.get()->getType().getUnqualifiedType();
   }
 
   QualType countElementType(Expr const& range, ASTContext const& context)

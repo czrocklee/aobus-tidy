@@ -25,9 +25,6 @@
 #include <llvm/Support/Path.h>
 #include <llvm/Support/VirtualFileSystem.h>
 
-#ifdef _WIN32
-#include <algorithm>
-#endif
 #include <cctype>
 #include <optional>
 #include <string>
@@ -40,11 +37,7 @@ namespace clang::tidy::aobus
   {
     std::string pathKey(llvm::StringRef name)
     {
-      auto path = PathBuffer{name};
-#ifdef _WIN32
-      // make_preferred also expands a leading '~', which is literal in map keys.
-      std::ranges::replace(path, '\\', '/');
-#endif
+      auto path = PathBuffer{llvm::sys::path::convert_to_slash(name)};
       std::ignore = llvm::sys::path::remove_dots(path, true, llvm::sys::path::Style::posix);
 #ifdef _WIN32
       return path.str().lower();

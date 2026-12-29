@@ -65,18 +65,19 @@ $native = 'C:\tools\aobus'
 python "$toolchain\script\native-tools.py" windows-x86_64 $native
 ```
 
-For each new shell, set `$native` to that directory. Use LLVM's stack reserve for recursive parsing. Keep the SDK for Clang's builtin headers:
+For each new shell, set `$native` to that absolute directory. Keep the SDK for Clang's builtin headers:
 
 ```powershell
 $env:WINDOWS_LLVM_SDK = "$native\llvm"
 $env:LLVM_COMPRESSION_LIBS = "$native\compression"
-& "$native\bazel.exe" build --repo_env=WINDOWS_LLVM_SDK --repo_env=LLVM_COMPRESSION_LIBS --linkopt=/STACK:10000000 //:host //:options
-$tidy = '.\bazel-bin\plugin\aobus-tidy.exe'
+& "$native\bazel.exe" build --repo_env=WINDOWS_LLVM_SDK --repo_env=LLVM_COMPRESSION_LIBS //:host //:options
+$tidy = (Resolve-Path '.\bazel-bin\plugin\aobus-tidy.exe').Path
+$options = (Resolve-Path '.\bazel-bin\lint\options.json').Path
 & $tidy '--config={}' '--checks=-*,aobus-*' --list-checks
 & $tidy '--config={}' '--checks=-*,aobus-modernize-lambda-params' test/modernize/aobus-modernize-lambda-params.cpp -- -std=c++23 "-resource-dir=$native\llvm\lib\clang\23"
 ```
 
-Expect the [lambda warnings](#reproduce-one-warning). In other examples, replace `clang-tidy --load=...` with the executable alone. To select the shared policy, use `--config-file=bazel-bin/lint/options.json` instead of `--config` and `--checks`.
+Expect the [lambda warnings](#reproduce-one-warning). In other examples, replace `clang-tidy --load=...` with the executable alone. To select the shared policy, use `"--config-file=$options"` instead of `--config` and `--checks`. The absolute `$tidy` and `$options` paths remain usable after changing directories.
 
 For the full [Windows check](../../script/windows.py), run `python -B script/windows.py C:\tools\aobus` in PowerShell with permission to create symbolic links (Developer Mode or an elevated shell). It builds the host in a separate C++20 consumer, runs the fixtures and checks each source and header. The Unix `//test:check` suite is not the Windows entry point.
 

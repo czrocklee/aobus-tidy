@@ -104,6 +104,20 @@ void test(Values const& values, Values const& different)
   (void)(std::ranges::find_if(values, positive) != values.end());
 }
 
+namespace mixed
+{
+  struct Row { int id; };
+  using Rows = std::vector<Row>;
+  constexpr bool operator!=(Rows::iterator const&, Rows::const_iterator const&) { return true; }
+  constexpr bool emptySearch()
+  {
+    Rows rows;
+    return std::ranges::find_if(rows, nonzero, &Row::id) != std::end<Rows const>(rows) &&
+           !std::ranges::any_of(rows, nonzero, &Row::id);
+  }
+  static_assert(emptySearch());
+} // namespace mixed
+
 struct Store
 {
   Values items;

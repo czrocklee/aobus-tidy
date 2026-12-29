@@ -107,16 +107,14 @@ namespace clang::tidy::aobus::algorithm
   inline auto rangeEnd()
   {
     using namespace ast_matchers;
-    auto const object = expr().bind("endRange");
     auto const memberEnd = cxxMethodDecl(hasAnyName("end", "cend"));
     auto const freeEnd = functionDecl(hasAnyName("::std::end", "::std::cend"));
     auto const rangesEnd = varDecl(hasAnyName("::std::ranges::end", "::std::ranges::cend"));
-    return expr(anyOf(cxxMemberCallExpr(callee(memberEnd), argumentCountIs(0), onImplicitObjectArgument(object)),
-                      callExpr(callee(freeEnd), argumentCountIs(1), hasArgument(0, object)),
-                      cxxOperatorCallExpr(hasOverloadedOperatorName("()"),
-                                          argumentCountIs(2),
-                                          hasArgument(0, declRefExpr(to(rangesEnd))),
-                                          hasArgument(1, object))))
+    return expr(
+             anyOf(cxxMemberCallExpr(callee(memberEnd), argumentCountIs(0)),
+                   callExpr(callee(freeEnd), argumentCountIs(1)),
+                   cxxOperatorCallExpr(
+                     hasOverloadedOperatorName("()"), argumentCountIs(2), hasArgument(0, declRefExpr(to(rangesEnd))))))
       .bind("end");
   }
 } // namespace clang::tidy::aobus::algorithm

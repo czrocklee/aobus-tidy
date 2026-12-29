@@ -121,8 +121,6 @@ def exercise(tools: Path, work: Path) -> None:
     flags += [
         "--repo_env=WINDOWS_LLVM_SDK",
         f"--repo_env=LLVM_COMPRESSION_LIBS={tools / 'compression'}",
-        # Match LLVM's MSVC stack reserve for recursive parsing.
-        "--linkopt=/STACK:10000000",
     ]
     targets = ["@aobus_tidy//:host", "@aobus_tidy//:options"]
     subprocess.run(

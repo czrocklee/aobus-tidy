@@ -1,5 +1,5 @@
 name: CI
-run-name: Windows x64 joint probe (tidy + LLVM visitor fix)
+run-name: Windows x64 joint probe (review fixes + native toolchain tests)
 
 on: workflow_dispatch
 
@@ -25,7 +25,7 @@ jobs:
           ref: 4103288815458c730a384fd68fb8fe35841a663d
           path: build/toolchain
           persist-credentials: false
-      - name: Verify pins and overlay the local LLVM fix for both Bazel workspaces
+      - name: Verify pins and overlay the toolchain changes for both Bazel workspaces
         shell: bash
         run: |
           set -euo pipefail
@@ -35,14 +35,19 @@ jobs:
           done
           git -C build/toolchain show HEAD:.bazelversion | cmp .bazelversion -
           git show HEAD:.github/windows-toolchain.patch | git -C build/toolchain apply --index --unidiff-zero -
-          blob=$(git -C build/toolchain ls-files --stage rules/llvm/windows.bzl | cut -d' ' -f2)
-          echo "LLVM overlay: $blob"
-          test "$blob" = 0bb0447abeaeeffa2214663198939a69b4969d8c
-          git -C build/toolchain diff --exit-code -- rules/llvm/windows.bzl
+          tree=$(git -C build/toolchain write-tree)
+          echo "Toolchain tree: $tree"
+          test "$tree" = 708cac1416ece7eaf8b2da3c951aaa135ccae8f6
+          git -C build/toolchain diff --exit-code
           # script/windows.py copies this file to the standalone consumer.
           printf '\ncommon "--override_module=aobus_toolchain=%s"\n' "$(cygpath -m "$PWD/build/toolchain")" >> .bazelrc
           tail -1 .bazelrc
       - name: Verify the native host and install pinned Bazel and LLVM
+        id: tools
         run: python build/toolchain/script/native-tools.py windows-x86_64 "${{ runner.temp }}/native"
+      - name: Check the toolchain visitor, fatal warnings and PE stack reserves
+        working-directory: build/toolchain
+        run: python -B test/native.py "${{ runner.temp }}/native"
       - name: Check the static host, fixtures, self-lint and standalone C++20 consumer
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         run: python -B script/windows.py "${{ runner.temp }}/native"

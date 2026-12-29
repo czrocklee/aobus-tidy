@@ -3,8 +3,6 @@
 
 #pragma once
 
-#include "analysis/Equivalence.h"
-
 #include <llvm/ADT/ArrayRef.h>
 #include <llvm/ADT/StringRef.h>
 
@@ -32,11 +30,10 @@ namespace clang::tidy::aobus
 
   /// Whether the search comparison still works with the algorithm's named iterator and sentinel. For contains,
   /// also check the final comparison of the returned iterator with the sentinel.
-  bool hasStableSearchComparison(Expr const& comparison, CallExpr const& end, bool usesCend, bool contains);
+  bool hasStableSearchComparison(Expr const& comparison, CallExpr const& end, QualType sentinel, bool contains);
 
-  /// Whether `end`, a call such as `range.end()` or `std::end(range)`, calls the same function as the algorithms of
-  /// std::ranges do to find the end of the range. The caller makes sure that both use the same object.
-  Equivalence compareWithRangeEnd(CallExpr const& end, Expr const& range, ASTContext const& context);
+  /// Type of std::ranges::end(range), or null if the written end might name a different position.
+  QualType searchEndType(CallExpr const& end, Expr const& range, ASTContext const& context);
 
   /// Type of *it, including cv-qualifiers, for a known multipass range. Unknown if shortening the traversal could
   /// skip a user-defined iterator operation.
