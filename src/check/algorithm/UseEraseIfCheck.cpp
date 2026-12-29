@@ -26,11 +26,18 @@ namespace clang::tidy::aobus
       return range != nullptr && algorithm::isStableRange(receiver, range);
     }
 
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4100)
+#endif
     // A label or an attribute can precede a statement.
     AST_MATCHER(Stmt, isStatementPrefix)
     {
       return isa<LabelStmt, AttributedStmt>(Node);
     }
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
   } // namespace
 
   void UseEraseIfCheck::registerMatchers(MatchFinder* finder)
@@ -57,7 +64,7 @@ namespace clang::tidy::aobus
   {
     auto const* erase = result.Nodes.getNodeAs<CXXMemberCallExpr>("erase");
     auto const* receiver = result.Nodes.getNodeAs<Expr>("receiver");
-    auto const* remove = dyn_cast<CallExpr>(erase->getArg(0)->IgnoreImplicitAsWritten()->IgnoreParens());
+    auto const* remove = dyn_cast<CallExpr>(erase->getArg(0)->IgnoreUnlessSpelledInSource());
 
     if (!algorithm::isEditable(*erase, *result.SourceManager) || remove == nullptr || remove->getNumArgs() != 3)
     {

@@ -1354,6 +1354,10 @@ namespace clang::tidy::aobus
       return chain;
     }
 
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4100)
+#endif
     // Filter before binding. The qualifier, not the whole type or reference,
     // determines whether the spelling belongs to a macro or system header.
     AST_POLYMORPHIC_MATCHER(hasWrittenQualifier,
@@ -1368,6 +1372,9 @@ namespace clang::tidy::aobus
     {
       return Node.isSingleDecl() && isa<UsingDirectiveDecl>(Node.getSingleDecl());
     }
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 
     ast_matchers::internal::VariadicDynCastAllOfMatcher<Stmt, ConceptSpecializationExpr> const
       conceptSpecializationExpr; // NOLINT(readability-identifier-naming) -- matcher spelling

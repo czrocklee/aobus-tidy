@@ -20,14 +20,20 @@
 #include <clang/AST/Type.h>
 #include <clang/ASTMatchers/ASTMatchFinder.h>
 #include <clang/ASTMatchers/ASTMatchers.h>
+#include <clang/Basic/AddressSpaces.h>
 #include <clang/Basic/LLVM.h>
+#include <clang/Basic/LangOptions.h>
+#include <clang/Basic/TargetCXXABI.h>
+#include <clang/Basic/TargetInfo.h>
+#include <llvm/ADT/STLExtras.h>
 
-using namespace clang::ast_matchers;
+using clang::ast_matchers::MatchFinder;
 
 namespace clang::tidy::aobus
 {
   void UseRangesProjectionCheck::registerMatchers(MatchFinder* finder)
   {
+    using namespace clang::ast_matchers;
     auto const predicate = varDecl(hasAnyName("::std::ranges::any_of",
                                               "::std::ranges::all_of",
                                               "::std::ranges::none_of",
@@ -64,10 +70,56 @@ namespace clang::tidy::aobus
     }
 
     // Invoking a data member pointer returns a reference, which a packed field might not be aligned for.
-    bool isPacked(FieldDecl const& field)
+    bool isPacked(FieldDecl const& field, Expr const* object)
     {
-      auto const* record = field.getParent();
-      return field.hasAttr<PackedAttr>() || record->hasAttr<PackedAttr>() || record->hasAttr<MaxFieldAlignmentAttr>();
+      auto const type = field.getType();
+
+      if (field.hasAttr<PackedAttr>() || type->isDependentType() || type->isIncompleteType())
+      {
+        return true;
+      }
+
+      auto const& context = field.getASTContext();
+      auto const required = context.getTypeAlign(type.getCanonicalType());
+      auto const defaultLimit = context.getLangOpts().PackStruct * context.getCharWidth();
+      bool const packedByDefault = defaultLimit != 0 && defaultLimit < required;
+      auto const& target = context.getTargetInfo();
+      auto const packed = [required, packedByDefault, &target](QualType parent)
+      {
+        auto const* declaration = parent->getAsCXXRecordDecl();
+        auto const* record = declaration != nullptr ? declaration->getDefinition() : nullptr;
+
+        if (record == nullptr || record->hasAttr<PackedAttr>())
+        {
+          return true;
+        }
+
+        auto const* limit = record->getAttr<MaxFieldAlignmentAttr>();
+
+        if (limit == nullptr)
+        {
+          return packedByDefault;
+        }
+
+        // Clang's Microsoft layout builder ignores pack overrides wider than a pointer.
+        auto const alignment = limit->getAlignment();
+        return alignment < required || (packedByDefault && target.getCXXABI().isMicrosoft() &&
+                                        alignment > target.getPointerWidth(LangAS::Default));
+      };
+
+      // A packed intermediate class can shift a base even when the element itself is aligned.
+      // Only the bases on the path to this field matter.
+      while (auto const* cast = dyn_cast<ImplicitCastExpr>(object->IgnoreParens()))
+      {
+        if (llvm::any_of(cast->path(), [&](CXXBaseSpecifier const* base) { return packed(base->getType()); }))
+        {
+          return true;
+        }
+
+        object = cast->getSubExpr();
+      }
+
+      return context.getTypeAlign(type) < required || packed(object->getType());
     }
 
     FieldDecl const* projectedField(Expr const* expr, ParmVarDecl const* parameter)
@@ -80,7 +132,8 @@ namespace clang::tidy::aobus
       }
 
       auto const* field = dyn_cast<FieldDecl>(member->getMemberDecl());
-      return field != nullptr && !field->isBitField() && !field->getType()->isReferenceType() && !isPacked(*field)
+      return field != nullptr && !field->isBitField() && !field->getType()->isReferenceType() &&
+                 !isPacked(*field, member->getBase())
                ? field
                : nullptr;
     }

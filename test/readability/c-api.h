@@ -13,6 +13,7 @@ extern "C" void quick_exit(int);
 extern "C" void _Exit(int);
 #if defined(__cpp_char8_t)
 extern "C" decltype(sizeof(0)) c8rtomb(char*, char8_t, void*);
+extern "C" decltype(sizeof(0)) mbrtoc8(char8_t*, char const*, decltype(sizeof(0)), void*);
 #endif
 extern "C" int choose_size(void const*, ...);
 extern "C" int only_size(void const*, ...);

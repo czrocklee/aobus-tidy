@@ -94,8 +94,8 @@ void localNames(char const* text)
 void overloads(float narrow, double wide, int whole)
 {
   // The std:: overload returns float, so the replacement can change the type and the value.
-  // libc++ also declares it in the global namespace.
-#ifndef _LIBCPP_VERSION
+  // libc++ and MSVC STL also declare it in the global namespace.
+#if !defined(_LIBCPP_VERSION) && !defined(_MSVC_STL_VERSION)
   static_assert(sizeof(::sqrt(narrow)) >= sizeof(std::sqrt(narrow)) && sizeof(std::sqrt(narrow)) == sizeof(float));
   (void)::sqrt(narrow);
   (void)::abs(-2.5);
@@ -124,8 +124,8 @@ struct Number
 };
 void conversions(Number number, double wide)
 {
-  // The std:: overloads would make these ambiguous. libc++ also declares them in the global namespace.
-#ifndef _LIBCPP_VERSION
+  // The std:: overloads would make these ambiguous. libc++ and MSVC STL also declare them globally.
+#if !defined(_LIBCPP_VERSION) && !defined(_MSVC_STL_VERSION)
   (void)::acos(number);
   (void)::abs(number);
 #endif

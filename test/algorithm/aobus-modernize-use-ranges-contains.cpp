@@ -197,15 +197,45 @@ namespace tracked
 
   Row& operator*(std::vector<Row>::iterator&);
   bool operator!=(std::vector<Row>::const_iterator&, std::vector<Row>::const_iterator&);
+  bool operator!=(std::vector<Row>::iterator const&, std::vector<Row>::const_iterator const&) { return true; }
 
   void fields(std::vector<Row>& rows, std::vector<Row> const& frozen, Row (&plain)[2])
   {
+    // Explicit template arguments can select the same mixed comparison as cend().
+    (void)(std::ranges::find(rows, 1, &Row::id) != rows.cend());
+    (void)(std::ranges::find(rows, 1, &Row::id) != std::end<std::vector<Row> const>(rows));
     (void)(std::ranges::count(rows, 1, &Row::id) > 0);
     (void)(std::ranges::count(frozen, 1, &Row::id) > 0);
     // warn: use std::ranges::contains; keep the projection
     (void)(std::ranges::count(plain, 1, &Row::id) > 0);
   }
+
+#ifdef __cpp_lib_ranges_as_const
+  // Volatile elements rule out shortening count, but find still needs the mixed comparison check.
+  using Pointers = std::span<Row* volatile>;
+  constexpr bool operator!=(Pointers::iterator const&, Pointers::const_iterator const&) { return true; }
+  constexpr Pointers empty;
+  static_assert(std::ranges::find(empty, 3, &Row::id) != empty.cend());
+#endif
 } // namespace tracked
+
+// Only a temporary search result selects these overloads, with a named or a temporary end.
+namespace temporary
+{
+  struct Row
+  {
+    int id;
+  };
+  using Rows = std::list<Row>;
+  bool operator!=(Rows::iterator&&, Rows::iterator&) { return true; }
+  bool operator!=(Rows::const_iterator&&, Rows::const_iterator&&) { return true; }
+
+  void fields(Rows& rows, Rows const& frozen)
+  {
+    (void)(std::ranges::count(rows, 3, &Row::id) > 0);
+    (void)(std::ranges::count(frozen, 3, &Row::id) > 0);
+  }
+} // namespace temporary
 
 struct Row
 {
@@ -348,6 +378,8 @@ void arrays(Table const& table, int const (&row)[3], int (*grid)[3], std::list<i
 
   // warn: use std::ranges::contains instead of std::ranges::find != end
   (void)(std::ranges::find(list, 1) != list.cend());
+  // warn: use std::ranges::contains instead of std::ranges::find != end
+  (void)(std::ranges::find(list, 1) != std::end<std::list<int> const>(list));
   // warn: use std::ranges::contains instead of std::ranges::count > 0
   CHECK(std::ranges::count(v, 1) > 0);
   // warn: use !std::ranges::contains instead of std::ranges::find == end
@@ -362,10 +394,78 @@ struct Whole
   constexpr int const* end() const { return data + 3; }
 };
 constexpr Whole whole;
+static_assert(!(std::ranges::find(items, Element{2}) != items->end()));
+#ifdef __cpp_lib_ranges_contains
+static_assert(std::ranges::contains(items, Element{2}));
+#endif
+
+constexpr auto namedEnd = bounded.end();
+static_assert(std::ranges::find(bounded, 2) == bounded.end());
+static_assert(std::ranges::find(bounded, 2) != namedEnd);
+static_assert(std::ranges::next(converting.begin(), std::ranges::end(converting)) == converting.data + 2);
+static_assert(std::ranges::find(converting, 3) != converting.end());
+static_assert(std::ranges::find(wrapping, 3) != wrapping.end());
+static_assert(std::ranges::find(direct, 3) != direct.end());
+static_assert(std::ranges::find(indirect, 3) != indirect.end());
+constexpr auto indirectEnd = indirect.end();
+static_assert(!(std::ranges::find(indirect, 3) != indirectEnd));
+static_assert(std::ranges::find(sliced, 2) == sliced.end());
+constexpr auto slicedEnd = std::ranges::end(sliced);
+static_assert(std::ranges::find(sliced, 2) != slicedEnd);
+// warn: use std::ranges::contains instead of std::ranges::find != end
+static_assert(std::ranges::find(plain, 2) != plain.end());
+
+// contains can compare a temporary search result with a named sentinel using != even for an original ==.
+struct MixedEnd
+{
+  Position last;
+  friend constexpr bool operator==(Position p, MixedEnd const& s) { return p == s.last; }
+  friend constexpr bool operator!=(Position&&, MixedEnd&) { return true; }
+};
+constexpr InheritedEnd<MixedEnd> mixed;
+static_assert(std::ranges::find(mixed, 3) == mixed.end());
+static_assert(!(mixed.end() != std::ranges::find(mixed, 3)));
+static_assert([] {
+  auto last = mixed.end();
+  return std::ranges::find(mixed, 3) != last;
+}());
+
+// MSVC's contains stores the iterator in a const local. Only that comparison loses constexpr.
+struct ConstResultEnd
+{
+  Position last;
+  friend constexpr bool operator==(Position p, ConstResultEnd const& s) { return p == s.last; }
+  friend constexpr bool operator!=(Position p, ConstResultEnd const& s) { return p != s.last; }
+  template<class T> requires std::same_as<T, Position const&>
+  friend bool operator!=(T&& p, ConstResultEnd&& s) { return p != s.last; }
+};
+constexpr InheritedEnd<ConstResultEnd> constResult;
+static_assert(std::ranges::find(constResult, 3) == constResult.end());
+static_assert(std::ranges::find(constResult, 2) != constResult.end());
+
 static_assert((std::ranges::find(limited, 2) != limited.end()).result);
 static_assert(&(std::ranges::find(limited, 2) == limited.end()) == &Limit::answers[0]);
-// warn: use !std::ranges::contains instead of std::ranges::find == end
+// The reversed == returns bool, but contains would have to convert a Verdict from !=.
 static_assert(limited.end() == std::ranges::find(limited, 4));
+// warn: use !std::ranges::contains instead of std::ranges::find == end
+static_assert(plain.end() == std::ranges::find(plain, 4));
+
+// A loop can use the explicit conversion. Returning the same comparison as bool calls operator int instead.
+struct TestResult
+{
+  bool value;
+  constexpr explicit operator bool() const { return value; }
+  operator int() const { return value; }
+};
+struct ProxyEnd
+{
+  Position last;
+  friend constexpr bool operator==(Position p, ProxyEnd s) { return p == s.last; }
+  friend constexpr TestResult operator!=(Position p, ProxyEnd s) { return {p != s.last}; }
+};
+constexpr InheritedEnd<ProxyEnd> proxyRange;
+static_assert(std::sentinel_for<ProxyEnd, Position>);
+static_assert(std::ranges::find(proxyRange, 3) == proxyRange.end());
 
 static_assert(std::ranges::find(prefix, 2) == prefix.end());
 static_assert(std::ranges::find(prefix, 2) != end(prefix));

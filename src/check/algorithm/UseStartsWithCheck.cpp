@@ -19,12 +19,13 @@
 #include <array>
 #include <cstdint>
 
-using namespace clang::ast_matchers;
+using clang::ast_matchers::MatchFinder;
 
 namespace clang::tidy::aobus
 {
   void UseStartsWithCheck::registerMatchers(MatchFinder* finder)
   {
+    using namespace clang::ast_matchers;
     // A custom traits::length need not stop at the first zero code unit.
     auto const traits = recordType(hasDeclaration(classTemplateSpecializationDecl(hasName("::std::char_traits"))));
     auto const stringType =

@@ -78,7 +78,9 @@ template <class Mutex> struct [[nodiscard]] LockView
   std::array<std::unique_lock<Mutex>*, 2> locks;
 };
 static_assert(!std::is_copy_constructible_v<PairGuard<std::mutex>>);
+#ifndef _MSVC_STL_VERSION
 static_assert(std::is_copy_constructible_v<EmptyGuard<std::mutex>>);
+#endif
 static_assert(std::is_copy_constructible_v<LockView<std::mutex>>);
 
 // An explicit instantiation does not spell the attribute.

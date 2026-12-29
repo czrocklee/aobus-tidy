@@ -22,11 +22,11 @@ Build from source against **the same LLVM/Clang SDK as the clang-tidy host**. Us
 | --- | --- |
 | Linux x86-64 | Supported with LLVM/Clang 23.1.3 and libstdc++. |
 | macOS 15 Intel and ARM64 | Supported with the [native LLVM 23.1.7 SDK](doc/manual/getting-started.md#macos), libc++ and Xcode. Both architectures must pass [CI](https://github.com/czrocklee/aobus-tidy/actions/workflows/ci.yml) before release. |
-| Windows | The CMake module does not support Windows. A statically linked host would need a separate build and test path. |
+| Windows x64 | [Bazel static host](doc/manual/getting-started.md#windows-x64) with MSVC and LLVM 23.1.3. No DLL, `--load` or CMake plugin. |
 
 ## Build and run
 
-On macOS, follow the [native build instructions](doc/manual/getting-started.md#macos). On Linux, enter `nix-shell --pure` in the source directory for the [pinned tools](shell.nix) or install the [build prerequisites](doc/manual/getting-started.md#choose-a-toolchain). Building the plugin requires C++26. You do not need to change your project’s C++ standard to lint it with Aobus.
+On Windows, [build and run `aobus-tidy.exe`](doc/manual/getting-started.md#windows-x64) instead of loading a plugin. On macOS, follow the [native build instructions](doc/manual/getting-started.md#macos). On Linux, enter `nix-shell --pure` in the source directory for the [pinned tools](shell.nix) or install the [build prerequisites](doc/manual/getting-started.md#choose-a-toolchain). Building the plugin requires C++26. You do not need to change your project’s C++ standard to lint it with Aobus.
 
 ```sh
 # Linux x86-64
@@ -61,7 +61,7 @@ Review [overlapping policies](doc/manual/adoption.md#choose-one-policy-for-each-
 
 ## Try a pinned source archive
 
-Download the source `.tar.gz` for a [GitHub release](https://github.com/czrocklee/aobus-tidy/releases) and obtain its trusted SHA-256 independently. From the source directory, replace `ARCHIVE` with the file path and `SHA256` with the digest:
+Download the source `.tar.gz` for a [GitHub release](https://github.com/czrocklee/aobus-tidy/releases) and obtain its trusted SHA-256 independently. The smoke tests use Python 3.9 or newer to verify the diagnostics. From the source directory, replace `ARCHIVE` with the file path and `SHA256` with the digest:
 
 ```sh
 ./script/check-bazel.sh ARCHIVE SHA256  # Bazel
@@ -76,15 +76,15 @@ Both tests build C++20 samples. Expect `lint-bad` to fail: the script succeeds o
 
 After [building the plugin](#build-and-run), check registration with `clang-tidy --load="$plugin" --config='{}' --checks='-*,aobus-*' --list-checks`.
 
-The plugin and tests are manual. `bazel build //...` skips them and does not need an LLVM SDK. Recursive builds and `bazel test //test:check` still load `//lint` and require a toolchain with [shared options support](doc/manual/integration.md#bazel-plugin). The full suite combines `//test:fixtures` (the same cases as CTest), `//test:self-lint` (`//lint` for independent source and header checks and `//test:lint-policy` for the license policy) and `//plugin:format_check`. None needs a CMake build.
+The plugin, static host and tests are manual. `bazel build //...` skips them and does not need an LLVM SDK. Recursive builds and `bazel test //test:check` still load `//lint` and require a toolchain with [shared options support](doc/manual/integration.md#bazel-plugin). The full suite combines `//test:fixtures` (the same cases as CTest), `//test:self-lint` (`//lint` for independent source and header checks and `//test:lint-policy` for the license policy) and `//plugin:format_check`. None needs a CMake build.
 
 `bazel run //plugin:format` formats [src/](src/) and the C++ [examples](example/) with the [pinned toolchain](MODULE.bazel) style. It skips the intentionally nonconforming [fixtures](test/). Review the inserted control-flow braces, especially around macros.
 
-Use [`@aobus_tidy//:plugin`](doc/manual/integration.md#bazel-plugin) for clang-tidy analysis, or [embed the sources](doc/manual/integration.md#bazel-host) in your own host. Do not register the checks twice.
+Use [`@aobus_tidy//:plugin`](doc/manual/integration.md#bazel-plugin) on Linux and macOS, [`@aobus_tidy//:host`](doc/manual/integration.md#windows-host) on Windows, or [embed the sources](doc/manual/integration.md#bazel-host) in your own host. Do not register the checks twice.
 
 ## Check the plugin itself
 
-Run `./script/check-bazel.sh` without arguments to build the plugin from the working tree, run the full `//test:check` suite and verify the C++20 example as a separate Bazel module.
+On Windows, use the [static host checks](doc/manual/getting-started.md#windows-x64). On Linux and macOS, run `./script/check-bazel.sh` without arguments to build the plugin from the working tree, run the full `//test:check` suite and verify the C++20 example as a separate Bazel module.
 
 For the [standalone CMake build](CMakeLists.txt), use the Ninja presets with `clang++`, then test the C++20 consumer against the local checkout:
 

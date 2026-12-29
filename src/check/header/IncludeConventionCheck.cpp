@@ -45,6 +45,10 @@ namespace clang::tidy::aobus
 {
   namespace
   {
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4100)
+#endif
     // NOLINTNEXTLINE(readability-identifier-naming) -- AST_MATCHER_P uses one name for a parameter and a private field.
     AST_MATCHER_P(Decl, precedesMainFileInclude, SourceLocation const*, lastInclude)
     {
@@ -63,6 +67,9 @@ namespace clang::tidy::aobus
       return begin.isValid() && sm.isBeforeInSLocAddrSpace(begin, *lastInclude) && sm.isWrittenInMainFile(begin) &&
              sm.isInMainFile(begin);
     }
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 
     class IncludeConventionPPCallbacks final : public PPCallbacks
     {

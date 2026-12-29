@@ -3,6 +3,10 @@
 
 #pragma once
 
+#include <concepts>
+#include <optional>
+#include <type_traits>
+
 // A search calls the free end() if the member does not return a sentinel.
 struct Prefix
 {
@@ -127,3 +131,106 @@ struct WithLimit
   constexpr Limit end() const { return {data + 2}; }
 };
 constexpr WithLimit limited;
+
+// items->end() stops after the first element, not at the end of the array.
+struct Element
+{
+  int value;
+  constexpr Element const* end() const { return this + 1; }
+  constexpr bool operator==(Element const&) const = default;
+};
+constexpr Element items[]{{1}, {2}};
+
+// The search loop compares a named sentinel. Comparing the temporaries can call a different overload.
+struct Boundary
+{
+  int const* last;
+  constexpr bool operator==(int const* p) const& { return p == last; }
+  constexpr bool operator==(int const*) && { return true; }
+  friend constexpr bool operator!=(int const*&&, Boundary&&) { return false; }
+};
+template<class End>
+struct Bounded
+{
+  int data[2]{1, 2};
+  constexpr int const* begin() const { return data; }
+  constexpr End end() const { return {data + 2}; }
+};
+template<class End>
+struct InheritedEnd : Bounded<End> {};
+constexpr InheritedEnd<Boundary> bounded;
+
+using Position = int const*;
+// ranges::end drops the top-level const. Moving its result into an iterator must still yield the real end.
+struct ConvertingEnd
+{
+  Position last;
+  constexpr operator Position() const& { return last; }
+  constexpr operator Position() && { return last; }
+  constexpr operator Position() const&& { return nullptr; }
+};
+constexpr InheritedEnd<ConvertingEnd const> converting;
+
+// The optional constructor forwards the sentinel's value category to StoredEnd.
+struct WrappedEnd
+{
+  Position last;
+};
+struct StoredEnd
+{
+  Position last;
+  constexpr StoredEnd(WrappedEnd const& s) : last{s.last} {}
+  constexpr StoredEnd(WrappedEnd&&) : last{nullptr} {}
+};
+constexpr bool operator==(Position p, std::optional<StoredEnd> const& s) { return p == s->last; }
+constexpr InheritedEnd<WrappedEnd> wrapping;
+
+// Neither operand converts, but only a named sentinel binds to T&.
+struct DirectEnd
+{
+  Position last;
+  template<class T> requires std::same_as<std::remove_cv_t<T>, DirectEnd>
+  friend constexpr bool operator==(Position p, T& s) { return p == s.last; }
+  template<class T, class U> requires std::same_as<T, Position> && std::same_as<U, DirectEnd>
+  friend constexpr bool operator==(T, U) { return false; }
+};
+constexpr InheritedEnd<DirectEnd> direct;
+
+struct PlainEnd
+{
+  Position last;
+  friend constexpr bool operator==(Position p, PlainEnd s) { return p == s.last; }
+};
+constexpr InheritedEnd<PlainEnd> plain;
+
+// The trivial copy into operator== hides which reference the conversion supplied.
+template<class End>
+struct IndirectEnd
+{
+  End exact, other{nullptr};
+  constexpr operator End const&() const& { return exact; }
+  constexpr operator End const&() && { return other; }
+};
+constexpr InheritedEnd<IndirectEnd<PlainEnd>> indirect;
+
+// ranges::end copies the base subobject. The member end() preserves the override.
+struct VirtualEnd
+{
+  Position last{};
+  virtual constexpr Position position() const { return last; }
+  friend constexpr bool operator==(Position p, VirtualEnd const& s) { return p == s.position(); }
+};
+struct ShortEnd : VirtualEnd
+{
+  constexpr ShortEnd(Position p) { last = p; }
+  constexpr Position position() const override { return last - 1; }
+};
+struct SliceBase
+{
+  int data[2]{1, 2};
+  ShortEnd stop{data + 2};
+  constexpr Position begin() const { return data; }
+  constexpr VirtualEnd const& end() const { return stop; }
+};
+struct Sliced : SliceBase {};
+constexpr Sliced sliced;

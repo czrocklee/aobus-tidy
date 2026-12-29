@@ -14,7 +14,7 @@ void overloads(double value, float narrow, int integer)
   (void)::abs(narrow);
   // warn: C standard library function 'abs' should use 'std::abs'
   (void)::abs(integer);
-#ifndef _LIBCPP_VERSION
+#if !defined(_LIBCPP_VERSION) && !defined(_MSVC_STL_VERSION)
   (void)::abs(std::complex<double>{value});
 #endif
 }
@@ -26,8 +26,8 @@ void overloads(double value, float narrow, int integer)
 
 #include <type_traits>
 
-#ifndef _LIBCPP_VERSION
-// std:: selects the overload for float, and none for an integer. In libc++, :: finds the same overloads.
+#if !defined(_LIBCPP_VERSION) && !defined(_MSVC_STL_VERSION)
+// std:: selects the overload for float, and none for an integer. In libc++ and MSVC STL, :: finds the same overloads.
 auto root = ::sqrt({1.f});
 auto integer = ::sqrt({1});
 auto converted = ::sqrt(1.f);
@@ -54,6 +54,80 @@ auto text = ::atoi({"1"});
 --- library.h
 extern "C" double sqrt(double);
 extern "C" int atoi(char const*);
+
+=== aligned_alloc_before_cxx17
+std: 14
+flags: --target=x86_64-unknown-linux-gnu
+--- main.cpp
+#include "library.h"
+
+auto buffer = ::aligned_alloc(16, 32);
+--- library.h
+extern "C" void* aligned_alloc(decltype(sizeof 0), decltype(sizeof 0));
+
+=== aligned_alloc_without_the_cpp_header
+std: 17
+flags: --target=x86_64-unknown-linux-gnu
+--- main.cpp
+#include "library.h"
+
+// warn: C standard library function 'aligned_alloc' should use 'std::aligned_alloc'
+auto buffer = ::aligned_alloc(16, 32);
+--- library.h
+extern "C" void* aligned_alloc(decltype(sizeof 0), decltype(sizeof 0));
+
+=== msvc_aligned_alloc_without_std_import
+std: 17
+flags: --target=x86_64-pc-windows-msvc
+--- main.cpp
+#include "library.h"
+
+auto buffer = ::aligned_alloc(16, 32);
+// warn: C standard library function 'atoi' should use 'std::atoi'
+auto value = ::atoi("1");
+--- library.h
+extern "C" void* aligned_alloc(decltype(sizeof 0), decltype(sizeof 0));
+extern "C" int atoi(char const*);
+
+=== msvc_aligned_alloc_with_std_import
+std: 17
+flags: --target=x86_64-pc-windows-msvc
+--- main.cpp
+#include "library.h"
+
+// warn: C standard library function 'aligned_alloc' should use 'std::aligned_alloc'
+auto buffer = ::aligned_alloc(16, 32);
+--- library.h
+extern "C" void* aligned_alloc(decltype(sizeof 0), decltype(sizeof 0));
+namespace std { using ::aligned_alloc; }
+
+=== utf8_conversions_without_the_cpp_header
+std: 20
+flags: --target=x86_64-unknown-linux-gnu
+--- main.cpp
+#include "library.h"
+
+// warn: C standard library function 'c8rtomb' should use 'std::c8rtomb'
+auto encoded = ::c8rtomb(nullptr, u8'a', nullptr);
+// warn: C standard library function 'mbrtoc8' should use 'std::mbrtoc8'
+auto decoded = ::mbrtoc8(nullptr, "a", 1, nullptr);
+--- library.h
+using size_t = decltype(sizeof 0);
+extern "C" size_t c8rtomb(char*, char8_t, void*);
+extern "C" size_t mbrtoc8(char8_t*, char const*, size_t, void*);
+
+=== msvc_utf8_conversions_without_std_imports
+std: 20
+flags: --target=x86_64-pc-windows-msvc
+--- main.cpp
+#include "library.h"
+
+auto encoded = ::c8rtomb(nullptr, u8'a', nullptr);
+auto decoded = ::mbrtoc8(nullptr, "a", 1, nullptr);
+--- library.h
+using size_t = decltype(sizeof 0);
+extern "C" size_t c8rtomb(char*, char8_t, void*);
+extern "C" size_t mbrtoc8(char8_t*, char const*, size_t, void*);
 
 === lookup_in_a_standard_specialization
 checks: aobus-readability-std-c-library-qualification,aobus-readability-redundant-namespace-qualification

@@ -155,7 +155,9 @@ namespace
     void operator()(int* value) const;
     int count;
   };
-  std::unique_ptr<int, Deleter> owner{nullptr, Deleter{}};
+  // Storing the deleter by value can make the library query is_final_v<Deleter>.
+  Deleter deleter{};
+  std::unique_ptr<int, Deleter&> owner{nullptr, deleter};
   // warn: concrete class 'Element' should be marked 'final'
   class Element
   {

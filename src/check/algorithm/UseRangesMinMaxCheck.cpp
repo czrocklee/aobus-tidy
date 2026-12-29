@@ -23,12 +23,13 @@
 #include <llvm/ADT/ArrayRef.h>
 #include <llvm/ADT/STLExtras.h>
 
-using namespace clang::ast_matchers;
+using clang::ast_matchers::MatchFinder;
 
 namespace clang::tidy::aobus
 {
   void UseRangesMinMaxCheck::registerMatchers(MatchFinder* finder)
   {
+    using namespace clang::ast_matchers;
     auto const function =
       callee(functionDecl(hasAnyName("::std::min_element", "::std::max_element")).bind("algorithm"));
     auto const object = hasArgument(

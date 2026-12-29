@@ -19,10 +19,9 @@ filegroup(
         "BUILD.bazel",
         "CMakeLists.txt",
         "MODULE.bazel",
-    ] + glob([
-        "*.cpp",
-        "*.sh",
-    ]),
+        "check-diagnostics.sh",
+        "smoke.sh",
+    ] + glob(["*.cpp"]),
     tags = ["manual"],
     visibility = ["//:__pkg__"],
 )

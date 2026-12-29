@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -12,12 +13,26 @@ TEST = Path(__file__).absolute().parents[1] / "test"
 WARNING = re.compile(r"(.+):(\d+):(\d+): warning: (.*) \[([^]]+)\]")
 
 
+def host_command(tidy: str, plugin: str) -> list[str]:
+    if plugin != "-":
+        return [tidy, f"--load={plugin}"]
+    if sys.platform == "win32":
+        resources = Path(os.environ["WINDOWS_LLVM_SDK"]) / "lib/clang/23"
+        return [
+            tidy,
+            f"--extra-arg-before=-resource-dir={resources}",
+            "--extra-arg-before=-fno-delayed-template-parsing",
+            "--extra-arg-before=-D_CRT_SECURE_NO_WARNINGS",
+        ]
+    return [tidy]
+
+
 def run(*args: str, quiet: bool = True) -> str:
     options = ["--use-color=false", "--quiet"] if quiet else []
     result = subprocess.run(
-        [tidy, f"--load={plugin}", *options, *args],
+        [*host, *options, *args],
         check=False,
-        text=True,
+        encoding="utf-8",
         capture_output=True,
         timeout=120,
     )
@@ -30,6 +45,10 @@ def run(*args: str, quiet: bool = True) -> str:
             f"clang-tidy exited with {result.returncode}\n{result.stdout}{result.stderr}"
         )
     return result.stdout
+
+
+def lint_inputs(root: Path) -> set[Path]:
+    return {p for p in (root / "src").rglob("*") if p.suffix in {".cpp", ".h"}}
 
 
 def check_inputs() -> list[Path]:
@@ -142,15 +161,20 @@ def expected_warnings(lines: list[str]) -> dict[int, Marker]:
     return expected
 
 
+def config_json(settings: dict[str, object]) -> str:
+    # LLVM's YAML reader does not combine escaped UTF-16 surrogate pairs.
+    return json.dumps(settings, ensure_ascii=False)
+
+
 def fixture_config(source: Path, alias: str, omit: str) -> str:
     checks = f"-*,{alias}"
     values = read_options(source)
     if not values and not omit:
-        return json.dumps({"Checks": checks})
+        return config_json({"Checks": checks})
     if omit:
         del values[omit]
     options = {f"{alias}.{key}": value for key, value in values.items()}
-    config = json.dumps({"Checks": checks, "CheckOptions": options})
+    config = config_json({"Checks": checks, "CheckOptions": options})
     run(f"--config={config}", "--verify-config")
     dumped = run(f"--config={config}", "--dump-config")
     missing = options.keys() - option_keys(dumped)
@@ -221,6 +245,7 @@ def verify(
 
 if __name__ == "__main__":
     tidy, plugin, fixture, *flags = sys.argv[1:]
+    host = host_command(tidy, plugin)
     if fixture == "--registry":
         verify_registry()
     elif fixture == "--lint-policy":
@@ -230,7 +255,7 @@ if __name__ == "__main__":
             sys.exit("--lint-policy requires public and self-lint --config-file=PATH")
         public, strict = flags
         for policy in (public, strict):
-            verify_policy([tidy, f"--load={plugin}", policy])
+            verify_policy([*host, policy])
         license_case = TEST / "header/aobus-license-header/custom.cpp"
         verify(license_case, "-std=c++23", config_file=public, silent=True)
         verify(license_case, "-std=c++23", config_file=strict)

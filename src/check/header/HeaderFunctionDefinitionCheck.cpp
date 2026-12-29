@@ -30,6 +30,10 @@ namespace clang::tidy::aobus
 {
   namespace
   {
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4100)
+#endif
     // The name and the start of the definition can expand in different files.
     AST_MATCHER(FunctionDecl, isNamedInMainFile)
     {
@@ -37,6 +41,9 @@ namespace clang::tidy::aobus
       auto const location = sm.getExpansionLoc(Node.getLocation());
       return location.isValid() && sm.isWrittenInMainFile(location);
     }
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 
     bool isLambdaCallOperator(FunctionDecl const& function)
     {

@@ -22,7 +22,7 @@
 
 #include <algorithm>
 
-using namespace clang::ast_matchers;
+using clang::ast_matchers::MatchFinder;
 
 namespace clang::tidy::aobus
 {
@@ -146,6 +146,8 @@ namespace clang::tidy::aobus
 
   void AsyncFunctionNamingCheck::registerMatchers(MatchFinder* finder)
   {
+    using namespace clang::ast_matchers;
+
     if (!_taskTypes.empty() && !_suffix.empty())
     {
       finder->addMatcher(functionDecl(unless(isExpansionInSystemHeader())).bind("function"), this);

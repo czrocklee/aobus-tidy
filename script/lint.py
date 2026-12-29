@@ -9,7 +9,7 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from verify import verify_policy
+from verify import lint_inputs, verify_policy
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -66,7 +66,7 @@ def main() -> int:
     options = parser.parse_args()
     if options.j < 1:
         parser.error("-j must be positive")
-    inventory = {p for p in (ROOT / "src").rglob("*") if p.suffix in {".cpp", ".h"}}
+    inventory = lint_inputs(ROOT)
     selected = {p.resolve() for p in options.files} or inventory
     if selected - inventory:
         parser.error(f"Not a plugin source or header: {min(selected - inventory)}")

@@ -5,6 +5,7 @@
 #include <array>
 #include <functional>
 #include <iterator>
+#include <set>
 #include <vector>
 
 using Values = std::vector<int>;
@@ -36,6 +37,14 @@ void test(Values& v, Values& w)
   auto const& ref = *std::max_element(v.begin(), v.end());
   auto nested = *std::next(std::min_element(v.begin(), v.end()));
   *std::min_element(v.begin(), v.end()) = 0;
+}
+
+// In the MSVC STL, set inherits begin() and end() from its tree implementation.
+void inherited(std::set<int> const& values, std::set<int> const& other)
+{
+  // warn: use std::ranges::min instead of dereferencing min_element
+  int low = *std::min_element(values.begin(), values.end());
+  int mixed = *std::max_element(values.begin(), other.end());
 }
 
 int maximum(std::array<int, 4> const& v)
