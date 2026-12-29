@@ -21,6 +21,7 @@
 #include <clang/Basic/Diagnostic.h>
 #include <clang/Basic/LLVM.h>
 #include <clang/Basic/TargetInfo.h>
+#include <llvm/ADT/STLExtras.h>
 #include <llvm/TargetParser/Triple.h>
 
 #include <algorithm>
@@ -81,9 +82,9 @@ namespace clang::tidy::aobus
       auto const name = candidate.function->getName();
       auto const comparison = compareWithStdCall(*candidate.call, context);
 
-      // MSVC's <cstdlib> does not provide std::aligned_alloc.
-      bool const requiresProof =
-        name == "aligned_alloc" && context.getTargetInfo().getTriple().isWindowsMSVCEnvironment();
+      // MSVC's <cstdlib> and <cuchar> don't import these names into std.
+      bool const requiresProof = llvm::is_contained({"aligned_alloc", "c8rtomb", "mbrtoc8"}, name) &&
+                                 context.getTargetInfo().getTriple().isWindowsMSVCEnvironment();
 
       if (comparison == Equivalence::Same ||
           (comparison == Equivalence::Unknown && !requiresProof && !canStdOverloadDiffer(candidate)))

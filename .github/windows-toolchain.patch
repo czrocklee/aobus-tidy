@@ -1,0 +1,16 @@
+diff --git a/rules/llvm/windows.bzl b/rules/llvm/windows.bzl
+index 4e26677cbf26b348b8a876859f8543869d358968..0bb0447abeaeeffa2214663198939a69b4969d8c 100644
+--- a/rules/llvm/windows.bzl
++++ b/rules/llvm/windows.bzl
+@@ -112 +112,2 @@ def _headers(ctx, include):
+-    _link_siblings(ctx, include, "clang", "Basic")
++    _link_siblings(ctx, include, "clang", "AST", "Basic")
++    _link_siblings(ctx, include, "clang/AST", "RecursiveASTVisitor.h")
+@@ -123,0 +125,7 @@ def _headers(ctx, include):
++    # Discard isSameMethod's fallback when the if constexpr branch returns.
++    # Otherwise MSVC reports C4702 for every matching Traverse* signature.
++    text = ctx.read(include.get_child("clang/AST/RecursiveASTVisitor.h")).replace("\r\n", "\n")
++    compare = "    return FirstMethodPtr == SecondMethodPtr;\n"
++    text = _repair(text, compare + "  return false;", compare + "  else\n    return false;")
++    ctx.file("include/clang/AST/RecursiveASTVisitor.h", text, executable = False)
++

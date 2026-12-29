@@ -33,8 +33,10 @@ After converting the global calls, only `<cstring>` is needed here. The check al
 The check uses [Clang's C and C++ library indexes with a few exceptions](../../../../src/check/readability/CalleeQualification.cpp). It pairs headers such as `<string.h>` and `<cstring>` rather than assuming that namesakes such as C's `call_once` and `std::call_once` are the same function. The recognized set can vary with Clang.
 
 - C++98 already supports `std::strlen`. C99 additions such as `round` and `isblank` need C++11, as do `quick_exit` and `at_quick_exit`.
-- `aligned_alloc` and `timespec_get` need C++17. On MSVC targets, the check recommends `std::aligned_alloc` only when it can verify that the qualified call selects the same function. MSVC's `<cstdlib>` does not provide it.
+- `aligned_alloc` and `timespec_get` need C++17.
 - `c8rtomb` and `mbrtoc8` need C++20.
+
+MSVC's `<cstdlib>` and `<cuchar>` do not provide `std::aligned_alloc`, `std::c8rtomb` or `std::mbrtoc8`. On MSVC targets, the check recommends these names only when it can verify that the qualified call selects the same function.
 
 The [global C API check](aobus-readability-c-api-global-qualification.md) never requests `::` for a recognized name, even when the language mode or `CheckedFunctions` excludes it here.
 

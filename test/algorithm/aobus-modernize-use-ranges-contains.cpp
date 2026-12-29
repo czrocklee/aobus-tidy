@@ -427,6 +427,19 @@ static_assert([] {
   return std::ranges::find(mixed, 3) != last;
 }());
 
+// MSVC's contains stores the iterator in a const local. Only that comparison loses constexpr.
+struct ConstResultEnd
+{
+  Position last;
+  friend constexpr bool operator==(Position p, ConstResultEnd const& s) { return p == s.last; }
+  friend constexpr bool operator!=(Position p, ConstResultEnd const& s) { return p != s.last; }
+  template<class T> requires std::same_as<T, Position const&>
+  friend bool operator!=(T&& p, ConstResultEnd&& s) { return p != s.last; }
+};
+constexpr InheritedEnd<ConstResultEnd> constResult;
+static_assert(std::ranges::find(constResult, 3) == constResult.end());
+static_assert(std::ranges::find(constResult, 2) != constResult.end());
+
 static_assert((std::ranges::find(limited, 2) != limited.end()).result);
 static_assert(&(std::ranges::find(limited, 2) == limited.end()) == &Limit::answers[0]);
 // The reversed == returns bool, but contains would have to convert a Verdict from !=.

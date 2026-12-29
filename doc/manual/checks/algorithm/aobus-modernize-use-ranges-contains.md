@@ -38,7 +38,9 @@ With `find`, the projection can also be a function or lambda: pass it to `contai
 
 ## When the check stays silent
 
-The comparison must return `bool` by value. A custom sentinel can return a reference or an object convertible to `bool`; `contains` would lose that result. As with [predicate searches](aobus-modernize-use-ranges-any-of.md#when-the-check-stays-silent), naming the iterator and sentinel must not change the comparison. For both `find` and `count`, the final `!=` inside `contains` must also return `bool` by value, even if the original expression uses `==`. A search loop can use an explicit conversion to `bool` that a return statement cannot. The check also skips cases where comparing the returned iterator with a named sentinel or with `end()` would select a different overload.
+The comparison must return `bool` by value. A custom sentinel can return a reference or an object convertible to `bool`; `contains` would lose that result. As with [predicate searches](aobus-modernize-use-ranges-any-of.md#when-the-check-stays-silent), naming the iterator and sentinel must not change the comparison. For both `find` and `count`, the final `!=` inside `contains` must also return `bool` by value, even if the original expression uses `==`. A search loop can use an explicit conversion to `bool` that a return statement cannot.
+
+Standard libraries differ in how they compare the result of `find` with the sentinel. The check skips the rewrite if naming the sentinel or storing the iterator in a `const` local before comparing it with `end()` would select a different overload.
 
 If a custom `end()` has side effects, check them before changing the code. `contains` can reuse a sentinel where the original expression called `end()` a second time.
 

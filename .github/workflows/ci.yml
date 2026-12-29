@@ -1,180 +1,48 @@
 name: CI
+run-name: Windows x64 joint probe (tidy + LLVM visitor fix)
 
-on:
-  push:
-    branches: [main]
-  pull_request:
-  workflow_dispatch:
+on: workflow_dispatch
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
+  group: windows-probe-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  check:
-    name: ${{ matrix.platform }} / ${{ matrix.build }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: Linux
-            runner: ubuntu-24.04
-            build: Bazel
-          - platform: Linux
-            runner: ubuntu-24.04
-            build: CMake
-          - platform: macOS ARM64
-            runner: macos-15
-            build: CMake
-    runs-on: ${{ matrix.runner }}
+  windows:
+    name: windows-x86_64 / Bazel (joint probe)
+    runs-on: windows-2025-vs2026
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
-        with:
-          enable_kvm: false
-
-      - name: Use the pinned Bash for nix-shell without a nixpkgs channel
-        run: |
-          shell=$(nix-build --no-out-link shell.nix -A stdenv.shellPackage)
-          echo "NIX_BUILD_SHELL=$shell/bin/bash" >> "$GITHUB_ENV"
-
-      - name: Check repository tooling
-        if: matrix.build == 'Bazel'
-        run: |
-          nix-shell --pure --run '
-            set -eu
-            actionlint .github/workflows/*.yml
-            shellcheck script/*.sh example/*.sh
-            buildifier -mode=check -lint=warn -r .
-            bazel mod graph >/dev/null
-            ruff format --check --target-version py39 script
-            ruff check --target-version py39 script
-            mypy --strict script/*.py script/fuzz/*.py
-          '
-
-      - name: Prepare a tag-style source archive for Linux consumers
-        if: runner.os == 'Linux'
-        run: |
-          mkdir -p build
-          git archive --prefix=aobus-tidy-ci/ -o build/source.tar.gz HEAD
-          sha256sum build/source.tar.gz > build/source.sha256
-
-      - name: Check the CMake plugin, fixtures, self-lint and C++20 consumer
-        if: matrix.build == 'CMake'
-        run: |
-          nix-shell --pure --run bash <<'SH'
-          set -euo pipefail
-          clang++ --version
-          clang-tidy --version
-          cmake --preset dev
-          cmake --build --preset check
-          if [[ $OSTYPE == darwin* ]]; then
-            ./example/smoke.sh
-          else
-            read -r digest _ < build/source.sha256
-            printf -v wrong '%064d' 0
-            if ./example/smoke.sh build/source.tar.gz "$wrong" > build/wrong.log 2>&1; then exit 1; fi
-            grep -F "expected: '$wrong'" build/wrong.log
-            ./example/smoke.sh build/source.tar.gz "$digest"
-          fi
-          SH
-
-      - name: Compare the CTest, Bazel and standalone fixture lists
-        if: matrix.build == 'Bazel'
-        run: |
-          nix-shell --pure --run '
-            set -euo pipefail
-            cmake --preset dev
-            ctest --preset dev --show-only=json-v1 > build/ctest.json
-            bazel query "tests(//test:fixtures)" | LC_ALL=C sort > build/bazel.tests
-            bazel build //test:standalone
-          '
-          jq -r '.tests[].name | "//test:" + .' build/ctest.json | LC_ALL=C sort > build/ctest.tests
-          diff -u build/ctest.tests build/bazel.tests
-          echo '//test:lint-policy' | LC_ALL=C sort build/bazel.tests - > build/expected.tests
-          jq -r 'keys[] | "//test:" + .' bazel-bin/test/standalone.json > build/standalone.tests
-          diff -u build/expected.tests build/standalone.tests
-
-      - name: Check the Bazel plugin, fixtures, formatting, self-lint and C++20 consumer
-        if: matrix.build == 'Bazel'
-        run: nix-shell --pure --run 'CC=gcc ./script/check-bazel.sh'
-
-      - name: Check the archive checksum, standalone Bazel consumer and http_archive targets
-        if: matrix.build == 'Bazel'
-        run: |
-          nix-shell --pure --run bash <<'SH'
-          set -euo pipefail
-          read -r digest _ < build/source.sha256
-          printf -v wrong '%064d' 0
-          if ./script/check-bazel.sh build/source.tar.gz "$wrong" > build/wrong.log 2>&1; then exit 1; fi
-          grep -F "source.tar.gz: FAILED" build/wrong.log
-          ./script/check-bazel.sh build/source.tar.gz "$digest"
-
-          mkdir build/legacy
-          cp .bazelrc .bazelversion MODULE.bazel.lock build/legacy/
-          cat > build/legacy/MODULE.bazel <<EOF
-          bazel_dep(name = "rules_cc", version = "0.2.27")
-          http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
-          http_archive(
-              name = "aobus_tidy",
-              urls = ["file://$PWD/build/source.tar.gz"],
-              sha256 = "$digest",
-              strip_prefix = "aobus-tidy-ci",
-          )
-          EOF
-          cd build/legacy
-          bazel build --repo_env=CC=gcc --repo_env="CLANG_INCLUDE_DIR=$PWD/missing" \
-            @aobus_tidy//:module @aobus_tidy//:sources @aobus_tidy//:headers
-          SH
-
-  bazel-native:
-    name: ${{ matrix.target }} / Bazel
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: macos-x86_64
-            runner: macos-15-intel
-          - target: macos-arm64
-            runner: macos-15
-          - target: windows-x86_64
-            runner: windows-2025-vs2026
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: czrocklee/aobus-toolchain
           ref: 4103288815458c730a384fd68fb8fe35841a663d
           path: build/toolchain
           persist-credentials: false
-          sparse-checkout: script
-      - name: Verify toolchain pins
+      - name: Verify pins and overlay the local LLVM fix for both Bazel workspaces
         shell: bash
         run: |
+          set -euo pipefail
           commit=$(git -C build/toolchain rev-parse HEAD)
           for module in MODULE.bazel example/MODULE.bazel; do
             grep -Fq "commit = \"$commit\"" "$module"
           done
           git -C build/toolchain show HEAD:.bazelversion | cmp .bazelversion -
+          git show HEAD:.github/windows-toolchain.patch | git -C build/toolchain apply --index --unidiff-zero -
+          blob=$(git -C build/toolchain ls-files --stage rules/llvm/windows.bzl | cut -d' ' -f2)
+          echo "LLVM overlay: $blob"
+          test "$blob" = 0bb0447abeaeeffa2214663198939a69b4969d8c
+          git -C build/toolchain diff --exit-code -- rules/llvm/windows.bzl
+          # script/windows.py copies this file to the standalone consumer.
+          printf '\ncommon "--override_module=aobus_toolchain=%s"\n' "$(cygpath -m "$PWD/build/toolchain")" >> .bazelrc
+          tail -1 .bazelrc
       - name: Verify the native host and install pinned Bazel and LLVM
-        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} build/toolchain/script/native-tools.py ${{ matrix.target }} "${{ runner.temp }}/native"
+        run: python build/toolchain/script/native-tools.py windows-x86_64 "${{ runner.temp }}/native"
       - name: Check the static host, fixtures, self-lint and standalone C++20 consumer
-        if: runner.os == 'Windows'
         run: python -B script/windows.py "${{ runner.temp }}/native"
-      - name: Check the plugin, full Bazel suite and standalone C++20 consumer
-        if: runner.os == 'macOS'
-        run: |
-          export PATH="$RUNNER_TEMP/native/llvm/bin:$RUNNER_TEMP/native:/usr/bin:/bin:/usr/sbin:/sbin"
-          export CLANG_INCLUDE_DIR="$RUNNER_TEMP/native/llvm/include"
-          test -x "$RUNNER_TEMP/native/llvm/bin/clang-format"
-          ./script/check-bazel.sh

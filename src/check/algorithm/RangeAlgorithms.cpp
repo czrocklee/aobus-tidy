@@ -145,7 +145,7 @@ namespace clang::tidy::aobus
         return result.isUsable() && !query.hasFailed() ? operatorCall(*result.get()) : nullptr;
       }
 
-      // contains compares the returned iterator with a named sentinel (libstdc++) or ranges::end(r) (libc++).
+      // libstdc++ names the sentinel, libc++ compares two temporaries, and MSVC stores the iterator as const.
       bool isStableForContains(CXXOperatorCallExpr const* named, QualType iterator, QualType sentinel) const
       {
         // Returning a proxy as bool can call a different conversion than testing it in the search loop.
@@ -155,8 +155,10 @@ namespace clang::tidy::aobus
         }
 
         auto const last = sema.Context.getLValueReferenceType(sentinel);
+        auto const storedIterator = sema.Context.getLValueReferenceType(iterator.withConst());
         return isSameComparison(named, resolve(BO_NE, iterator, last)) &&
-               isSameComparison(named, resolve(BO_NE, iterator, sentinel));
+               isSameComparison(named, resolve(BO_NE, iterator, sentinel)) &&
+               isSameComparison(named, resolve(BO_NE, storedIterator, sentinel));
       }
     };
 
