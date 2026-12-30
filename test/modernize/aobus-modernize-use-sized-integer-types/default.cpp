@@ -24,7 +24,7 @@ extern "C" int capturedStatus(int status)
 void capture(int status)
 {
   auto copy = [status](
-      // warn: prefer explicit sized integer type 'std::int16_t' over 'short'$
+      // warn at short: prefer explicit sized integer type 'std::int16_t' over 'short'$
       short offset)
       // warn at int: prefer explicit sized integer type 'std::int32_t' over 'int'$
       -> int
