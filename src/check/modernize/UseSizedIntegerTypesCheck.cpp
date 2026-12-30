@@ -44,9 +44,9 @@ namespace clang::tidy::aobus
   {
     using namespace clang::ast_matchers;
 
-    finder->addMatcher(
-      declaratorDecl(anyOf(varDecl(), fieldDecl(), functionDecl()), unless(isExpansionInSystemHeader())).bind("decl"),
-      this);
+    auto const captureField = allOf(isImplicit(), hasDeclContext(cxxRecordDecl(isLambda())));
+    auto const declarations = anyOf(varDecl(), fieldDecl(unless(captureField)), functionDecl());
+    finder->addMatcher(declaratorDecl(declarations, unless(isExpansionInSystemHeader())).bind("decl"), this);
     finder->addMatcher(explicitCastExpr(unless(isExpansionInSystemHeader())).bind("cast"), this);
   }
 

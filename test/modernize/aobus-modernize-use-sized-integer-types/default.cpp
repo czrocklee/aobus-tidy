@@ -15,6 +15,30 @@ extern "C" int wrapper(int value)
   return external(value);
 }
 
+extern "C" int capturedStatus(int status)
+{
+  return [status] { return status; }();
+}
+
+// warn at int: prefer explicit sized integer type 'std::int32_t' over 'int'$
+void capture(int status)
+{
+  auto copy = [status](
+      // warn: prefer explicit sized integer type 'std::int16_t' over 'short'$
+      short offset)
+      // warn at int: prefer explicit sized integer type 'std::int32_t' over 'int'$
+      -> int
+  {
+    // warn at int: prefer explicit sized integer type 'std::int32_t' over 'int'$
+    struct Result { int value; };
+    return Result{status + offset}.value;
+  };
+  auto reference = [&status] { return status; };
+  auto implicit = [=] { return status; };
+  // warn at short: prefer explicit sized integer type 'std::int16_t' over 'short'$
+  auto init = [code = static_cast<short>(status)] { return code; };
+}
+
 void relay(
     // warn: prefer explicit sized integer type 'std::int32_t' over 'int'$
     int value,
