@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Copyright (c) 2024-2026 Aobus Contributors
-//
+
 // Code that depends on template parameters, which nothing instantiates. Clang does not know its types and functions, so
 // a check that expects them crashes. The test runs all checks and ignores what they report.
 #pragma once

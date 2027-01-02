@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MIT
-// Copyright (c) 2024-2026 Aobus Contributors
 // option: IgnoredTemplates=other::Tag;net::Box;lib::v1::Exempt;::BoxAlias
 
 #include <array>

@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MIT
-// Copyright (c) 2024-2026 Aobus Contributors
 // option: Prefixes=will;does
 // option: AllowedNames=ready;empty
 
